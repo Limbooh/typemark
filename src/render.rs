@@ -1927,79 +1927,12 @@ fn render_code(
         lines.iter().map(|line| { let s = acc; acc += line.len() + 1; s }).collect()
     };
 
+    // 阅读态的行内拖选:每一行的 DocText 各带一个 reader(捕获自己的行号)。
+    // 指针事件会派发给所有行的同名 handler,所以每个 handler 只处理落在本行行带内的
+    // 事件(首行向上、末行向下各多管一段,把字节钳到块端),其余直接跳过——
+    // 否则各行会用自己的 layout 算出互不相同的字节,互相抢写,选区乱跳。
     let code_scroll = opts.code_scrolls.borrow_mut().entry(ix).or_insert_with(HScrollState::new).clone();
     let text = lines.join("\n");
-
-    // 阅读态的行内拖选:所有行共享一个处理器。选区坐标是"显示文本"(各 行.len()+1 连接)里的字节,
-    // 与源码逐字节一致(空行显示成单个空格,边界取整行)。
-    let code_reader: Option<PointerHandler> = (!opts.editing).then(|| {
-        let lines = lines.to_vec();
-        let line_starts = line_starts.clone();
-        let selection = opts.selection.clone();
-        let drag = opts.drag.clone();
-        let view_id = opts.view_id;
-        let line_h = f32::from(px(line_h));
-        let on_pointer: PointerHandler = Rc::new(move |pointer, layout: &TextLayout, _window, cx: &mut App| {
-            // 窗口位置 → 块显示文本里的字节:行号按 y 算(各行的 layout 都从自己的顶部开始),
-            // 行内偏移按 x 算。index_for_position 用的是 prepaint 时的 bounds(已含滚动容器的
-            // 位移),窗口坐标直接可用,不要再减滚动偏移;行外的 y/x 由它钳到行首/行尾。
-            let code_byte = |position: Point<Pixels>| -> usize {
-                let origin = layout.bounds().origin;
-                let row = (((f32::from(position.y) - f32::from(origin.y)) / line_h).floor() as isize)
-                    .clamp(0, lines.len() as isize - 1) as usize;
-                let within =
-                    index_at(layout, point(position.x, px(f32::from(origin.y) + row as f32 * line_h + line_h / 2.0)));
-                let limit = lines[row].len().max(1);
-                line_starts[row] + within.min(limit)
-            };
-            let select = |start: usize, end: usize, cx: &mut App| {
-                let (start, end) = (start.min(end), start.max(end));
-                let piece = code_selection_text(&lines, &line_starts, start, end);
-                *selection.borrow_mut() = Some(Selection::CodeBlock { block_ix: ix, text: piece, start, end });
-                cx.notify(view_id);
-            };
-            match pointer {
-                TextPointer::Down(byte) => {
-                    drag.mouse_down.set(true);
-                    drag.dragged.set(false);
-                    drag.anchor.set(Some((ix, byte)));
-                }
-                TextPointer::Move(position) => {
-                    let Some((anchor_ix, anchor_byte)) = drag.anchor.get() else { return };
-                    if !drag.mouse_down.get() || anchor_ix != ix {
-                        return;
-                    }
-                    let byte = code_byte(position);
-                    if byte != anchor_byte {
-                        select(anchor_byte, byte, cx);
-                        drag.dragged.set(true);
-                    }
-                }
-                TextPointer::Up(position) => {
-                    let Some((anchor_ix, anchor_byte)) = drag.anchor.get() else { return };
-                    // 手势由锚点所在行收尾;其它行收到同一个抬起事件时到此为止
-                    if anchor_ix != ix {
-                        return;
-                    }
-                    drag.mouse_down.set(false);
-                    drag.anchor.set(None);
-                    if !drag.dragged.replace(false) {
-                        let byte = code_byte(position);
-                        if byte == anchor_byte {
-                            return; // 原地单击:交给块容器处理(双击整块/清除选区)
-                        }
-                        select(anchor_byte, byte, cx);
-                        drag.dragged.set(true);
-                    }
-                    if let Some(Selection::CodeBlock { text, .. }) = selection.borrow().as_ref() {
-                        copy_to_clipboard(text, cx);
-                    }
-                    cx.notify(view_id);
-                }
-            }
-        });
-        on_pointer
-    });
 
     let rows: Vec<AnyElement> = lines
         .iter()
@@ -2010,6 +1943,89 @@ fn render_code(
                 let line_start = line_starts[row];
                 let (lo, hi) = (sel.start.max(line_start), sel.end.min(line_start + line.len()));
                 (lo < hi).then(|| (lo - line_start)..(hi - line_start))
+            });
+            let code_reader = (!opts.editing).then(|| {
+                let lines = lines.to_vec();
+                let line_starts = line_starts.clone();
+                let selection = opts.selection.clone();
+                let drag = opts.drag.clone();
+                let view_id = opts.view_id;
+                let line_h = f32::from(px(line_h));
+                let on_pointer: PointerHandler = Rc::new(move |pointer, layout: &TextLayout, _window, cx: &mut App| {
+                    // 本行的显示字节:行内偏移按 x 算(index_for_position 用 prepaint bounds,
+                    // 已含横向滚动的位移,窗口坐标直接可用),行号就是 handler 自己的 row。
+                    let origin = layout.bounds().origin;
+                    let local = |position: Point<Pixels>| -> usize {
+                        let within =
+                            index_at(layout, point(position.x, px(f32::from(origin.y) + line_h / 2.0)));
+                        let limit = lines[row].len().max(1);
+                        within.min(limit)
+                    };
+                    // 只处理落在本行行带内的事件;首行向上、末行向下各多管一行之外的区域
+                    let in_band = |position: &Point<Pixels>| {
+                        let dy = f32::from(position.y) - f32::from(origin.y);
+                        (0.0..line_h).contains(&dy)
+                            || (row == 0 && dy < 0.0)
+                            || (row + 1 == lines.len() && dy >= line_h)
+                    };
+                    match pointer {
+                        TextPointer::Down(local_byte) => {
+                            drag.mouse_down.set(true);
+                            drag.dragged.set(false);
+                            drag.anchor.set(Some((ix, line_starts[row] + local_byte)));
+                        }
+                        TextPointer::Move(position) => {
+                            let Some((anchor_ix, anchor_byte)) = drag.anchor.get() else { return };
+                            if !drag.mouse_down.get() || anchor_ix != ix || !in_band(&position) {
+                                return;
+                            }
+                            let byte = line_starts[row] + local(position);
+                            if byte != anchor_byte {
+                                let (start, end) = (anchor_byte.min(byte), anchor_byte.max(byte));
+                                let piece = code_selection_text(&lines, &line_starts, start, end);
+                                *selection.borrow_mut() = Some(Selection::CodeBlock {
+                                    block_ix: ix,
+                                    text: piece,
+                                    start,
+                                    end,
+                                });
+                                drag.dragged.set(true);
+                                cx.notify(view_id);
+                            }
+                        }
+                        TextPointer::Up(position) => {
+                            let Some((anchor_ix, anchor_byte)) = drag.anchor.get() else { return };
+                            // 手势由按下所在行收尾(拖到别的行上松手时,那一行的行带也接管)
+                            if anchor_ix != ix || !in_band(&position) {
+                                return;
+                            }
+                            drag.mouse_down.set(false);
+                            drag.anchor.set(None);
+                            if !drag.dragged.replace(false) {
+                                let byte = line_starts[row] + local(position);
+                                if byte == anchor_byte {
+                                    return; // 原地单击:交给块容器处理(双击整块/清除选区)
+                                }
+                                let (start, end) = (anchor_byte.min(byte), anchor_byte.max(byte));
+                                let piece = code_selection_text(&lines, &line_starts, start, end);
+                                *selection.borrow_mut() = Some(Selection::CodeBlock {
+                                    block_ix: ix,
+                                    text: piece,
+                                    start,
+                                    end,
+                                });
+                                drag.dragged.set(true);
+                            }
+                            if let Some(Selection::CodeBlock { text, .. }) = selection.borrow().as_ref() {
+                                copy_to_clipboard(text, cx);
+                            }
+                            // 手势已在本行收尾:拦下随后的容器单击,别把刚选的选区当单击清掉
+                            cx.stop_propagation();
+                            cx.notify(view_id);
+                        }
+                    }
+                });
+                Box::new(Reader { link_hover: None, link_ranges: Vec::new(), on_pointer })
             });
             div().h(px(line_h)).whitespace_nowrap().child(source_text(
                 ("code-line", (ix as u64) << 16 | row as u64),
@@ -2022,13 +2038,13 @@ fn render_code(
                 theme,
                 opts,
                 piece_sel,
-                code_reader
-                    .clone()
-                    .map(|on_pointer| Box::new(Reader { link_hover: None, link_ranges: Vec::new(), on_pointer })),
+                code_reader,
             ))
             .into_any_element()
         })
         .collect();
+
+
 
     let editing = !opts.editing;
     let selection = opts.selection.clone();
@@ -2574,10 +2590,19 @@ pub fn live_text_top(block: &Block, m: &Metrics, first: bool) -> f32 {
 
 /// 激活块显示的源码范围。块区间自带行尾换行(松列表还可能带上后面的空行),
 /// 显示时去掉这些尾巴;但光标停在那些空行上时,要延伸到光标所在的行。
-pub fn live_range(ranges: &[Range<usize>], ix: usize, cursor: usize, source: &str) -> Range<usize> {
+/// 围栏代码块(``` … ```)只返回内容行:围栏行不进源码形态,点进块前后每一行
+/// 代码的屏幕位置完全不变(否则多出的围栏行会把内容顶下去,拖选/点击全部错位)。
+pub fn live_range(block: &Block, ranges: &[Range<usize>], ix: usize, cursor: usize, source: &str) -> Range<usize> {
     let Some(r) = ranges.get(ix) else {
         return cursor..cursor;
     };
+    if let Block::Code { .. } = block {
+        if let Some(slice) = source.get(r.clone()) {
+            let (rel_start, rel_end) = code_content_span(slice);
+            let end = r.start + rel_end;
+            return (r.start + rel_start)..end.max(r.start + rel_start);
+        }
+    }
     let (start, end) = (r.start, r.end);
     let next = ranges.get(ix + 1).map_or(source.len(), |n| n.start).max(end);
     let body = start + source.get(start..end).map_or(0, |s| s.trim_end().len());
@@ -2590,6 +2615,37 @@ pub fn live_range(ranges: &[Range<usize>], ix: usize, cursor: usize, source: &st
         body
     };
     start..end.max(start)
+}
+
+/// 围栏代码块源码里"内容行"的相对字节区间:跳过开头围栏行(含换行)与结尾围栏行。
+/// 缩进式代码块(无围栏)返回去掉尾部空行的全区间;空内容返回 start..start。
+fn code_content_span(block_src: &str) -> (usize, usize) {
+    // 围栏行 = 连续 3 个以上同一围栏字符(开头围栏后面可以跟语言标签)
+    let fence_ch = block_src.chars().next().filter(|c| *c == '`' || *c == '~');
+    let is_fence_line = |line: &str| {
+        fence_ch.is_some_and(|c| line.chars().take_while(|c2| *c2 == c).count() >= 3)
+    };
+    let fenced = block_src.lines().next().is_some_and(|l| is_fence_line(l));
+    if !fenced {
+        return (0, block_src.trim_end().len());
+    }
+    let start = block_src.find('\n').map_or(block_src.len(), |i| i + 1);
+    // 结尾围栏行:最后一条非空行,且只由同一围栏字符组成(至少 3 个)
+    let mut end = block_src.trim_end().len();
+    for line in block_src[..end].lines().rev() {
+        if line.is_empty() {
+            continue;
+        }
+        let is_close = line.len() >= 3
+            && line.chars().next() == fence_ch
+            && line.chars().take_while(|c2| Some(*c2) == fence_ch).count() >= 3
+            && line.chars().skip_while(|c2| Some(*c2) == fence_ch).all(|c2| c2 == ' ');
+        if is_close {
+            end -= line.len();
+        }
+        break;
+    }
+    (start.min(end), end.max(start))
 }
 
 /// 激活块显示文本的逐字节样式与链接。
@@ -2727,7 +2783,13 @@ pub fn live_content(
         color: Some(spec.color),
         ..base_style()
     };
-    let (styles, links) = live_styles(&text, base, theme, false);
+    // 代码块内容是纯代码,不按 markdown 行内语法解析(否则代码里的 `#`、`*` 会被淡显)
+    let plain_code = matches!(block, Block::Code { .. });
+    let (styles, links) = if plain_code {
+        (vec![(0..text.len(), base.clone())], Vec::new())
+    } else {
+        live_styles(&text, base, theme, false)
+    };
     styled_live(range, text, styles, links, &marks, spec, theme)
 }
 
@@ -2823,7 +2885,7 @@ fn underline_range(styles: Vec<(Range<usize>, SegStyle)>, target: &Range<usize>)
 fn render_live_block(block: &Block, theme: &Theme, opts: &RenderOptions) -> gpui::Div {
     let m = opts.metrics;
     let Some(ix) = opts.live_block else { return div() };
-    let range = live_range(&opts.ranges, ix, opts.cursor, &opts.source);
+    let range = live_range(block, &opts.ranges, ix, opts.cursor, &opts.source);
     let content = live_content(
         block,
         range.clone(),
@@ -2881,11 +2943,23 @@ fn render_live_block(block: &Block, theme: &Theme, opts: &RenderOptions) -> gpui
                 .line_height(relative(spec.line_h))
                 .child(doc),
         );
+        let lang = if let Block::Code { lang, .. } = block { lang.as_deref() } else { None };
         div()
             .relative()
             .flex()
             .flex_col()
             .child(scroller)
+            .children((!lang.unwrap_or_default().is_empty()).then(|| {
+                div()
+                    .absolute()
+                    .bottom(px(1.))
+                    .right(px(m.code_pad_x()))
+                    .text_size(px(10.5))
+                    .line_height(relative(1.2))
+                    .font_family(theme.mono_font.clone())
+                    .text_color(theme.muted)
+                    .child(lang.unwrap_or_default().to_uppercase())
+            }))
             .child(hscroll_bar(scroll_state, bar_h, (inset, inset, inset), theme, opts.view_id))
     } else {
         div().flex().flex_col().ml(px(spec.inset)).text_size(px(spec.font_size)).line_height(relative(spec.line_h))
@@ -3433,25 +3507,45 @@ mod tests {
     #[test]
     fn live_range_trims_trailing_newlines_unless_caret_is_there() {
         // "abc\n\n# H":第一块区间含行尾换行,第二块从井号开始到文末
+        let para = Block::Paragraph(Vec::new());
+        let code = Block::Code { lang: None, lines: Vec::new() };
         let src = "abc\n\n# H";
         let h = src.find('#').unwrap();
         let ranges = vec![0..(h - 1), h..src.len()];
-        assert_eq!(live_range(&ranges, 0, 3, src), 0..3, "光标在块内:不显示行尾换行");
-        assert_eq!(live_range(&ranges, 0, 4, src), 0..4, "光标停在块尾换行后:显示到光标所在行");
-        assert_eq!(live_range(&ranges, 1, h, src), h..src.len());
-        assert_eq!(live_range(&ranges, 1, src.len(), src), h..src.len());
+        assert_eq!(live_range(&para, &ranges, 0, 3, src), 0..3, "光标在块内:不显示行尾换行");
+        assert_eq!(live_range(&para, &ranges, 0, 4, src), 0..4, "光标停在块尾换行后:显示到光标所在行");
+        assert_eq!(live_range(&para, &ranges, 1, h, src), h..src.len());
+        assert_eq!(live_range(&para, &ranges, 1, src.len(), src), h..src.len());
         // 松列表的区间带上后面的空行:光标在列表里时不显示空行
         let src = "- a\n\n后文\n";
         let p = src.find("后").unwrap();
         let ranges = vec![0..p, p..src.len()];
-        assert_eq!(live_range(&ranges, 0, 3, src), 0..3);
+        assert_eq!(live_range(&para, &ranges, 0, 3, src), 0..3);
         // 文档开头的空行:光标在那里时从那一行开始显示
         let src = "\n\n# H";
         let ranges = vec![src.find('#').unwrap()..src.len()];
-        assert_eq!(live_range(&ranges, 0, 0, src), 0..src.len());
+        assert_eq!(live_range(&para, &ranges, 0, 0, src), 0..src.len());
         // 空块:空范围(渲染时用一个空格占位)
         let ranges = vec![0..0];
-        assert_eq!(live_range(&ranges, 0, 0, ""), 0..0);
+        assert_eq!(live_range(&para, &ranges, 0, 0, ""), 0..0);
+        // 围栏代码块:只显示内容行,围栏行不进源码形态(点进块前后版式零位移)
+        let src = "```python\nimport sgl\n\nlet x = 1;\n```\n后文";
+        let start = src.find("import").unwrap();
+        let close = src[start..].find("\n```").unwrap() + start + 1; // 结尾围栏行首
+        let ranges = vec![0..close + 4, close + 4..src.len()];
+        assert_eq!(live_range(&code, &ranges, 0, start, src), start..close, "围栏行不显示");
+        // 空代码块(两条围栏紧挨):内容区间为空
+        let src = "```python\n```\n";
+        let ranges = vec![0..14, 14..15];
+        assert_eq!(live_range(&code, &ranges, 0, 10, src), 10..10);
+        // 未闭合的代码块(EOF 截断):内容到去尾换行为止
+        let src = "```python\ncode";
+        let ranges = vec![0..14];
+        assert_eq!(live_range(&code, &ranges, 0, 10, src), 10..14);
+        // 缩进式代码块(无围栏):去尾空行后的全区间
+        let src = "    a\n    b\n";
+        let ranges = vec![0..12];
+        assert_eq!(live_range(&code, &ranges, 0, 4, src), 0..11);
     }
 
     #[test]
@@ -3575,7 +3669,7 @@ mod tests {
         ] {
             let doc = crate::markdown::parse_document(src);
             for (ix, block) in doc.blocks.iter().enumerate() {
-                let range = live_range(&doc.ranges, ix, doc.ranges[ix].start, src);
+                let range = live_range(block, &doc.ranges, ix, doc.ranges[ix].start, src);
                 let content = live_content(block, range, src, LiveMarks::default(), &t, &m);
                 assert_eq!(
                     content.runs.iter().map(|r| r.len).sum::<usize>(),
@@ -3585,7 +3679,7 @@ mod tests {
                 // 带选区(整块)也必须恰好铺满
                 let content = live_content(
                     block,
-                    live_range(&doc.ranges, ix, src.len(), src),
+                    live_range(block, &doc.ranges, ix, src.len(), src),
                     src,
                     LiveMarks { selection: Some(0..src.len()), marked: Some(src.len()..src.len()) },
                     &t,

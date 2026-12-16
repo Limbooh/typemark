@@ -28,7 +28,7 @@ use typemark::editor::{
     word_range, EditOp, EditorBuf, Erase, Newline,
 };
 use typemark::image::{self, decode_scaled, ImageBox, ImageKind, ImageKey, ImageStore};
-use typemark::markdown::{self, HeightTable, Sizer, TocEntry};
+use typemark::markdown::{self, Block, HeightTable, Sizer, TocEntry};
 use typemark::mermaid::{self, MermaidState};
 use typemark::metrics::{self, COLUMN_PAD, COLUMN_W};
 use typemark::render::{
@@ -836,11 +836,33 @@ impl Viewer {
     /// 光标换位置之后的收尾:下一帧把它滚进视野,IME 候选窗跟着走。
     fn after_caret_move(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.sync_cell();
+        self.clamp_code_cursor();
         self.caret_shown = true;
         self.reveal_caret.set(true);
         self.reveal_caret_line(window);
         window.invalidate_character_coordinates();
         cx.notify();
+    }
+
+    /// 源码形态不含围栏行,光标不能停在不可见的围栏字节上(否则输入会悄悄破坏围栏):
+    /// 光标落在围栏代码块的内容区间之外时,吸附到最近的内容边界。
+    fn clamp_code_cursor(&mut self) {
+        let ix = self.block_at(self.buf.cursor);
+        let Some(block) = self.blocks.get(ix) else { return };
+        if !matches!(block, Block::Code { .. }) {
+            return;
+        }
+        let range = live_range(block, &self.block_ranges, ix, self.buf.cursor, &self.buf.text);
+        let extend = self.buf.anchor.is_some();
+        if range.is_empty() {
+            if self.buf.cursor != range.start {
+                self.buf.set_cursor(range.start, false);
+            }
+        } else if self.buf.cursor < range.start {
+            self.buf.set_cursor(range.start, extend);
+        } else if self.buf.cursor > range.end {
+            self.buf.set_cursor(range.end, extend);
+        }
     }
 
     /// 把光标那一行滚进视野(上下各留一行)。光标所在的块整个在视口外时列表根本没为它构建元素,
@@ -1169,7 +1191,7 @@ impl Viewer {
             return self.shape_cell(ix, pos, window);
         }
         let block = self.blocks.get(ix)?;
-        let range = live_range(&self.block_ranges, ix, cursor, &self.buf.text);
+        let range = live_range(block, &self.block_ranges, ix, cursor, &self.buf.text);
         let content = live_content(block, range.clone(), &self.buf.text, LiveMarks::default(), &self.theme, &self.metrics());
         let wrap = live_wrap_width(self.text_width, &content.spec);
         Some((range, shape_live(&window.text_system(), &content, wrap)?, content.spec))
