@@ -1,0 +1,214 @@
+//! 主题：浅色（Typora/GitHub 浅色观感）与深色（GitHub dark）两套配色 + 全局字号缩放。
+//!
+//! 所有 UI 颜色都从 `Theme` 取，禁止在渲染代码里写死颜色；文字尺寸一律经
+//! `theme.size(base)` 换算，`font_scale` 实现视图菜单的放大/缩小。
+
+use gpui::{hsla, px, rgb as gpui_rgb, Hsla, Pixels, SharedString};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThemeName {
+    Light,
+    Dark,
+}
+
+impl ThemeName {
+    pub fn toggled(self) -> Self {
+        match self {
+            ThemeName::Light => ThemeName::Dark,
+            ThemeName::Dark => ThemeName::Light,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ThemeName::Light => "浅色",
+            ThemeName::Dark => "深色",
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct Theme {
+    pub name: ThemeName,
+    pub body_font: SharedString,
+    pub mono_font: SharedString,
+    /// 彩色 emoji 的字体族名；系统没有则为 None（emoji 交给 gpui 自己的字体回退）。
+    pub emoji_font: Option<SharedString>,
+    pub font_scale: f32,
+
+    // 文档区域
+    pub bg: Hsla,
+    pub text: Hsla,
+    pub muted: Hsla,
+    pub border: Hsla,
+    pub code_bg: Hsla,
+    pub code_fg: Hsla,
+    pub inline_code_fg: Hsla,
+    pub inline_code_bg: Hsla,
+    pub link: Hsla,
+    pub selection_bg: Hsla,
+    pub image_fg: Hsla,
+    pub quote_fg: Hsla,
+    pub quote_border: Hsla,
+
+    // 界面（菜单栏/侧边栏/状态栏）
+    pub chrome_bg: Hsla,
+    pub chrome_fg: Hsla,
+    pub chrome_border: Hsla,
+    pub chrome_hover_bg: Hsla,
+    pub sidebar_active_bg: Hsla,
+    pub sidebar_active_fg: Hsla,
+    pub menu_bg: Hsla,
+    pub menu_item_hover_bg: Hsla,
+    pub scrollbar_thumb: Hsla,
+    pub scrollbar_thumb_hover: Hsla,
+}
+
+fn rgb(value: u32) -> Hsla {
+    gpui_rgb(value).into()
+}
+
+impl Theme {
+    pub fn new(
+        name: ThemeName,
+        body_font: SharedString,
+        mono_font: SharedString,
+        emoji_font: Option<SharedString>,
+    ) -> Self {
+        let mut theme = match name {
+            ThemeName::Light => Self::light(),
+            ThemeName::Dark => Self::dark(),
+        };
+        theme.body_font = body_font;
+        theme.mono_font = mono_font;
+        theme.emoji_font = emoji_font;
+        theme
+    }
+
+    fn light() -> Self {
+        Self {
+            name: ThemeName::Light,
+            body_font: ".SystemUIFont".into(),
+            mono_font: "monospace".into(),
+            emoji_font: None,
+            font_scale: 1.0,
+            bg: rgb(0xFFFFFF),
+            text: rgb(0x1F2328),
+            muted: rgb(0x656D76),
+            border: rgb(0xD8DEE4),
+            code_bg: rgb(0xF6F8FA),
+            code_fg: rgb(0x383A42),
+            inline_code_fg: hsla(0.95, 0.63, 0.46, 1.0),
+            inline_code_bg: hsla(0.04, 0.55, 0.965, 1.0),
+            link: rgb(0x0969DA),
+            selection_bg: hsla(0.589, 0.92, 0.445, 0.18),
+            image_fg: hsla(0.36, 0.10, 0.51, 1.0),
+            quote_fg: rgb(0x656D76),
+            quote_border: rgb(0xD8DEE4),
+            chrome_bg: rgb(0xF6F8FA),
+            chrome_fg: rgb(0x424A53),
+            chrome_border: rgb(0xD8DEE4),
+            chrome_hover_bg: rgb(0xE7EBF0),
+            sidebar_active_bg: rgb(0xE7EBF0),
+            sidebar_active_fg: rgb(0x0969DA),
+            menu_bg: rgb(0xFFFFFF),
+            menu_item_hover_bg: rgb(0xE7EBF0),
+            scrollbar_thumb: rgb(0xC7CDD4),
+            scrollbar_thumb_hover: rgb(0xA9B2BC),
+        }
+    }
+
+    fn dark() -> Self {
+        Self {
+            name: ThemeName::Dark,
+            body_font: ".SystemUIFont".into(),
+            mono_font: "monospace".into(),
+            emoji_font: None,
+            font_scale: 1.0,
+            bg: rgb(0x0D1117),
+            text: rgb(0xE6EDF3),
+            muted: rgb(0x8B949E),
+            border: rgb(0x30363D),
+            code_bg: rgb(0x161B22),
+            code_fg: rgb(0xE6EDF3),
+            inline_code_fg: hsla(0.02, 0.85, 0.72, 1.0),
+            inline_code_bg: rgb(0x2D333B),
+            link: rgb(0x58A6FF),
+            selection_bg: hsla(0.588, 0.85, 0.45, 0.38),
+            image_fg: rgb(0x8B949E),
+            quote_fg: rgb(0x8B949E),
+            quote_border: rgb(0x3D444D),
+            chrome_bg: rgb(0x010409),
+            chrome_fg: rgb(0xC9D1D9),
+            chrome_border: rgb(0x30363D),
+            chrome_hover_bg: rgb(0x1C2128),
+            sidebar_active_bg: rgb(0x1C2128),
+            sidebar_active_fg: rgb(0x58A6FF),
+            menu_bg: rgb(0x161B22),
+            menu_item_hover_bg: rgb(0x263040),
+            scrollbar_thumb: rgb(0x3D444D),
+            scrollbar_thumb_hover: rgb(0x6E7681),
+        }
+    }
+
+    pub fn toggled_theme(&self) -> Self {
+        let mut theme = Self::new(
+            self.name.toggled(),
+            self.body_font.clone(),
+            self.mono_font.clone(),
+            self.emoji_font.clone(),
+        );
+        theme.font_scale = self.font_scale;
+        theme
+    }
+
+    /// 基准尺寸 × 缩放系数：所有文字尺寸都经此换算以支持视图放大/缩小。
+    pub fn size(&self, base: f32) -> Pixels {
+        px(base * self.font_scale)
+    }
+}
+
+/// 从系统已安装字体里挑第一个命中的族名，都没有则退回 gpui 的系统字体占位符
+/// （gpui 的 resolve_font 找不到族名会 panic，所以必须先探测）。
+pub fn pick_font_family(installed: &[String], candidates: &[&str]) -> SharedString {
+    candidates
+        .iter()
+        .find(|c| installed.iter().any(|n| n == *c))
+        .map(|c| SharedString::from(c.to_string()))
+        .unwrap_or_else(|| SharedString::from(".SystemUIFont"))
+}
+
+const MONO_CANDIDATES: &[&str] = &[
+    "JetBrains Mono",
+    "FiraCode Nerd Font",
+    "Fira Code",
+    "Cascadia Code",
+    "Source Code Pro",
+    "Noto Sans Mono",
+    "DejaVu Sans Mono",
+];
+
+const BODY_CANDIDATES: &[&str] = &["Noto Sans", "Adwaita Sans", "Ubuntu", "DejaVu Sans"];
+
+const EMOJI_CANDIDATES: &[&str] =
+    &["Noto Color Emoji", "Apple Color Emoji", "Segoe UI Emoji", "Twitter Color Emoji"];
+
+pub fn emoji_font_candidates() -> &'static [&'static str] {
+    EMOJI_CANDIDATES
+}
+
+/// 从已安装字体里挑第一个命中的族名，都没有返回 None。
+pub fn pick_optional_family(installed: &[String], candidates: &[&str]) -> Option<SharedString> {
+    candidates
+        .iter()
+        .find(|c| installed.iter().any(|n| n == *c))
+        .map(|c| SharedString::from(c.to_string()))
+}
+
+pub fn mono_font_candidates() -> &'static [&'static str] {
+    MONO_CANDIDATES
+}
+
+pub fn body_font_candidates() -> &'static [&'static str] {
+    BODY_CANDIDATES
+}

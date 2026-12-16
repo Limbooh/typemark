@@ -1,0 +1,3412 @@
+//! typemark —— 用 Zed 开源的 GPUI 框架渲染的 Typora 风格 Markdown 阅读器与 Live Preview 编辑器。
+//!
+//! 要点：
+//! - GPUI 是保留模式 GPU UI 框架：View（Entity）实现 `Render`，每次 `cx.notify()` 后重跑 render；
+//! - Markdown 经 pulldown-cmark 解析成文档树（markdown.rs），再整体构建成 GPUI 元素树（render.rs）；
+//! - 滚动容器必须 `.id()`（有状态元素）后才能 `overflow_y_scroll()`，且滚动轴必须是 flex 主轴
+//!   （flex_col）：行向 flex 的滚动轴是交叉轴，子元素会被拉伸成容器高度，滚动范围恒为 0；
+//! - `track_scroll` 挂上 ScrollHandle：滚轮更新 handle.offset()，目录点击用
+//!   `scroll_to_top_of_item(块索引)` 立即定位（块索引 = 滚动容器直接子元素下标）；
+//! - 菜单栏是自绘元素（gpui 0.2 无内置菜单控件）：anchored() 做下拉，菜单项点击与快捷键都
+//!   通过 `window.dispatch_action` 派发到根节点的 on_action，逻辑只有一份；
+//! - 选区/复制：双击行内代码选中代码段、双击文本选中整段，Ctrl+C 复制（ClipboardItem）；
+//! - 主题：浅色/深色两套配色（theme.rs），视图菜单切换；字号缩放由 theme.font_scale 驱动。
+//! - 运行：`cargo run -- [某个.md]`（无参数用内置示例）；`--selfcheck` 不开窗做纯逻辑自检。
+//!
+//! 系统要求（Linux）：Wayland 或 X11 会话 + Vulkan 驱动（blade 渲染）+ fontconfig 字体。
+
+use std::cell::{Cell, RefCell};
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
+
+use typemark::config;
+use typemark::editor::{
+    byte_at_utf16, line_col_at_byte, line_range, line_start, next_char_boundary, next_word_boundary,
+    backspace_kind, delete_kind, newline_kind, prev_char_boundary, prev_word_boundary, utf16_len,
+    word_range, EditOp, EditorBuf, Erase, Newline,
+};
+use typemark::image::{self, decode_scaled, ImageBox, ImageKind, ImageKey, ImageStore};
+use typemark::markdown::{self, HeightTable, Sizer, TocEntry};
+use typemark::mermaid::{self, MermaidState};
+use typemark::metrics::{self, COLUMN_PAD, COLUMN_W};
+use typemark::render::{
+    cell_live, cell_spec, cell_wrap_width, follow_link, hscroll_bar, index_at, jump_to_heading, live_content, live_range, live_text_top,
+    live_wrap_width, plain_runs, render_block_item, render_document, scroll_x_only, shape_live, shaped_line_counter, status_label_el,
+    text_el, toc_content_width, toc_font, toc_indent, update_active_heading, CodeScrolls, DragSelect,
+    Geoms, HScrollDrag, HScrollState, LiveMarks, LiveSpec, RenderOptions, Selection, SelectionState,
+    LiveContent, ShapedText, TextGeom, TOC_ROW_H,
+};
+use typemark::table::{self, CellPos, TableSpot};
+
+use typemark::theme::{
+    body_font_candidates, emoji_font_candidates, mono_font_candidates, pick_font_family,
+    pick_optional_family, Theme, ThemeName,
+};
+
+use gpui::{
+    actions, anchored, canvas, deferred, div, font, list, point, prelude::*, px, relative, size, App,
+    Application, AsyncApp, Bounds, ClipboardItem, Context, Corner, DispatchPhase, ElementInputHandler,
+    FocusHandle, HitboxBehavior, EntityInputHandler, KeyBinding, KeyDownEvent, ListAlignment, ListOffset,
+    ListState, MouseDownEvent, MouseMoveEvent, MouseUpEvent, MouseButton, Pixels, Point, SharedString,
+    TitlebarOptions, Window, WindowBounds, WindowOptions, UTF16Selection,
+};
+
+const SAMPLE_MD: &str = include_str!("sample.md");
+const SIDEBAR_WIDTH: f32 = 232.;
+/// 顶部菜单栏高度。
+const MENU_BAR_H: f32 = 36.;
+/// 超过这个大小的文档不再做全量整形(建表用估算,保证大文件打开不卡)。
+const SHAPE_LIMIT_BYTES: usize = 512 * 1024;
+/// 右侧滚动条占的宽度:落在这里的按下是拖滚动条,不当作点正文。
+const SCROLLBAR_STRIP: f32 = 14.;
+/// 滚动条拖拽状态：记录按下点相对滑块顶部的偏移
+/// 滚动条拖拽:锚点(按下时的 y 与百分比)固定不变,位移按它纯增量计算,
+/// 这样拖过尽头再拖回来时抓取偏移不会丢;`pct` 是当前百分比,滑块的绘制位置取自它。
+#[derive(Clone, Copy)]
+struct ScrollDrag {
+    press_y: gpui::Pixels,
+    press_pct: f32,
+    pct: f32,
+    /// 上次实际应用的目标（条目索引,条目内偏移按半像素取整）:
+    /// 鼠标微动产生的同一目标事件直接丢弃,避免整帧重绘白跑。
+    applied: Option<(usize, u32)>,
+}
+
+type DragState = Rc<RefCell<Option<ScrollDrag>>>;
+
+/// 一次鼠标命中:源码字节、光标是否落在所在视觉行的最左边,以及落在哪个表格单元格上。
+struct Hit {
+    byte: usize,
+    at_wrap_start: bool,
+    cell: Option<CellPos>,
+}
+
+actions!(
+    typemark,
+    [
+        OpenFile, ReloadSample, Quit, ZoomIn, ZoomOut, ZoomReset, ToggleTheme, ToggleSidebar,
+        CopySelection, CopyAllText, CopyMarkdown, ClearSelection, ToggleEditing, SaveFile, Undo,
+        Redo, Cut, Paste, SelectAll
+    ]
+);
+
+/// 本地文件系统 SVG 资源源:gpui 的 svg 元素按路径加载内容。
+struct FsAssetSource;
+
+impl gpui::AssetSource for FsAssetSource {
+    fn load(&self, path: &str) -> gpui::Result<Option<std::borrow::Cow<'static, [u8]>>> {
+        Ok(std::fs::read(path).ok().map(std::borrow::Cow::Owned))
+    }
+    fn list(&self, _path: &str) -> gpui::Result<Vec<SharedString>> {
+        Ok(Vec::new())
+    }
+}
+
+/// 窗口标题:有未保存的修改时星号前缀,之后是"文件名 - Typemark"。
+fn window_title(file_name: &str, dirty: bool) -> String {
+    if dirty {
+        format!("*{file_name} - Typemark")
+    } else {
+        format!("{file_name} - Typemark")
+    }
+}
+
+/// 路径里的文件名;取不到时退回整个路径。
+fn file_name_of(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+/// 全文指纹:判断"改完又撤销回原样"之后还有没有未保存的修改。
+fn text_hash(text: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut h);
+    h.finish()
+}
+
+/// 解析全文;空文档(或只有 frontmatter/空白)补一个空的段落块,光标才有地方落。
+fn parse_doc(source: &str) -> markdown::Document {
+    let mut doc = markdown::parse_document(source);
+    if doc.blocks.is_empty() {
+        let at = source.len();
+        doc.blocks.push(markdown::Block::Paragraph(Vec::new()));
+        doc.ranges.push(at..at);
+    }
+    doc
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+
+    if args.iter().any(|a| a == "--selfcheck") {
+        selfcheck();
+        return;
+    }
+    let dark = args.iter().any(|a| a == "--dark");
+
+    let file_arg = args.iter().find(|a| !a.starts_with("--"));
+    let (source, label, base_dir, file_path, title_name) = match file_arg {
+        Some(path) => match std::fs::read_to_string(path) {
+            Ok(text) => {
+                let path = std::path::Path::new(path);
+                let base = path.parent().map(|p| p.to_path_buf());
+                let file_path = PathBuf::from(path);
+                let name = file_name_of(&file_path);
+                (text, name.clone(), base, Some(file_path), name)
+            }
+            Err(err) => {
+                eprintln!("读取 {path} 失败：{err}，改用内置示例");
+                (SAMPLE_MD.to_string(), format!("内置示例（读取 {path} 失败）"), None, None, "sample.md".to_string())
+            }
+        },
+        None => (
+            SAMPLE_MD.to_string(),
+            "内置示例 sample.md".to_string(),
+            None,
+            None,
+            "sample.md".to_string(),
+        ),
+    };
+
+    // SVG 资源从本地文件系统读取(gpui 默认 AssetSource 只认打包资源,
+    // mermaid 渲染缓存和文档里的 .svg 图片都是绝对/相对文件路径)
+    Application::new().with_assets(FsAssetSource).run(move |cx: &mut App| {
+        // 配置文件（不存在则写出默认），附件目录供图片兜底解析
+        let config = config::load_or_create();
+        let attachments = std::sync::Arc::new(config.attachments);
+        // 启动时从系统字体探测正文/等宽族名，避免硬编码族名在别的机器上 panic
+        let installed = cx.text_system().all_font_names();
+        let theme = Theme::new(
+            if dark { ThemeName::Dark } else { ThemeName::Light },
+            pick_font_family(&installed, body_font_candidates()),
+            pick_font_family(&installed, mono_font_candidates()),
+            pick_optional_family(&installed, emoji_font_candidates()),
+        );
+
+        cx.bind_keys([
+            KeyBinding::new("ctrl-o", OpenFile, None),
+            KeyBinding::new("ctrl-q", Quit, None),
+            KeyBinding::new("cmd-q", Quit, None),
+            KeyBinding::new("ctrl-=", ZoomIn, None),
+            KeyBinding::new("ctrl-+", ZoomIn, None),
+            KeyBinding::new("ctrl--", ZoomOut, None),
+            KeyBinding::new("ctrl-0", ZoomReset, None),
+            KeyBinding::new("ctrl-t", ToggleTheme, None),
+            KeyBinding::new("ctrl-b", ToggleSidebar, None),
+            KeyBinding::new("ctrl-c", CopySelection, None),
+            KeyBinding::new("ctrl-shift-c", CopyAllText, None),
+            KeyBinding::new("ctrl-alt-c", CopyMarkdown, None),
+            KeyBinding::new("escape", ClearSelection, None),
+            KeyBinding::new("ctrl-e", ToggleEditing, None),
+            KeyBinding::new("ctrl-s", SaveFile, None),
+            KeyBinding::new("ctrl-z", Undo, None),
+            KeyBinding::new("ctrl-shift-z", Redo, None),
+            KeyBinding::new("ctrl-y", Redo, None),
+            KeyBinding::new("ctrl-x", Cut, None),
+            KeyBinding::new("ctrl-v", Paste, None),
+            KeyBinding::new("ctrl-a", SelectAll, None),
+        ]);
+        let bounds = Bounds::centered(None, size(px(1180.), px(780.)), cx);
+        let window = cx
+            .open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    titlebar: Some(TitlebarOptions {
+                        title: Some(SharedString::from(window_title(&title_name, false))),
+                        ..Default::default()
+                    }),
+                    window_min_size: Some(size(px(760.), px(420.))),
+                    ..Default::default()
+                },
+                |window, cx| {
+                    // 字体预热：cosmic-text 懒加载字体，首帧若按不完整字宽折行并缓存，
+                    // 字体加载完成后绘制变高 → 虚拟化列表按陈旧槽位裁切 → 文字重叠。
+                    // 开窗回调里先整形一段含 CJK/拉丁/数字的文本，把字体与整形缓存砸热。
+                    let warm = "生信AaBb123 西里尔Привет Emoji\u{1F600} 混排宽度基准";
+                    let _warm = window.text_system().shape_line(
+                        warm.to_string().into(),
+                        px(16.),
+                        &plain_runs(warm, font(theme.body_font.clone()), gpui::black(), &theme),
+                        None,
+                    );
+                    cx.new(|cx| Viewer::new(source, label, title_name, theme, base_dir, attachments.clone(), file_path, cx))
+                },
+            )
+            .expect("打开窗口失败");
+        // Wayland 后端开窗时不应用初始标题，打开后立刻补一次（之后标题变了才再设）；
+        // app_id 与 .desktop 的 StartupWMClass 保持一致，KDE 才能把窗口归组到启动器；
+        // 焦点放到根节点，快捷键动作（on_action）才能被接收
+        window
+            .update(cx, |viewer, window, cx| {
+                viewer.sync_title(window);
+                window.set_app_id("typemark");
+                window.focus(&viewer.focus_handle);
+                // 窗口关闭按钮:有未保存的修改时先问
+                let entity = cx.entity().downgrade();
+                window.on_window_should_close(cx, move |_window, cx| {
+                    entity.update(cx, |viewer, cx| viewer.confirm_before_close(cx)).unwrap_or(true)
+                });
+            })
+            .ok();
+        cx.activate(true);
+    });
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum MenuKind {
+    File,
+    View,
+    Edit,
+}
+
+struct Viewer {
+    /// 全文源码 + 光标/选区/撤销:文档内容的唯一来源。
+    buf: EditorBuf,
+    /// 全部文档块：与 list 渲染闭包共享（虚拟化后只有可见块会构建元素）
+    blocks: Arc<Vec<markdown::Block>>,
+    /// 各顶层块的源码字节区间(与 blocks 下标一一对应)。
+    block_ranges: Arc<Vec<Range<usize>>>,
+    /// YAML frontmatter 之后的位置:光标不进入 frontmatter。
+    meta_end: usize,
+    toc: Arc<Vec<TocEntry>>,
+    theme: Theme,
+    source_label: SharedString,
+    /// 窗口标题里的文件名(当前文件名)。
+    title_name: String,
+    /// 上次设置给系统的窗口标题:没变就不重复设置。
+    last_title: Option<String>,
+    stats: SharedString,
+    list_state: ListState,
+    toc_list_state: ListState,
+    /// 文档块的静态估算高度表:滚动条尺寸/位置/定位全程基于此,打开后恒定
+    height_table: Arc<HeightTable>,
+    toc_height_table: Arc<HeightTable>,
+    doc_drag: DragState,
+    toc_drag: DragState,
+    /// 当前高亮的目录块索引；由绘制阶段的 canvas 回调随滚动位置刷新，
+    /// 目录点击时直接写入以获得即时高亮（绘制回调随后校准）。
+    active_block_ix: Rc<Cell<Option<usize>>>,
+    selection: SelectionState,
+    last_click: Rc<RefCell<Option<(std::time::Instant, usize, usize)>>>,
+    open_menu: Option<MenuKind>,
+    /// 打开中的菜单弹窗位置:判断"点击是否落在菜单外"。
+    menu_bounds: Rc<Cell<Option<Bounds<gpui::Pixels>>>>,
+    show_sidebar: bool,
+    focus_handle: FocusHandle,
+    /// 侧边栏宽度（可拖拽调整，200–480px）
+    sidebar_width: Rc<Cell<f32>>,
+    /// 侧边栏分隔条拖拽状态:（按下时鼠标 x,按下时侧边栏宽）
+    sidebar_drag: Rc<RefCell<Option<(gpui::Pixels, f32)>>>,
+    /// 当前文档目录（相对路径图片的解析基准），None 表示内置示例
+    base_dir: Option<PathBuf>,
+    /// 附件目录列表（配置文件），图片文档目录找不到时依次兜底
+    attachments: Arc<Vec<String>>,
+    /// 文档里各图片的解析结果(地址 → 本地文件及尺寸/缺失/网络),只给新出现的地址分类
+    image_kinds: Arc<std::collections::HashMap<String, ImageKind>>,
+    /// 已解码的图片位图缓存:解码在后台按显示尺寸进行,缓存有上限。
+    images: Rc<RefCell<ImageStore>>,
+    /// 当前文档路径:Ctrl+S 直接保存;内置示例没有路径,走另存为。
+    file_path: Option<PathBuf>,
+    /// mermaid 块的渲染状态(内容哈希 → 状态),渲染层共享。
+    mermaid: Rc<RefCell<std::collections::HashMap<u64, MermaidState>>>,
+    /// 首次进入视野的 mermaid 源码队列:每帧的 scroll-spy 画布取出后派发后台渲染。
+    mermaid_queue: Rc<RefCell<Vec<String>>>,
+    /// 已派发后台渲染的 mermaid 内容哈希,防重复派发。
+    mermaid_inflight: Rc<RefCell<std::collections::HashSet<u64>>>,
+    /// 正文拖选手势状态(跨帧持久)
+    drag: Rc<DragSelect>,
+    /// 指针悬停在链接上的块
+    link_hover: Rc<Cell<Option<usize>>>,
+    /// 代码块横向滚动句柄:同一文档内跨帧复用。
+    code_scrolls: CodeScrolls,
+    /// 目录的横向滚动句柄(超宽标题横向查看 + 底部滑块)。
+    toc_scroll: gpui::ScrollHandle,
+    /// 目录内容宽度(px);换文档后置 0,下一帧重算。
+    toc_w: f32,
+    toc_hdrag: HScrollDrag,
+    /// 高度表建表时的文字宽度;0 表示待按实际宽度重建
+    table_width: f32,
+
+    // ── 编辑(Obsidian Live Preview 的块级形态) ──
+    /// 预览/编辑模式开关;false 为预览:只读,保留阅读态的单击选中/双击复制/点链接。
+    edit_mode: bool,
+    /// 光标是否已经落下。没有光标时整篇按渲染态显示,键盘输入也不入文。
+    caret_shown: bool,
+    /// 置位后的下一帧把光标滚进视野(光标刚移动过)。
+    reveal_caret: Rc<Cell<bool>>,
+    /// 最近一帧光标的屏幕矩形(IME 候选窗定位用)。
+    caret_rect: Rc<Cell<Option<Bounds<gpui::Pixels>>>>,
+    /// 本帧已绘制文本的几何登记表:鼠标位置 → 源码字节。
+    geoms: Geoms,
+    /// 上下移动时保持的横向位置(距当前块文字左缘的像素);横向移动或输入后作废。
+    sticky_x: Option<f32>,
+    /// 光标正好落在折行边界上时:true 归下一行行首,false 归上一行行尾。
+    caret_wrap_start: bool,
+    /// 光标所在的表格单元格(行, 列):最后一次主动进入的那一格。行尾少写的几个格位置重合,
+    /// 只看光标位置分不出是哪一格,要靠它记着。
+    cell: Option<CellPos>,
+    /// 鼠标按住正在拖选。
+    selecting: bool,
+    /// 拖选手势开始时的活动块:手势期间冻结不动。手势中途块切换形态(如点进代码块多出
+    /// 围栏行)会让文字回流,按下与拖到的字节就对不上;松手后才切到光标现在所在的块。
+    gesture_live: Option<usize>,
+    /// 上一下单击按下的位置和它点中的字节:双击的第二下按它来认字。
+    press: Option<(Point<gpui::Pixels>, usize, std::time::Instant)>,
+    /// 文档区(列表)的文字宽度:激活块的折行与键盘导航共用。
+    text_width: f32,
+    /// 上次打开/保存时的全文指纹。
+    saved_hash: Option<u64>,
+    dirty: bool,
+    /// 最近一次保存失败的原因:退出确认层里显示,提示用户重试;保存成功即清空。
+    save_error: Option<String>,
+    /// 有未保存的修改却要退出:正在窗口里询问(保存并退出 / 不保存 / 取消)。
+    quit_prompt: bool,
+}
+
+impl Viewer {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        source: String,
+        label: String,
+        title_name: String,
+        theme: Theme,
+        base_dir: Option<PathBuf>,
+        attachments: Arc<Vec<String>>,
+        file_path: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut viewer = Self {
+            buf: EditorBuf::default(),
+            blocks: Arc::new(Vec::new()),
+            block_ranges: Arc::new(Vec::new()),
+            meta_end: 0,
+            toc: Arc::new(Vec::new()),
+            theme,
+            source_label: label.into(),
+            title_name,
+            last_title: None,
+            stats: String::new().into(),
+            // 不用 measure_all：它会测量全部条目（大文档内存暴涨）。
+            // 滚动条改用估算总高度 + scroll_to 条目级跳转（见 render_scrollbar）
+            list_state: ListState::new(0, ListAlignment::Top, px(600.)),
+            toc_list_state: ListState::new(0, ListAlignment::Top, px(200.)),
+            height_table: Arc::new(HeightTable::uniform(0, 0.0)),
+            toc_height_table: Arc::new(HeightTable::uniform(0, TOC_ROW_H)),
+            doc_drag: Rc::new(RefCell::new(None)),
+            toc_drag: Rc::new(RefCell::new(None)),
+            active_block_ix: Rc::new(Cell::new(None)),
+            selection: Rc::new(RefCell::new(None)),
+            last_click: Rc::new(RefCell::new(None)),
+            open_menu: None,
+            menu_bounds: Rc::new(Cell::new(None)),
+            show_sidebar: true,
+            focus_handle: cx.focus_handle(),
+            sidebar_width: Rc::new(Cell::new(SIDEBAR_WIDTH)),
+            sidebar_drag: Rc::new(RefCell::new(None)),
+            base_dir,
+            attachments: attachments.clone(),
+            image_kinds: Arc::new(std::collections::HashMap::new()),
+            images: Rc::new(RefCell::new(ImageStore::new(image::IMAGE_CACHE_BUDGET))),
+            file_path,
+            mermaid: Rc::new(RefCell::new(std::collections::HashMap::new())),
+            mermaid_queue: Rc::new(RefCell::new(Vec::new())),
+            mermaid_inflight: Rc::new(RefCell::new(std::collections::HashSet::new())),
+            drag: Rc::new(DragSelect::default()),
+            link_hover: Rc::new(Cell::new(None)),
+            code_scrolls: Rc::new(RefCell::new(std::collections::HashMap::new())),
+            toc_scroll: gpui::ScrollHandle::new(),
+            toc_w: 0.0,
+            toc_hdrag: Rc::new(Cell::new(None)),
+            table_width: 0.0,
+            edit_mode: false,
+            caret_shown: false,
+            reveal_caret: Rc::new(Cell::new(false)),
+            caret_rect: Rc::new(Cell::new(None)),
+            geoms: Rc::new(RefCell::new(Vec::new())),
+            sticky_x: None,
+            caret_wrap_start: false,
+            cell: None,
+            selecting: false,
+            gesture_live: None,
+            press: None,
+            text_width: COLUMN_W,
+            saved_hash: None,
+            dirty: false,
+            save_error: None,
+            quit_prompt: false,
+        };
+        viewer.load_source(source, cx);
+        viewer
+    }
+
+    fn metrics(&self) -> metrics::Metrics {
+        metrics::Metrics::new(self.theme.font_scale)
+    }
+
+    /// 条目尺寸变化后(缩放、文末留白)让列表重新测量条目,并保持滚动位置。
+    /// 已测量的条目默认不会重测,不重测的话新尺寸会和记录的槽位对不上,文字互相重叠。
+    fn remeasure_items(&self) {
+        let top = self.list_state.logical_scroll_top();
+        self.list_state.reset(self.blocks.len());
+        self.list_state.scroll_to(top);
+    }
+
+    /// 按当前字号缩放与文字宽度重建高度表(滚动条的恒定坐标系)。
+    /// 行数用真实字体整形,与绘制结果一致;过大的文档改用估算。
+    fn rebuild_height_table(&mut self, width: f32, text_system: Arc<gpui::WindowTextSystem>) {
+        let started = std::time::Instant::now();
+        let m = self.metrics();
+        let images = |url: &str| self.image_box(url, &m);
+        let table = if self.buf.text.len() <= SHAPE_LIMIT_BYTES {
+            let counter = shaped_line_counter(self.theme.clone(), text_system);
+            HeightTable::build(&self.blocks, &m, width, Sizer { lines: &counter, image: &images })
+        } else {
+            HeightTable::build(&self.blocks, &m, width, Sizer { lines: Sizer::estimated().lines, image: &images })
+        };
+        if std::env::var_os("GPUI_MD_PROFILE").is_some() {
+            eprintln!(
+                "height table: {} blocks, width {width}, total {:.0}px, {:?}",
+                self.blocks.len(),
+                table.total,
+                started.elapsed()
+            );
+        }
+        self.height_table = Arc::new(table);
+        self.table_width = width;
+    }
+
+    /// 某张图片在版面里占的区域(渲染与高度表共用同一结果)。
+    fn image_box(&self, url: &str, m: &metrics::Metrics) -> ImageBox {
+        self.image_kinds
+            .get(url)
+            .map(|kind| kind.box_in(m))
+            .unwrap_or(ImageBox::Note)
+    }
+
+    /// 用新的 Markdown 源文本重建文档/目录/统计，清空选区。
+    fn load_source(&mut self, source: String, cx: &mut Context<Self>) {
+        let doc = parse_doc(&source);
+        self.stats = format!("{} 块 · {} 字符", doc.blocks.len(), source.chars().count()).into();
+        self.saved_hash = Some(text_hash(&source));
+        self.dirty = false;
+        self.buf = EditorBuf::new(source);
+        self.caret_shown = false;
+        self.sticky_x = None;
+        self.caret_wrap_start = false;
+        self.selecting = false;
+        self.apply_parsed(doc);
+        self.mermaid.borrow_mut().clear();
+        self.mermaid_inflight.borrow_mut().clear();
+
+        self.active_block_ix.set(None);
+        *self.selection.borrow_mut() = None;
+        self.drag.mouse_down.set(false);
+        self.drag.anchor.set(None);
+        self.code_scrolls.borrow_mut().clear();
+        // 上一篇文档的位图全部作废:连同窗口图集里的纹理一起释放
+        for bitmap in self.images.borrow_mut().clear() {
+            cx.drop_image(bitmap, None);
+        }
+        self.toc_scroll.set_offset(gpui::Point::default());
+        self.toc_hdrag.set(None);
+        self.toc_w = 0.0;
+        // 虚拟化列表的条目数随文档变化；reset 同时回到顶部
+        self.list_state.reset(self.blocks.len());
+        self.toc_list_state.reset(self.toc.len());
+        self.toc_height_table = Arc::new(HeightTable::uniform(self.toc.len(), TOC_ROW_H));
+        self.refresh_images();
+        // 先给估算表立即可用;下一帧按实际文字宽度换成精确表
+        let m = self.metrics();
+        let images = |url: &str| self.image_box(url, &m);
+        self.height_table = Arc::new(HeightTable::build(
+            &self.blocks,
+            &m,
+            COLUMN_W,
+            Sizer { lines: Sizer::estimated().lines, image: &images },
+        ));
+        self.table_width = 0.0;
+    }
+
+    /// 采纳一次解析结果:块、块区间、frontmatter 位置、目录。
+    fn apply_parsed(&mut self, doc: markdown::Document) {
+        self.toc = Arc::new(markdown::collect_headings(&doc.blocks));
+        self.meta_end = doc.meta_end;
+        self.block_ranges = Arc::new(doc.ranges);
+        self.blocks = Arc::new(doc.blocks);
+    }
+
+    /// 给文档里新出现的图片地址做解析(已有的复用,编辑时不必每次读文件头)。
+    fn refresh_images(&mut self) {
+        let mut urls = Vec::new();
+        image::collect_urls(&self.blocks, &mut urls);
+        let mut kinds = (*self.image_kinds).clone();
+        for url in urls {
+            if !kinds.contains_key(&url) {
+                let kind = ImageKind::classify(&url, self.base_dir.as_deref(), &self.attachments);
+                kinds.insert(url, kind);
+            }
+        }
+        self.image_kinds = Arc::new(kinds);
+    }
+
+    fn copy_text(&mut self, text: String, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        cx.notify();
+    }
+
+    fn copy_selection(&mut self, _action: &CopySelection, _window: &mut Window, cx: &mut Context<Self>) {
+        // 编辑模式:复制编辑器选区里的源码;没有选区(或在阅读模式)时退回阅读态的选区
+        let text = match (self.editing(), self.buf.selection()) {
+            (true, Some((a, b))) if a < b => Some(self.buf.text[a..b].to_string()),
+            _ => match self.selection.borrow().as_ref() {
+                Some(Selection::Inline { text, .. } | Selection::CodeBlock { text, .. }) => Some(text.clone()),
+                None => None,
+            },
+        };
+        if let Some(text) = text {
+            self.copy_text(text, cx);
+        }
+    }
+
+    fn clear_selection(&mut self, _action: &ClearSelection, _window: &mut gpui::Window, cx: &mut Context<Self>) {
+        // Esc 的优先级:先取消退出确认,再关菜单,都没开才清选区
+        if self.quit_prompt {
+            self.quit_prompt = false;
+            cx.notify();
+            return;
+        }
+        if self.open_menu.take().is_some() {
+            self.menu_bounds.set(None);
+            cx.notify();
+            return;
+        }
+        if self.edit_mode {
+            // 编辑模式:清掉编辑器选区(光标留在原地)
+            if self.buf.selection().is_some() {
+                self.buf.set_cursor(self.buf.cursor, false);
+                cx.notify();
+            }
+            return;
+        }
+        if self.selection.borrow_mut().take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn zoom(&mut self, delta: f32, cx: &mut Context<Self>) {
+        let scale = (self.theme.font_scale + delta).clamp(0.7, 2.0);
+        if (scale - self.theme.font_scale).abs() > 1e-6 {
+            self.theme.font_scale = scale;
+            // 行高/折行都随字号变化:条目重测,高度表按新字号重建
+            self.table_width = 0.0;
+            self.remeasure_items();
+            cx.notify();
+        }
+    }
+
+    fn zoom_in(&mut self, _action: &ZoomIn, _window: &mut gpui::Window, cx: &mut Context<Self>) {
+        self.zoom(0.1, cx);
+    }
+
+    fn zoom_out(&mut self, _action: &ZoomOut, _window: &mut gpui::Window, cx: &mut Context<Self>) {
+        self.zoom(-0.1, cx);
+    }
+
+    fn zoom_reset(&mut self, _action: &ZoomReset, _window: &mut gpui::Window, cx: &mut Context<Self>) {
+        if (self.theme.font_scale - 1.0).abs() > 1e-6 {
+            self.theme.font_scale = 1.0;
+            self.table_width = 0.0;
+            self.remeasure_items();
+            cx.notify();
+        }
+    }
+
+    fn toggle_theme(&mut self, _action: &ToggleTheme, _window: &mut gpui::Window, cx: &mut Context<Self>) {
+        self.theme = self.theme.toggled_theme();
+        cx.notify();
+    }
+
+    fn toggle_sidebar(&mut self, _action: &ToggleSidebar, _window: &mut gpui::Window, cx: &mut Context<Self>) {
+        self.show_sidebar = !self.show_sidebar;
+        cx.notify();
+    }
+
+    fn copy_all_text(&mut self, _action: &CopyAllText, _window: &mut gpui::Window, cx: &mut Context<Self>) {
+        let text = markdown::document_to_plain_text(&self.blocks);
+        self.copy_text(text, cx);
+    }
+
+    fn copy_markdown(&mut self, _action: &CopyMarkdown, _window: &mut gpui::Window, cx: &mut Context<Self>) {
+        self.copy_text(self.buf.text.clone(), cx);
+    }
+
+    /// 退出(Ctrl+Q、菜单):没有未保存的修改直接退;有的话先在窗口里问一下。
+    fn quit_app(&mut self, _action: &Quit, _window: &mut gpui::Window, cx: &mut Context<Self>) {
+        if self.dirty {
+            self.quit_prompt = true;
+            cx.notify();
+        } else {
+            cx.quit();
+        }
+    }
+
+    /// 窗口关闭按钮:没有未保存的修改可以关;有的话弹出确认,这一下不关。
+    fn confirm_before_close(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.dirty {
+            return true;
+        }
+        self.quit_prompt = true;
+        cx.notify();
+        false
+    }
+
+    fn quit_save(&mut self, _event: &gpui::ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.save_and_quit(window, cx);
+    }
+
+    fn save_and_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.save_file(&SaveFile, window, cx);
+        // 保存成功(dirty 已清)才退出;失败或另存为被取消时留在确认层里,原因已在层里显示
+        if !self.dirty {
+            cx.quit();
+        } else {
+            self.quit_prompt = true;
+            cx.notify();
+        }
+    }
+
+    fn quit_discard(&mut self, _event: &gpui::ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        cx.quit();
+    }
+
+    fn quit_cancel(&mut self, _event: &gpui::ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        self.quit_prompt = false;
+        cx.notify();
+    }
+
+    fn reload_sample(&mut self, _action: &ReloadSample, _window: &mut gpui::Window, cx: &mut Context<Self>) {
+        self.source_label = "内置示例 sample.md".into();
+        self.title_name = "sample.md".into();
+        self.base_dir = None;
+        self.file_path = None;
+        self.load_source(SAMPLE_MD.to_string(), cx);
+        cx.notify();
+    }
+
+    fn open_file_dialog(&mut self, _action: &OpenFile, _window: &mut gpui::Window, cx: &mut Context<Self>) {
+        // kdialog/zenity 是独立进程窗口，阻塞调用期间本窗口暂不重绘但对话框本身完全可用；
+        // 异步方案需要 gpui 的 AsyncApp 闭包推断，这里选择最简单可靠的做法
+        if let Some(path) = pick_markdown_file() {
+            self.open_path(&path, cx);
+        }
+    }
+
+    fn open_path(&mut self, path: &PathBuf, cx: &mut Context<Self>) {
+        match std::fs::read_to_string(path) {
+            Ok(text) => {
+                let name = file_name_of(path);
+                self.source_label = name.clone().into();
+                self.title_name = name;
+                self.base_dir = path.parent().map(|p| p.to_path_buf());
+                self.file_path = Some(path.clone());
+                self.load_source(text, cx);
+                cx.notify();
+            }
+            Err(err) => eprintln!("读取 {} 失败：{}", path.display(), err),
+        }
+    }
+
+    /// 滚动条跳转后的目录同步回调:按即将出现在视口顶部的条目算出当前章节。
+    fn active_sync(&self) -> std::sync::Arc<dyn Fn(usize)> {
+        let toc = self.toc.clone();
+        let active = self.active_block_ix.clone();
+        let toc_list = self.toc_list_state.clone();
+        std::sync::Arc::new(move |top_ix| {
+            update_active_heading(&toc, top_ix, &active, &toc_list);
+        })
+    }
+
+    /// 绘制阶段的滚动同步回调：随滚动更新高亮；有变化才 notify，不会形成渲染循环。
+    /// 虚拟化列表下用 logical_scroll_top 的条目索引近似定位当前章节。
+    /// 本帧进入视野的图片也在这里排队，交给后台线程按显示尺寸解码。
+    fn scroll_spy_canvas(
+        &self,
+        view_id: gpui::EntityId,
+        entity: gpui::WeakEntity<Viewer>,
+    ) -> gpui::Canvas<()> {
+        let active_cell = self.active_block_ix.clone();
+        let list_state = self.list_state.clone();
+        let toc_list_state = self.toc_list_state.clone();
+        let toc = self.toc.clone();
+        let images = self.images.clone();
+        let mermaid_queue = self.mermaid_queue.clone();
+        let mermaid_inflight = self.mermaid_inflight.clone();
+        canvas(
+            move |_, _, _| {},
+            move |_, (), _window, cx| {
+                let top_ix = list_state.logical_scroll_top().item_ix;
+                let changed = update_active_heading(&toc, top_ix, &active_cell, &toc_list_state);
+                for key in images.borrow_mut().startable() {
+                    spawn_image_decode(cx, entity.clone(), key);
+                }
+                // 首次进入视野的 mermaid 块在这里派发后台渲染
+                for text in mermaid_queue.borrow_mut().drain(..) {
+                    let key = mermaid::content_key(&text);
+                    let mut inflight = mermaid_inflight.borrow_mut();
+                    if inflight.insert(key) {
+                        drop(inflight);
+                        spawn_mermaid_render(cx, entity.clone(), text);
+                    }
+                }
+                if changed {
+                    cx.notify(view_id);
+                }
+            },
+        )
+    }
+}
+
+/// 后台解码一张图片,完成后写回缓存并刷新界面;被淘汰的位图连同窗口图集纹理一起释放。
+fn spawn_image_decode(cx: &mut App, entity: gpui::WeakEntity<Viewer>, key: ImageKey) {
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let path = key.path.clone();
+        let max = key.max;
+        let result = cx
+            .background_executor()
+            .spawn(async move {
+                let result = decode_scaled(&path, max);
+                // 解码的瞬时峰值(原图像素 + 缩放副本)用完即释放,glibc 的 arena 不主动
+                // 还页,滚动长文后 RSS 会停在峰值上;主动裁一把,内存回到"几十兆"量级
+                unsafe { libc::malloc_trim(0) };
+                result
+            })
+            .await;
+        let _ = entity.update(cx, |viewer, cx| {
+            let evicted = viewer.images.borrow_mut().finish(&key, result);
+            for bitmap in evicted {
+                cx.drop_image(bitmap, None);
+            }
+            cx.notify();
+        });
+    })
+    .detach();
+}
+
+impl Viewer {
+    // ──────────────── 编辑:状态 ────────────────
+
+    /// 编辑模式且已落下光标:这时键盘/剪贴板操作才生效。
+    fn editing(&self) -> bool {
+        self.edit_mode && self.caret_shown && !self.quit_prompt
+    }
+
+    /// 光标可以到达的最小位置:有 frontmatter 时不进入 frontmatter(阅读态不显示它)。
+    fn editable_start(&self) -> usize {
+        if self.meta_end > 0 {
+            self.block_ranges.first().map_or(self.buf.text.len(), |r| r.start)
+        } else {
+            0
+        }
+    }
+
+    /// 某个源码位置所属的顶层块:块之间的空行归上面那块,第一块之前归第一块。
+    fn block_at(&self, byte: usize) -> usize {
+        self.block_ranges.partition_point(|r| r.start <= byte).saturating_sub(1)
+    }
+
+    /// 光标所在的块(按源码形态显示的那块);没有光标或在阅读模式时为 None。
+    /// 拖选手势期间冻结在按下时的块上(见 `gesture_live`),松手后才跟随光标切换。
+    fn live_block(&self) -> Option<usize> {
+        if self.selecting {
+            return self.gesture_live;
+        }
+        (self.edit_mode && self.caret_shown && !self.blocks.is_empty()).then(|| self.block_at(self.buf.cursor))
+    }
+
+    /// 光标横向移动或输入之后:作废上下移动时保持的横向位置。
+    fn caret_moved(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sticky_x = None;
+        self.after_caret_move(window, cx);
+    }
+
+    /// 光标换位置之后的收尾:下一帧把它滚进视野,IME 候选窗跟着走。
+    fn after_caret_move(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_cell();
+        self.caret_shown = true;
+        self.reveal_caret.set(true);
+        self.reveal_caret_line(window);
+        window.invalidate_character_coordinates();
+        cx.notify();
+    }
+
+    /// 把光标那一行滚进视野(上下各留一行)。光标所在的块整个在视口外时列表根本没为它构建元素,
+    /// 绘制阶段拿不到光标矩形,所以按高度表算出这一行的位置直接滚;
+    /// 高度表与实际排版差出来的零头,由绘制阶段的光标矩形补齐。
+    fn reveal_caret_line(&mut self, window: &Window) {
+        let cursor = self.buf.cursor;
+        let ix = self.block_at(cursor);
+        let cells = self.table_cells(ix).cloned();
+        let Some((_, shaped, row)) = self.caret_row(cursor, window) else { return };
+        let table = &self.height_table;
+        let top = self.list_state.logical_scroll_top();
+        let view_h = f32::from(self.list_state.viewport_bounds().size.height);
+        if view_h <= 0.0 {
+            return;
+        }
+        let view_top = table.item_top(top.item_ix) + f32::from(top.offset_in_item);
+        let line_h = shaped.line_height();
+        let caret_top = match &cells {
+            Some(cells) => self.table_caret_top(ix, cells, row, line_h),
+            None => {
+                table.item_top(ix) + live_text_top(&self.blocks[ix], &self.metrics(), ix == 0) + row as f32 * line_h
+            }
+        };
+        let target = if caret_top < view_top + line_h {
+            (caret_top - line_h).max(0.0)
+        } else if caret_top + line_h > view_top + view_h - line_h {
+            caret_top + 2.0 * line_h - view_h
+        } else {
+            return;
+        };
+        let item = (0..=self.blocks.len()).rev().find(|&j| table.item_top(j) <= target).unwrap_or(0);
+        self.list_state
+            .scroll_to(ListOffset { item_ix: item, offset_in_item: px(target - table.item_top(item)) });
+    }
+
+    /// 一次会改动全文的操作:改缓冲 → 重新解析 → 增量更新高度表/目录/列表。
+    /// `edit` 返回这次编辑(没有实际改动返回 None,什么都不发生)。
+    fn edit(
+        &mut self,
+        edit: impl FnOnce(&mut EditorBuf) -> Option<EditOp>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (old_blocks, old_ranges, old_toc) =
+            (self.blocks.clone(), self.block_ranges.clone(), self.toc.clone());
+        let old_top = self.list_state.logical_scroll_top();
+        let Some(op) = edit(&mut self.buf) else { return };
+
+        let doc = parse_doc(&self.buf.text);
+        let toc = markdown::collect_headings(&doc.blocks);
+        // 滚动位置:让编辑前贴着视口顶部的那段文字,编辑后还贴着视口顶部
+        let top = anchored_top(&old_ranges, old_top, &doc.ranges, &op, &self.height_table, &self.metrics());
+        let toc_changed = *old_toc != toc;
+        self.apply_parsed(doc);
+        self.dirty = self.saved_hash != Some(text_hash(&self.buf.text));
+        self.stats =
+            format!("{} 块 · {} 字符", self.blocks.len(), self.buf.text.chars().count()).into();
+
+        // 高度表只重算变化的那一段:新旧文档逐块比较,没变的块沿用旧高度
+        let m = self.metrics();
+        let width = if self.table_width > 1.0 { self.table_width } else { COLUMN_W };
+        let counter = shaped_line_counter(self.theme.clone(), window.text_system().clone());
+        let lines: &dyn Fn(&[markdown::Inline], f32, f32) -> f32 =
+            if self.buf.text.len() <= SHAPE_LIMIT_BYTES { &counter } else { Sizer::estimated().lines };
+        let images = |url: &str| self.image_box(url, &m);
+        self.height_table = Arc::new(HeightTable::rebuild_around(
+            &self.height_table,
+            &old_blocks,
+            &self.blocks,
+            &m,
+            width,
+            Sizer { lines, image: &images },
+        ));
+        self.refresh_images();
+        // 列表全部重新测量(可见条目每帧本来就会重测),滚动位置按源码锚点恢复
+        self.list_state.reset(self.blocks.len());
+        self.list_state.scroll_to(top);
+        // 目录:标题没变就不动它(重置会把目录滚回顶部)
+        if toc_changed {
+            let toc_top = self.toc_list_state.logical_scroll_top();
+            self.toc_list_state.reset(self.toc.len());
+            self.toc_list_state.scroll_to(toc_top);
+            self.toc_height_table = Arc::new(HeightTable::uniform(self.toc.len(), TOC_ROW_H));
+            self.toc_w = 0.0;
+        }
+        self.caret_wrap_start = false;
+        self.after_caret_move(window, cx);
+    }
+
+    // ──────────────── 编辑:动作 ────────────────
+
+    /// Ctrl+E 或顶栏的切换:预览(只读)↔ 编辑。切到编辑模式后点一下正文落下光标。
+    fn toggle_editing(&mut self, _action: &ToggleEditing, _window: &mut Window, cx: &mut Context<Self>) {
+        self.edit_mode = !self.edit_mode;
+        self.caret_shown = false;
+        self.cell = None;
+        self.sticky_x = None;
+        self.selecting = false;
+        self.reveal_caret.set(false);
+        self.selection.borrow_mut().take();
+        cx.notify();
+    }
+
+    /// 顶栏的切换按钮:已经是这个模式就不动。
+    fn set_edit_mode(&mut self, edit: bool, cx: &mut Context<Self>) {
+        if self.edit_mode != edit {
+            self.edit_mode = edit;
+            self.caret_shown = false;
+            self.cell = None;
+            self.sticky_x = None;
+            self.selecting = false;
+            self.reveal_caret.set(false);
+            self.selection.borrow_mut().take();
+            cx.notify();
+        }
+    }
+
+    fn undo(&mut self, _action: &Undo, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.editing() {
+            return;
+        }
+        self.edit(|buf| buf.undo(), window, cx);
+    }
+
+    fn redo(&mut self, _action: &Redo, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.editing() {
+            return;
+        }
+        self.edit(|buf| buf.redo(), window, cx);
+    }
+
+    fn cut(&mut self, _action: &Cut, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.editing() {
+            return;
+        }
+        if let Some(text) = self.buf.selected_text().map(str::to_string) {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+        self.edit(|buf| buf.delete_selection(), window, cx);
+    }
+
+    fn paste(&mut self, _action: &Paste, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.editing() {
+            return;
+        }
+        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            // 单元格里:竖线转义、换行并成空格;行尾少写的格先补到行上
+            let text = if self.active_cell().is_some() {
+                self.materialize_cell(window, cx);
+                table::escape(&text)
+            } else {
+                text
+            };
+            self.edit(|buf| buf.insert(&text), window, cx);
+        }
+    }
+
+    fn select_all(&mut self, _action: &SelectAll, _window: &mut Window, cx: &mut Context<Self>) {
+        if !self.editing() {
+            return;
+        }
+        self.buf.select_all();
+        cx.notify();
+    }
+
+    fn save_file(&mut self, _action: &SaveFile, _window: &mut Window, cx: &mut Context<Self>) {
+        let path = match self.file_path.clone() {
+            Some(path) => path,
+            None => {
+                let Some(path) = pick_save_file() else { return };
+                self.file_path = Some(path.clone());
+                path
+            }
+        };
+        match std::fs::write(&path, self.buf.text.as_bytes()) {
+            Ok(()) => {
+                self.title_name = file_name_of(&path);
+                self.source_label = self.title_name.clone().into();
+                self.base_dir = path.parent().map(|p| p.to_path_buf());
+                self.saved_hash = Some(text_hash(&self.buf.text));
+                self.dirty = false;
+                self.save_error = None;
+                // 退出确认开着时按 Ctrl+S 保存成功:改动已落盘,收起确认接着编辑
+                self.quit_prompt = false;
+            }
+            Err(err) => {
+                // 原因留给退出确认层显示,未保存标记保持不动
+                let message = format!("{}:{}", path.display(), err);
+                eprintln!("保存失败:{message}");
+                self.save_error = Some(message);
+            }
+        }
+        cx.notify();
+    }
+
+    /// 窗口标题只在文件名或未保存状态变了的时候才重新设置(每帧都设会让 Wayland 每帧发一次请求)。
+    fn sync_title(&mut self, window: &mut Window) {
+        let title = window_title(&self.title_name, self.dirty);
+        if self.last_title.as_deref() != Some(title.as_str()) {
+            window.set_window_title(&title);
+            self.last_title = Some(title);
+        }
+    }
+
+    /// mermaid 请求闭包:渲染层首次见到某块时把源码排队(画布阶段统一派发)。
+    fn mermaid_requester(&self) -> Rc<dyn Fn(String)> {
+        let queue = self.mermaid_queue.clone();
+        Rc::new(move |text: String| queue.borrow_mut().push(text))
+    }
+
+    // ──────────────── 编辑:键盘 ────────────────
+
+    /// 编辑模式的按键:导航、删除、回车、Tab。返回是否处理了(处理了就不再往下传,
+    /// 否则平台会把它当成要输入的字符送进输入法接口)。剪贴板/撤销类快捷键走 action。
+    fn editor_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.editing() {
+            return false;
+        }
+        let ks = &event.keystroke;
+        let (shift, ctrl) = (ks.modifiers.shift, ks.modifiers.control);
+        let in_cell = self.active_cell().is_some();
+        match ks.key.as_str() {
+            "left" if in_cell => self.table_horizontal(-1, shift, ctrl, window, cx),
+            "right" if in_cell => self.table_horizontal(1, shift, ctrl, window, cx),
+            "left" => self.move_horizontal(-1, shift, ctrl, window, cx),
+            "right" => self.move_horizontal(1, shift, ctrl, window, cx),
+            "up" => self.move_vertical(-1, shift, window, cx),
+            "down" => self.move_vertical(1, shift, window, cx),
+            "home" => self.move_line_edge(true, shift, ctrl, window, cx),
+            "end" => self.move_line_edge(false, shift, ctrl, window, cx),
+            "pageup" => self.move_page(-1, shift, window, cx),
+            "pagedown" => self.move_page(1, shift, window, cx),
+            "enter" | "return" | "kp-enter" if in_cell && !ctrl => self.table_enter(window, cx),
+            "tab" if in_cell && !ctrl => self.table_tab(shift, window, cx),
+            "backspace" if in_cell => self.table_erase(true, ctrl, window, cx),
+            "delete" if in_cell => self.table_erase(false, ctrl, window, cx),
+            "backspace" if !ctrl => {
+                let kind = self.erase_kind(true);
+                self.edit(|buf| buf.erase(kind, true), window, cx)
+            }
+            "backspace" => self.edit(|buf| buf.delete_word_backward(), window, cx),
+            "delete" if !ctrl => {
+                let kind = self.erase_kind(false);
+                self.edit(|buf| buf.erase(kind, false), window, cx)
+            }
+            "delete" => self.edit(|buf| buf.delete_word_forward(), window, cx),
+            "enter" | "return" | "kp-enter" if !ctrl => {
+                let kind = self.newline_kind();
+                self.edit(|buf| buf.newline(&kind), window, cx)
+            }
+            "tab" if !ctrl => self.edit(|buf| buf.insert("    "), window, cx),
+            _ => return false,
+        }
+        true
+    }
+
+    /// 回车:代码块、HTML(以及表格前后的空行)逐行原样,只换一行;列表、引用按行首标记续行或退出;
+    /// 其它块(段落、标题)空一行另起一块,只换一行的话 Markdown 会把它当成同一段里的软换行。
+    /// 表格单元格里的回车另走 [`Self::table_enter`]。
+    fn newline_kind(&self) -> Newline {
+        let cursor = self.buf.cursor;
+        match self.blocks.get(self.block_at(cursor)) {
+            Some(markdown::Block::Code { .. } | markdown::Block::Table { .. } | markdown::Block::RawHtml(_)) => {
+                Newline::Plain
+            }
+            Some(markdown::Block::List { .. } | markdown::Block::Quote(_)) => {
+                let line = line_range(&self.buf.text, cursor);
+                newline_kind(&self.buf.text[line.clone()], cursor - line.start)
+            }
+            _ => Newline::Paragraph,
+        }
+    }
+
+    /// 退格/向前删:有选区,或光标在代码块、HTML(以及表格前后的空行)这类逐行原样的块里时只删字符;
+    /// 其它块里光标在行首/行尾时按块结构处理(去掉列表标记、并块)。
+    /// 表格单元格里的删除另走 [`Self::table_erase`]。
+    fn erase_kind(&self, backward: bool) -> Erase {
+        let raw = matches!(
+            self.blocks.get(self.block_at(self.buf.cursor)),
+            Some(markdown::Block::Code { .. } | markdown::Block::Table { .. } | markdown::Block::RawHtml(_))
+        );
+        if raw || self.buf.selection().is_some() {
+            return Erase::Char;
+        }
+        let cursor = self.buf.cursor;
+        if backward { backspace_kind(&self.buf.text, cursor, true) } else { delete_kind(&self.buf.text, cursor, true) }
+    }
+
+    fn move_horizontal(&mut self, dir: isize, extend: bool, word: bool, window: &mut Window, cx: &mut Context<Self>) {
+        // 没按 Shift 时先把选区收起:往左到选区头,往右到选区尾
+        if !extend && !word
+            && let Some((a, b)) = self.buf.selection()
+        {
+            self.buf.set_cursor(if dir < 0 { a } else { b }, false);
+            self.caret_wrap_start = false;
+            self.after_caret_move(window, cx);
+            return;
+        }
+        let cur = self.buf.cursor;
+        let target = if word {
+            if dir < 0 { prev_word_boundary(&self.buf.text, cur) } else { next_word_boundary(&self.buf.text, cur) }
+        } else if dir < 0 {
+            prev_char_boundary(&self.buf.text, cur)
+        } else {
+            next_char_boundary(&self.buf.text, cur)
+        };
+        let target = self.clamp_focus(target, self.buf.anchor);
+        self.buf.set_cursor(target.max(self.editable_start()), extend);
+        self.caret_wrap_start = false;
+        self.caret_moved(window, cx);
+    }
+
+    /// 第 ix 块按源码形态显示时的范围、整形结果与排版规格(`cursor` 决定它显示到哪一行)。
+    fn shape_of(&self, ix: usize, cursor: usize, window: &Window) -> Option<(Range<usize>, ShapedText, LiveSpec)> {
+        if let Some(cells) = self.table_cells(ix) {
+            // 表格:光标所在的单元格按行内原文显示;表格前后的空行是一个占位行
+            let pos = if cursor == self.buf.cursor {
+                self.active_cell()?
+            } else {
+                match table::spot(cells, &self.buf.text, cursor) {
+                    TableSpot::Cell(pos) => pos,
+                    TableSpot::Line { .. } => return self.shape_blank_line(cursor, window),
+                }
+            };
+            return self.shape_cell(ix, pos, window);
+        }
+        let block = self.blocks.get(ix)?;
+        let range = live_range(&self.block_ranges, ix, cursor, &self.buf.text);
+        let content = live_content(block, range.clone(), &self.buf.text, LiveMarks::default(), &self.theme, &self.metrics());
+        let wrap = live_wrap_width(self.text_width, &content.spec);
+        Some((range, shape_live(&window.text_system(), &content, wrap)?, content.spec))
+    }
+
+    /// 光标所在视觉行(折行后的一行):所在块的显示范围、整形结果、行号。
+    fn caret_row(&self, cursor: usize, window: &Window) -> Option<(Range<usize>, ShapedText, usize)> {
+        let (range, shaped, _) = self.shape_of(self.block_at(cursor), cursor, window)?;
+        let row = shaped.caret_row(cursor.saturating_sub(range.start), self.caret_wrap_start)?;
+        Some((range, shaped, row))
+    }
+
+    /// 视觉行第 `row` 行上横坐标 `x` 处的字节(相对显示范围起点)。
+    fn byte_at_x(shaped: &ShapedText, x: f32, row: usize) -> usize {
+        shaped.index_for_position(x, row as f32 * shaped.line_height() + shaped.line_height() / 2.0)
+    }
+
+    fn move_line_edge(&mut self, home: bool, extend: bool, whole_doc: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let cur = self.buf.cursor;
+        let mut at_wrap_start = false;
+        let target = if whole_doc {
+            if home { self.editable_start() } else { self.buf.text.len() }
+        } else {
+            if matches!(self.table_spot(), Some(TableSpot::Line { .. })) {
+                // 表格前/后的空行:按源码里的那一行取行首/行尾
+                let r = line_range(&self.buf.text, cur);
+                if home { r.start } else { r.end }
+            } else {
+                match self.caret_row(cur, window) {
+                    Some((range, shaped, row)) => {
+                        if home {
+                            // 行首正好是折行边界(折出来的续行):光标归这一行
+                            let (start, wrapped) = shaped.row_start(row).unwrap_or((0, false));
+                            at_wrap_start = wrapped;
+                            range.start + start
+                        } else {
+                            range.start + Self::byte_at_x(&shaped, f32::MAX, row)
+                        }
+                    }
+                    None => {
+                        let r = line_range(&self.buf.text, cur);
+                        if home { r.start } else { r.end }
+                    }
+                }
+            }
+        };
+        self.caret_wrap_start = at_wrap_start;
+        self.buf.set_cursor(target.max(self.editable_start()), extend);
+        self.caret_moved(window, cx);
+    }
+
+    /// 上/下一视觉行;跨块时横向位置随两块文字左缘的不同换算(列表缩进、引用竖线)。
+    fn move_vertical(&mut self, dir: isize, extend: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let cur = self.buf.cursor;
+        let ix = self.block_at(cur);
+        match self.table_spot() {
+            // 单元格内:本格的视觉行 → 同列的上一行/下一行 → 走出表格
+            Some(TableSpot::Cell(_)) => return self.table_vertical(dir, extend, window, cx),
+            // 表格上方/下方的空行:朝表格方向走就进首行/末行(扩选不进表格),背着表格走就到相邻的块
+            Some(TableSpot::Line { above }) => {
+                let dx = self.sticky_x.unwrap_or(0.0);
+                let toward = if above { 1 } else { -1 };
+                if dir == toward {
+                    if !extend {
+                        self.enter_table(ix, toward, dx, window, cx);
+                    }
+                } else if !self.step_out_of_table(ix, dir, dx, extend, window, cx) {
+                    self.sticky_x = None;
+                }
+                return;
+            }
+            None => {}
+        }
+        let at_start = self.caret_wrap_start;
+        let placed = self.shape_of(ix, cur, window).and_then(|(range, from, from_spec)| {
+            let row = from.caret_row(cur.saturating_sub(range.start), at_start)?;
+            // 上下移动期间保持横向位置:到短行行尾被钳住,回到长行时恢复
+            let x = from.caret_position(cur.saturating_sub(range.start), at_start)?.0;
+            let dx = self.sticky_x.unwrap_or(x);
+            Some((range, from, from_spec, row, dx))
+        });
+        let Some((range, from, from_spec, row, dx)) = placed else {
+            self.move_vertical_fallback(dir, extend, window, cx);
+            return;
+        };
+        self.sticky_x = Some(dx);
+        let last = from.line_count().saturating_sub(1);
+        let (target, at_start) = if (dir < 0 && row > 0) || (dir > 0 && row < last) {
+            let to_row = (row as isize + dir) as usize;
+            let byte = Self::byte_at_x(&from, dx, to_row);
+            (range.start + byte, Self::on_row_start(&from, to_row, byte))
+        } else {
+            let next = ix as isize + dir;
+            if next < 0 || next >= self.blocks.len() as isize {
+                // 已经是全文的第一/最后一行:退到这一行的行首/行尾
+                (range.start + Self::byte_at_x(&from, if dir < 0 { 0.0 } else { f32::MAX }, row), false)
+            } else {
+                let j = next as usize;
+                if self.table_cells(j).is_some() {
+                    // 进表格:按横向位置落到首行/末行里最近的单元格;扩选不跨进表格
+                    if extend {
+                        let edge = range.start + Self::byte_at_x(&from, if dir < 0 { 0.0 } else { f32::MAX }, row);
+                        self.buf.set_cursor(edge, true);
+                        self.after_caret_move(window, cx);
+                    } else {
+                        self.enter_table(j, dir, dx - from_spec.inset, window, cx);
+                    }
+                    return;
+                }
+                let start = self.block_ranges.get(j).map_or(0, |r| r.start);
+                let Some((to_range, to, to_spec)) = self.shape_of(j, start, window) else {
+                    self.move_vertical_fallback(dir, extend, window, cx);
+                    return;
+                };
+                let row = if dir < 0 { to.line_count().saturating_sub(1) } else { 0 };
+                let byte = Self::byte_at_x(&to, (dx - from_spec.inset + to_spec.inset).max(0.0), row);
+                (to_range.start + byte, Self::on_row_start(&to, row, byte))
+            }
+        };
+        self.caret_wrap_start = at_start;
+        self.buf.set_cursor(target.max(self.editable_start()), extend);
+        self.after_caret_move(window, cx);
+    }
+
+    /// 竖向移到第 `row` 行、落在字节 `byte` 上:这一行是折行出来的续行而字节正是它的行首时,
+    /// 光标归这一行(否则按默认画在上一行行尾)。
+    fn on_row_start(shaped: &ShapedText, row: usize, byte: usize) -> bool {
+        shaped.row_start(row).is_some_and(|(start, wrapped)| wrapped && start == byte)
+    }
+
+    /// 整形拿不到时的兜底:按源码里的硬行上下移,保持字符列。
+    fn move_vertical_fallback(&mut self, dir: isize, extend: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let text = &self.buf.text;
+        let (line, col) = line_col_at_byte(text, self.buf.cursor);
+        let line = (line as isize + dir).clamp(0, text.matches('\n').count() as isize) as usize;
+        let start = line_start(text, line);
+        let end = line_range(text, start).end;
+        let byte = text[start..end].char_indices().nth(col).map_or(end, |(b, _)| start + b);
+        self.caret_wrap_start = false;
+        self.buf.set_cursor(byte.max(self.editable_start()), extend);
+        self.after_caret_move(window, cx);
+    }
+
+    /// 翻页:移动约一屏的行数(逐行走,到全文首/末行就停)。
+    fn move_page(&mut self, dir: isize, extend: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let viewport = f32::from(self.list_state.viewport_bounds().size.height);
+        let line_h = self.shape_of(self.block_at(self.buf.cursor), self.buf.cursor, window)
+            .map_or(self.metrics().line(), |(_, shaped, _)| shaped.line_height());
+        let rows = ((viewport * 0.9) / line_h.max(1.0)).clamp(1.0, 200.0) as usize;
+        for _ in 0..rows {
+            self.move_vertical(dir, extend, window, cx);
+        }
+    }
+
+    // ──────────────── 编辑:表格 ────────────────
+
+    /// 第 ix 块是顶层表格时,返回它各单元格的源码区间。
+    fn table_cells(&self, ix: usize) -> Option<&markdown::TableCells> {
+        match self.blocks.get(ix) {
+            Some(markdown::Block::Table { cells, .. }) => Some(cells),
+            _ => None,
+        }
+    }
+
+    /// 光标在表格块里的落点;不在表格里返回 None。
+    fn table_spot(&self) -> Option<TableSpot> {
+        let cells = self.table_cells(self.block_at(self.buf.cursor))?;
+        Some(table::spot(cells, &self.buf.text, self.buf.cursor))
+    }
+
+    /// 光标所在的单元格,不在单元格里返回 None。
+    fn active_cell(&self) -> Option<CellPos> {
+        let (cur, text) = (self.buf.cursor, self.buf.text.as_str());
+        let cells = self.table_cells(self.block_at(cur))?;
+        self.cell.filter(|pos| table::holds(cells, *pos, cur)).or_else(|| match table::spot(cells, text, cur) {
+            TableSpot::Cell(pos) => Some(pos),
+            TableSpot::Line { .. } => None,
+        })
+    }
+
+    /// 光标所在单元格的内容区间。
+    fn cell_range(&self) -> Option<Range<usize>> {
+        let cells = self.table_cells(self.block_at(self.buf.cursor))?;
+        table::content(cells, &self.buf.text, self.active_cell()?)
+    }
+
+    /// 光标动了之后:进了表格就记下所在单元格(渲染、键盘导航都认它);
+    /// 落在竖线、对齐线上时归进最近的格。记着的那一格还对得上就不动。
+    /// 光标在格的内容或两侧空白里(刚敲的空格后面)就原地不动,不然接着打字会插到空格前面。
+    fn sync_cell(&mut self) {
+        let (cur, text) = (self.buf.cursor, self.buf.text.as_str());
+        let cells = self.table_cells(self.block_at(cur)).cloned();
+        self.cell = self.cell.filter(|pos| cells.as_ref().is_some_and(|c| table::holds(c, *pos, cur)));
+        let (Some(cells), false) = (cells, self.cell.is_some()) else { return };
+        let TableSpot::Cell(pos) = table::spot(&cells, text, cur) else { return };
+        let byte = table::settle(&cells, text, pos, cur);
+        if byte != cur {
+            self.buf.set_cursor(byte, self.buf.anchor.is_some());
+        }
+        self.cell = Some(pos);
+    }
+
+    /// 扩选时选区的终点能到哪:锚点在单元格里,终点不出这一格;锚点在表外而终点落进了单元格,原地不动。
+    /// `anchor` 是选区锚点(拖动刚开始、缓冲区里还没有选区时是按下的位置)。
+    fn clamp_focus(&self, target: usize, anchor: Option<usize>) -> usize {
+        let Some(anchor) = anchor else { return target };
+        let text = self.buf.text.as_str();
+        let cell_of = |byte: usize| -> Option<Range<usize>> {
+            let cells = self.table_cells(self.block_at(byte))?;
+            match table::spot(cells, text, byte) {
+                TableSpot::Cell(pos) => table::content(cells, text, pos),
+                TableSpot::Line { .. } => None,
+            }
+        };
+        // 锚点所在的格:行尾少写的格靠记着的那一格认
+        let anchor_cell = self
+            .cell
+            .filter(|pos| self.table_cells(self.block_at(anchor)).is_some_and(|c| table::holds(c, *pos, anchor)))
+            .and_then(|pos| self.table_cells(self.block_at(anchor)).and_then(|c| table::content(c, text, pos)))
+            .or_else(|| cell_of(anchor));
+        match (anchor_cell, cell_of(target)) {
+            (Some(g), _) => target.clamp(g.start, g.end),
+            (None, Some(_)) => self.buf.cursor,
+            (None, None) => target,
+        }
+    }
+
+    /// 某个表格单元格按行内原文显示时的范围、整形结果与排版规格(键盘导航用,与绘制同一套整形)。
+    fn shape_cell(&self, ix: usize, pos: CellPos, window: &Window) -> Option<(Range<usize>, ShapedText, LiveSpec)> {
+        let cells = self.table_cells(ix)?;
+        let range = table::display(cells, &self.buf.text, pos, self.buf.cursor)?;
+        let marks = LiveMarks { selection: self.buf.selection().map(|(a, b)| a..b), marked: self.buf.marked_range() };
+        let m = self.metrics();
+        let mut content = cell_live(range, &self.buf.text, &marks, &self.theme, &m)?;
+        content.spec = cell_spec(self.text_width, &self.theme, &m, table::cols(cells), pos.col);
+        let wrap = cell_wrap_width(self.text_width, &m, table::cols(cells));
+        let shaped = shape_live(window.text_system(), &content, Some(wrap))?;
+        Some((content.range.clone(), shaped, content.spec))
+    }
+
+    /// 表格前/后空行上的光标行:一个空格的占位文本,只为算出光标的位置。
+    fn shape_blank_line(&self, cursor: usize, window: &Window) -> Option<(Range<usize>, ShapedText, LiveSpec)> {
+        let m = self.metrics();
+        let spec = LiveSpec {
+            font_size: m.em(1.0),
+            line_h: metrics::LINE_H,
+            inset: 0.0,
+            mono_box: false,
+            bold: false,
+            color: self.theme.text,
+        };
+        let content = LiveContent {
+            range: cursor..cursor + 1,
+            text: " ".to_string(),
+            runs: plain_runs(" ", font(self.theme.body_font.clone()), self.theme.text, &self.theme),
+            links: Vec::new(),
+            spec,
+        };
+        let shaped = shape_live(window.text_system(), &content, Some(self.text_width.max(1.0)))?;
+        Some((content.range, shaped, content.spec))
+    }
+
+    /// 表格里光标那一行的顶端(高度表坐标):上一帧画出来的这段文字的顶端 + 行数;
+    /// 整张表还没画过(在视口外)就按行数估一个位置,只为把它滚进视野。
+    fn table_caret_top(&self, ix: usize, cells: &markdown::TableCells, row: usize, line_h: f32) -> f32 {
+        let table = &self.height_table;
+        let spot = self.table_spot();
+        let painted = {
+            let geoms = self.geoms.borrow();
+            let found = match spot {
+                Some(TableSpot::Cell(pos)) => geoms.iter().rev().find(|g| g.cell == Some(pos)),
+                _ => geoms.iter().rev().find(|g| g.id == gpui::ElementId::from(("md-live-line", ix))),
+            };
+            found.map(|g| {
+                let top = self.list_state.logical_scroll_top();
+                let doc_top = table.item_top(top.item_ix) + f32::from(top.offset_in_item);
+                doc_top + f32::from(g.bounds.top()) - f32::from(self.list_state.viewport_bounds().top())
+            })
+        };
+        painted.unwrap_or_else(|| {
+            let top = table.item_top(ix);
+            let at = match spot {
+                Some(TableSpot::Line { above: true }) => 0.0,
+                Some(TableSpot::Line { above: false }) => 1.0,
+                Some(TableSpot::Cell(pos)) => (pos.row as f32 + 0.5) / table::row_count(cells) as f32,
+                None => 0.5,
+            };
+            top + (table.item_top(ix + 1) - top) * at
+        }) + row as f32 * line_h
+    }
+
+    /// 阅读列里的横向位置落在表格的哪一列。
+    fn col_at_x(&self, cols: usize, abs_x: f32) -> usize {
+        let m = self.metrics();
+        let pad = m.table_pad_x();
+        let mut best = 0;
+        let mut best_d = f32::MAX;
+        for col in 0..cols {
+            let spec = cell_spec(self.text_width, &self.theme, &m, cols, col);
+            let (lo, hi) = (spec.inset - pad, spec.inset + cell_wrap_width(self.text_width, &m, cols) + pad);
+            let d = if abs_x < lo { lo - abs_x } else if abs_x > hi { abs_x - hi } else { 0.0 };
+            if d < best_d {
+                best_d = d;
+                best = col;
+            }
+        }
+        best
+    }
+
+    /// 单元格里的左/右:在本格的文字里走(按词移动钳在格的两端);到了格的左/右边缘,
+    /// 去上一格的末尾或下一格的开头(逐行首尾相接,首格向左、末格向右不动)。扩选不出这一格。
+    fn table_horizontal(&mut self, dir: isize, extend: bool, word: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.sticky_x = None;
+        // 没按 Shift 时先把选区收起:往左到选区头,往右到选区尾
+        if !extend && !word && let Some((a, b)) = self.buf.selection() {
+            self.buf.set_cursor(if dir < 0 { a } else { b }, false);
+            self.caret_wrap_start = false;
+            self.after_caret_move(window, cx);
+            return;
+        }
+        let cur = self.buf.cursor;
+        let ix = self.block_at(cur);
+        let Some(pos) = self.active_cell() else { return };
+        let Some(cells) = self.table_cells(ix) else { return };
+        let Some(range) = table::content(cells, &self.buf.text, pos) else { return };
+        // 扩选只到内容的边缘:选区不进两侧的空白
+        let Some(raw) = table::raw(cells, pos) else { return };
+        let raw = if extend { range.clone() } else { raw.clone() };
+        let target = table::step(&self.buf.text, &range, &raw, cur, dir, word).or_else(|| {
+            // 按词移动到了头:停在单元格边缘
+            word.then_some(if dir < 0 { range.start } else { range.end }).filter(|byte| *byte != cur)
+        });
+        if let Some(target) = target {
+            self.caret_wrap_start = false;
+            self.buf.set_cursor(target, extend);
+            self.after_caret_move(window, cx);
+            return;
+        }
+        if extend {
+            // 扩选不出单元格:再往外没有可去的位置
+            return;
+        }
+        // 单元格边缘:去上一格的末尾 / 下一格的开头
+        let k = table::index(cells, pos) as isize + dir;
+        if k < 0 {
+            return;
+        }
+        let Some(next) = table::at_index(cells, k as usize) else { return };
+        let Some(g) = table::content(cells, &self.buf.text, next) else { return };
+        self.cell = Some(next);
+        self.caret_wrap_start = false;
+        self.buf.set_cursor(if dir < 0 { g.end } else { g.start }, false);
+        self.after_caret_move(window, cx);
+    }
+
+    /// 单元格里的上/下:先在本格的视觉行之间走;到了格子的上/下边缘,去同列的上一行/下一行;
+    /// 表头向上、末行向下就走出表格(末行下面没有内容时补一个空段落)。扩选不出这一格。
+    fn table_vertical(&mut self, dir: isize, extend: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let cur = self.buf.cursor;
+        let ix = self.block_at(cur);
+        let Some(pos) = self.active_cell() else { return };
+        let Some((range, from, spec)) = self.shape_cell(ix, pos, window) else { return };
+        let at_start = self.caret_wrap_start;
+        let rel = cur.saturating_sub(range.start);
+        let (Some(row), Some((x, _))) = (from.caret_row(rel, at_start), from.caret_position(rel, at_start)) else { return };
+        // 上下移动期间保持横向位置:到短行行尾被钳住,回到长行时恢复
+        let dx = self.sticky_x.unwrap_or(x);
+        self.sticky_x = Some(dx);
+        let last = from.line_count().saturating_sub(1);
+        if (dir < 0 && row > 0) || (dir > 0 && row < last) {
+            let to_row = (row as isize + dir) as usize;
+            let byte = Self::byte_at_x(&from, dx, to_row);
+            self.caret_wrap_start = Self::on_row_start(&from, to_row, byte);
+            self.buf.set_cursor(range.start + byte.min(range.len()), extend);
+            self.after_caret_move(window, cx);
+            return;
+        }
+        if extend {
+            // 扩选不出单元格:停在格的上/下边缘
+            let edge = if dir < 0 { range.start } else { range.end };
+            if edge != cur {
+                self.caret_wrap_start = false;
+                self.buf.set_cursor(edge, true);
+                self.after_caret_move(window, cx);
+            }
+            return;
+        }
+        let target_row = pos.row as isize + dir;
+        let rows = self.table_cells(ix).map_or(0, table::row_count);
+        if target_row >= 0 && (target_row as usize) < rows {
+            // dx 是相对这一格文字左缘的距离,同一列的格文字左缘相同
+            self.enter_cell(ix, CellPos { row: target_row as usize, col: pos.col }, dir < 0, dx + spec.inset, window, cx);
+            return;
+        }
+        let abs_x = dx + spec.inset;
+        if !self.step_out_of_table(ix, dir, abs_x, false, window, cx) {
+            self.sticky_x = None;
+            if dir > 0 {
+                self.append_paragraph_after(ix, window, cx);
+            } else {
+                // 全文第一行:退到这一格的开头
+                self.caret_wrap_start = false;
+                self.buf.set_cursor(range.start, false);
+                self.after_caret_move(window, cx);
+            }
+        }
+    }
+
+    /// 光标落进第 `ix` 块表格的 `pos` 格:从下面进来落在末行、从上面进来落在首行,横向取离 `abs_x` 最近的位置。
+    fn enter_cell(
+        &mut self,
+        ix: usize,
+        pos: CellPos,
+        from_below: bool,
+        abs_x: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some((range, to, spec)) = self.shape_cell(ix, pos, window) else { return false };
+        let row = if from_below { to.line_count().saturating_sub(1) } else { 0 };
+        let x = (abs_x - spec.inset).max(0.0);
+        let byte = Self::byte_at_x(&to, x, row);
+        self.sticky_x = Some(x);
+        self.caret_wrap_start = Self::on_row_start(&to, row, byte);
+        self.cell = Some(pos);
+        self.buf.set_cursor(range.start + byte.min(range.len()), false);
+        self.after_caret_move(window, cx);
+        true
+    }
+
+    /// 走进第 `ix` 块(表格):按横向位置落到首行(从上往下)或末行(从下往上)里最近的单元格。
+    fn enter_table(&mut self, ix: usize, dir: isize, abs_x: f32, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(cells) = self.table_cells(ix) else { return false };
+        let rows = table::row_count(cells);
+        if rows == 0 {
+            return false;
+        }
+        let pos = CellPos { row: if dir < 0 { rows - 1 } else { 0 }, col: self.col_at_x(table::cols(cells), abs_x) };
+        self.enter_cell(ix, pos, dir < 0, abs_x, window, cx)
+    }
+
+    /// 从表格(单元格或表格前后的空行)走到上面/下面那一块;`abs_x` 是光标在阅读列里的横向位置。
+    /// 那一侧没有别的块时返回 false。
+    fn step_out_of_table(
+        &mut self,
+        ix: usize,
+        dir: isize,
+        abs_x: f32,
+        extend: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let next = ix as isize + dir;
+        if next < 0 || next >= self.blocks.len() as isize {
+            return false;
+        }
+        let j = next as usize;
+        if self.table_cells(j).is_some() {
+            return !extend && self.enter_table(j, dir, abs_x, window, cx);
+        }
+        self.cell = None;
+        let start = self.block_ranges.get(j).map_or(0, |r| r.start);
+        if let Some((to_range, to, to_spec)) = self.shape_of(j, start, window) {
+            let row = if dir < 0 { to.line_count().saturating_sub(1) } else { 0 };
+            let x = (abs_x - to_spec.inset).max(0.0);
+            let byte = Self::byte_at_x(&to, x, row);
+            self.sticky_x = Some(x);
+            self.caret_wrap_start = Self::on_row_start(&to, row, byte);
+            self.buf.set_cursor(to_range.start + byte, extend);
+        } else {
+            self.sticky_x = None;
+            self.caret_wrap_start = false;
+            self.buf.set_cursor(start, extend);
+        }
+        self.after_caret_move(window, cx);
+        true
+    }
+
+    /// 单元格里的回车:去下一行同列的格(光标落到格的开头);末行回车在下面加一行。
+    fn table_enter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ix = self.block_at(self.buf.cursor);
+        let Some(cells) = self.table_cells(ix) else { return };
+        let Some(pos) = self.active_cell() else { return };
+        let next = CellPos { row: pos.row + 1, col: pos.col };
+        if next.row < table::row_count(cells) {
+            if let Some(g) = table::content(cells, &self.buf.text, next) {
+                self.cell = Some(next);
+                self.sticky_x = None;
+                self.caret_wrap_start = false;
+                self.buf.set_cursor(g.start, false);
+                self.after_caret_move(window, cx);
+            }
+            return;
+        }
+        self.table_new_row(pos.col, window, cx);
+    }
+
+    /// Tab / Shift+Tab:去下一格(光标落到格的开头)/ 上一格(光标落到格的末尾);末格再按 Tab 在下面加一行。
+    fn table_tab(&mut self, backward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let ix = self.block_at(self.buf.cursor);
+        let Some(cells) = self.table_cells(ix) else { return };
+        let Some(pos) = self.active_cell() else { return };
+        let k = table::index(cells, pos) as isize + if backward { -1 } else { 1 };
+        if k < 0 {
+            return;
+        }
+        if let Some(next) = table::at_index(cells, k as usize) {
+            if let Some(g) = table::content(cells, &self.buf.text, next) {
+                self.cell = Some(next);
+                self.sticky_x = None;
+                self.caret_wrap_start = false;
+                self.buf.set_cursor(if backward { g.end } else { g.start }, false);
+                self.after_caret_move(window, cx);
+            }
+            return;
+        }
+        if !backward {
+            self.table_new_row(0, window, cx);
+        }
+    }
+
+    /// 在光标所在行的下面加一个空行(沿用这一行的写法),光标落到新行第 `col` 格。
+    fn table_new_row(&mut self, col: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let ix = self.block_at(self.buf.cursor);
+        let Some(cells) = self.table_cells(ix).cloned() else { return };
+        let Some(pos) = self.active_cell() else { return };
+        let row = pos.row + 1;
+        let Some((at, text, caret)) = table::new_row(&cells, &self.buf.text, pos.row, col) else { return };
+        self.cell = Some(CellPos { row, col });
+        self.sticky_x = None;
+        self.edit(
+            |buf| {
+                let op = buf.replace_range(at, at, &text);
+                buf.set_cursor(caret, false);
+                Some(op)
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// 末行向下走、表格后面没有别的块:在表格后面补一个空段落(与表格隔一个空行),光标落到那一行。
+    fn append_paragraph_after(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(cells) = self.table_cells(ix).cloned() else { return };
+        let last = table::row_count(&cells).saturating_sub(1);
+        let Some(line) = table::row_line(&cells, &self.buf.text, last) else { return };
+        // 紧挨着表格行的下一行会被当成表格的一行:先保证空出一行
+        let mut at = line.end;
+        let mut had = 0;
+        while had < 2 && (self.buf.text[at..].starts_with('\n') || self.buf.text[at..].starts_with("\r\n")) {
+            at += if self.buf.text[at..].starts_with("\r\n") { 2 } else { 1 };
+            had += 1;
+        }
+        let add = "\n".repeat(2 - had);
+        let caret = at + add.len();
+        self.cell = None;
+        self.sticky_x = None;
+        if add.is_empty() {
+            self.buf.set_cursor(caret, false);
+            self.after_caret_move(window, cx);
+        } else {
+            self.edit(
+                |buf| {
+                    let op = buf.replace_range(at, at, &add);
+                    buf.set_cursor(caret, false);
+                    Some(op)
+                },
+                window,
+                cx,
+            );
+        }
+    }
+
+    /// 单元格里的退格/向前删:只删本格里的字,`\|` 当一个字;格的左/右边缘上不动(不删分隔竖线)。
+    fn table_erase(&mut self, backward: bool, word: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.buf.selection().is_some() {
+            self.edit(|buf| buf.delete_selection(), window, cx);
+            return;
+        }
+        let cur = self.buf.cursor;
+        let Some(range) = self.cell_range() else { return };
+        let Some(raw) = self.typing_cell().and_then(|(c, pos)| table::raw(&c, pos).cloned()) else { return };
+        let Some(target) = table::step(&self.buf.text, &range, &raw, cur, if backward { -1 } else { 1 }, word) else {
+            return;
+        };
+        self.edit(|buf| buf.erase_range(cur.min(target), cur.max(target), backward), window, cx);
+    }
+
+    /// 正在输入的单元格:区间表与格的位置(光标在单元格里时)。
+    fn typing_cell(&self) -> Option<(markdown::TableCells, CellPos)> {
+        let cells = self.table_cells(self.block_at(self.buf.cursor))?.clone();
+        Some((cells, self.active_cell()?))
+    }
+
+    /// 光标在行尾少写的格里:先把这一格补到行上,光标落到格里,之后的输入才落在这一格。
+    /// 返回是否补过(补过之后文本变了)。
+    fn materialize_cell(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some((cells, pos)) = self.typing_cell() else { return false };
+        if !table::is_missing(&cells, &self.buf.text, pos) {
+            return false;
+        }
+        let Some((range, new, caret)) = table::content(&cells, &self.buf.text, pos)
+            .and_then(|g| table::insertion(&cells, &self.buf.text, pos, g, ""))
+        else {
+            return false;
+        };
+        self.edit(
+            |buf| {
+                let op = buf.replace_range(range.start, range.end, &new);
+                buf.set_cursor(caret, false);
+                Some(op)
+            },
+            window,
+            cx,
+        );
+        true
+    }
+
+    // ──────────────── 编辑:鼠标 ────────────────
+
+    /// 屏幕位置 → 源码字节 + 光标是否落在所在视觉行的最左边(折行出来的续行行首上的光标归这一行)。
+    /// 先看是否正落在某段文字上;落在某个块的条目里(图片、留白、代码框边距)就取该块里最近的文字行;
+    /// 都不在就取全文最近的文字行。
+    fn hit_test(&self, pos: Point<gpui::Pixels>) -> Option<Hit> {
+        let geoms = self.geoms.borrow();
+        if let Some(g) = geoms.iter().rev().find(|g| g.bounds.contains(&pos)) {
+            let (byte, at_wrap_start) = self.byte_at_geom(g, pos);
+            return Some(Hit { byte, at_wrap_start, cell: g.cell });
+        }
+        let item = self.item_at(pos);
+        let in_item: Vec<&TextGeom> =
+            geoms.iter().filter(|g| item.is_some_and(|(ix, _)| g.block_ix == ix)).collect();
+        // 表格:点在单元格的空白、内边距上时按"哪一行哪一列"落到格上
+        // (空格没有文字,按最近的文字找会落到别的格)
+        if item.is_some_and(|(ix, _)| self.table_cells(ix).is_some()) {
+            let cells: Vec<&TextGeom> = in_item.iter().copied().filter(|g| g.cell.is_some()).collect();
+            let pad = self.metrics().table_pad_y() + 4.0;
+            if let Some(g) = table_cell_hit(&cells, pos, pad) {
+                let inside = point(
+                    pos.x.clamp(g.bounds.left(), g.bounds.right()),
+                    pos.y.clamp(g.bounds.top(), g.bounds.bottom()),
+                );
+                let (byte, at_wrap_start) = self.byte_at_geom(g, inside);
+                return Some(Hit { byte, at_wrap_start, cell: g.cell });
+            }
+        }
+        if let Some((g, disp)) = nearest_text(in_item.iter().copied(), pos) {
+            // 把位置钳进文字范围后再看它在行内的哪里
+            let inside = point(
+                pos.x.clamp(g.bounds.left(), g.bounds.right()),
+                pos.y.clamp(g.bounds.top(), g.bounds.bottom()),
+            );
+            return Some(Hit {
+                byte: g.map.to_source(&self.buf.text, disp),
+                at_wrap_start: self.byte_at_geom(g, inside).1,
+                cell: g.cell,
+            });
+        }
+        // 块里没有文字(图片、mermaid 图、分隔线):按上下半块落到块首或块尾
+        if let Some((ix, bounds)) = item {
+            let r = self.block_ranges.get(ix)?;
+            let top_half = f32::from(pos.y) < f32::from(bounds.top()) + f32::from(bounds.size.height) / 2.0;
+            let end = r.start + self.buf.text.get(r.clone()).map_or(0, |s| s.trim_end().len());
+            return Some(Hit { byte: if top_half { r.start } else { end }, at_wrap_start: false, cell: None });
+        }
+        if let Some((g, disp)) = nearest_text(geoms.iter(), pos) {
+            let inside = point(
+                pos.x.clamp(g.bounds.left(), g.bounds.right()),
+                pos.y.clamp(g.bounds.top(), g.bounds.bottom()),
+            );
+            return Some(Hit {
+                byte: g.map.to_source(&self.buf.text, disp),
+                at_wrap_start: self.byte_at_geom(g, inside).1,
+                cell: g.cell,
+            });
+        }
+        let byte = if f32::from(pos.y) < f32::from(self.list_state.viewport_bounds().top()) {
+            self.editable_start()
+        } else {
+            self.buf.text.len()
+        };
+        Some(Hit { byte, at_wrap_start: false, cell: None })
+    }
+
+    /// 某个源码字节在表格块里的落点(不在表格里返回 None)。
+    fn spot_at(&self, byte: usize) -> Option<TableSpot> {
+        let cells = self.table_cells(self.block_at(byte))?;
+        Some(table::spot(cells, &self.buf.text, byte))
+    }
+
+    /// 某段文字(窗口坐标)上的位置 → 源码字节,以及它是否就是所在视觉行的行首。
+    fn byte_at_geom(&self, g: &TextGeom, pos: Point<gpui::Pixels>) -> (usize, bool) {
+        let text = &self.buf.text;
+        let byte = g.map.to_source(text, index_at(&g.layout, pos));
+        let row_start = g.map.to_source(text, index_at(&g.layout, point(g.bounds.left(), pos.y)));
+        (byte, byte == row_start)
+    }
+
+    /// 位置落在哪个块的条目里(列表条目首尾相接,条目之间没有空隙)。
+    fn item_at(&self, pos: Point<gpui::Pixels>) -> Option<(usize, Bounds<gpui::Pixels>)> {
+        let mut ix = self.list_state.logical_scroll_top().item_ix;
+        while let Some(b) = self.list_state.bounds_for_item(ix) {
+            if pos.y < b.top() {
+                return None;
+            }
+            if pos.y <= b.bottom() {
+                return Some((ix, b));
+            }
+            ix += 1;
+        }
+        None
+    }
+
+    /// 位置上是不是链接文字(编辑模式下 Ctrl+点击才打开)。
+    fn link_at(&self, pos: Point<gpui::Pixels>) -> Option<String> {
+        let geoms = self.geoms.borrow();
+        let g = geoms.iter().rev().find(|g| g.bounds.contains(&pos))?;
+        let disp = index_at(&g.layout, pos);
+        g.links.iter().find(|(r, _)| r.contains(&disp)).map(|(_, url)| url.clone())
+    }
+
+    fn mouse_down(
+        &mut self,
+        pos: Point<gpui::Pixels>,
+        clicks: usize,
+        extend: bool,
+        ctrl: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus_handle.focus(window);
+        // 先记下手势开始时的活动块:本次手势里形态保持不变,字节映射才稳定
+        self.gesture_live = self.live_block();
+        let Some(Hit { byte: hit_byte, at_wrap_start, cell }) = self.hit_test(pos) else { return };
+        let mut byte = hit_byte.max(self.editable_start());
+        // 点在表格单元格上:光标落进这一格(格里的空白处也算)
+        if let Some(pos) = cell
+            && let Some(g) =
+                self.table_cells(self.block_at(byte)).and_then(|c| table::content(c, &self.buf.text, pos))
+        {
+            byte = byte.clamp(g.start, g.end);
+        }
+        self.cell = cell;
+        // 点一下就是新的横向位置:上下移动保持的列、折行边界上的归属都作废
+        self.sticky_x = None;
+        self.caret_wrap_start = false;
+        // 双击的第一下落下光标时,所在块已经换成源码形态,列表、引用的文字会横移;
+        // 第二下鼠标没挪动的话还按第一下点中的字来选词,不然会选到旁边的字
+        let same_spot = |press: &(Point<gpui::Pixels>, usize, std::time::Instant)| {
+            press.2.elapsed().as_millis() < 600
+                && f32::from((pos.x - press.0.x).abs()) <= 6.0
+                && f32::from((pos.y - press.0.y).abs()) <= 6.0
+        };
+        if clicks == 2 && let Some((_, hit, _)) = self.press.filter(same_spot) {
+            byte = hit;
+        }
+        match clicks {
+            2 => {
+                let r = word_range(&self.buf.text, byte);
+                self.buf.select(r.start, r.end);
+            }
+            _ if clicks >= 3 => {
+                // 表格:三击选中这一格的内容;表格前/后的空行只选这一行
+                let r = match (cell, self.spot_at(byte)) {
+                    (Some(pos), _) => {
+                        self.table_cells(self.block_at(byte)).and_then(|c| table::content(c, &self.buf.text, pos)).unwrap_or(byte..byte)
+                    }
+                    (_, Some(TableSpot::Line { .. })) => line_range(&self.buf.text, byte),
+                    _ => self.block_ranges[self.block_at(byte)].clone(),
+                };
+                self.buf.select(r.start, r.end);
+            }
+            _ => {
+                if ctrl && !extend && let Some(url) = self.link_at(pos) {
+                    follow_link(&self.toc, &url, &self.list_state, &self.toc_list_state, &self.active_block_ix);
+                    // 跳转只是登记了目标位置和目录高亮,要有新的一帧才会生效
+                    cx.notify();
+                    return;
+                }
+                self.buf.set_cursor(byte, extend);
+                self.caret_wrap_start = at_wrap_start;
+                self.press = Some((pos, byte, std::time::Instant::now()));
+            }
+        }
+        self.selecting = clicks == 1;
+        self.after_caret_move(window, cx);
+    }
+
+    /// 按住拖动:把选区扩到鼠标下。
+    fn mouse_drag(&mut self, pos: Point<gpui::Pixels>, cx: &mut Context<Self>) {
+        if !self.selecting {
+            return;
+        }
+        if let Some(Hit { byte, at_wrap_start, cell: _ }) = self.hit_test(pos) {
+            // 刚按下就拖进表格时缓冲区里还没有选区:锚点就是按下的位置
+            let anchor = self.buf.anchor.or_else(|| self.press.as_ref().map(|(_, byte, _)| *byte));
+            let byte = self.clamp_focus(byte.max(self.editable_start()), anchor);
+            if byte != self.buf.cursor {
+                self.buf.set_cursor(byte, true);
+                self.caret_wrap_start = at_wrap_start;
+                cx.notify();
+            }
+        }
+    }
+}
+
+/// 编辑后列表的滚动位置:编辑前贴着视口顶部的那段文字,编辑后还贴着视口顶部。
+/// 源码位置随编辑平移;顶部那块被并进前面的块时(行首退格),把并进来的高度补到偏移里。
+fn anchored_top(
+    old_ranges: &[Range<usize>],
+    old_top: ListOffset,
+    new_ranges: &[Range<usize>],
+    op: &EditOp,
+    old_table: &HeightTable,
+    m: &metrics::Metrics,
+) -> ListOffset {
+    let (t_ix, t_off) = (old_top.item_ix, f32::from(old_top.offset_in_item));
+    let Some(old) = old_ranges.get(t_ix) else {
+        return ListOffset { item_ix: t_ix.min(new_ranges.len()), offset_in_item: px(t_off) };
+    };
+    // 源码位置随编辑平移:编辑点之后的位置整体移动;插在块起点上的文字算作块的一部分,块起点不动
+    let moved = |p: usize| {
+        let (a, b) = (op.start, op.start + op.removed.len());
+        if p >= b && (p > b || !op.removed.is_empty()) {
+            p + op.inserted.len() - op.removed.len()
+        } else if p > a {
+            a
+        } else {
+            p
+        }
+    };
+    let p = moved(old.start);
+    let ix = new_ranges.partition_point(|r| r.start <= p).saturating_sub(1);
+    let offset = match new_ranges.get(ix) {
+        Some(r) if r.start == p => t_off,
+        Some(r) => {
+            // 原来的顶部块不再从同一位置开始:往回找它并进了哪些块,按旧高度补上偏移
+            let mut merged = 0.0;
+            for j in (0..t_ix).rev() {
+                merged += old_table.item_top(j + 1) - old_table.item_top(j) - m.gap();
+                if moved(old_ranges[j].start) == r.start {
+                    break;
+                }
+            }
+            if merged > 0.0 { t_off + merged } else { 0.0 }
+        }
+        None => 0.0,
+    };
+    ListOffset { item_ix: ix, offset_in_item: px(offset) }
+}
+
+/// 表格里的点击落在哪个单元格的文字上:行取文字顶端离点击最近的那一行(同一行各格文字顶端相同),
+/// 列取文字左缘在点击点左边(最近)的那一格。点击在表格上下留白(超过 `pad`)之外返回 None。
+fn table_cell_hit<'a>(cells: &[&'a TextGeom], pos: Point<gpui::Pixels>, pad: f32) -> Option<&'a TextGeom> {
+    let (x, y) = (f32::from(pos.x), f32::from(pos.y));
+    let (top, bottom) = cells.iter().fold((f32::MAX, f32::MIN), |(t, b), g| {
+        (t.min(f32::from(g.bounds.top())), b.max(f32::from(g.bounds.bottom())))
+    });
+    if cells.is_empty() || y < top - pad || y > bottom + pad {
+        return None;
+    }
+    let row_top = cells.iter().map(|g| f32::from(g.bounds.top())).min_by_key(|t| (t - y).abs().to_bits())?;
+    let row: Vec<&TextGeom> = cells.iter().copied().filter(|g| f32::from(g.bounds.top()) == row_top).collect();
+    row.iter()
+        .copied()
+        .filter(|g| f32::from(g.bounds.left()) <= x)
+        .max_by_key(|g| f32::from(g.bounds.left()).to_bits())
+        .or_else(|| row.iter().copied().min_by_key(|g| f32::from(g.bounds.left()).to_bits()))
+}
+
+/// 离 `pos` 最近的一段文字(先比纵向距离,再比横向):返回它和把 pos 钳进边界后所在的显示字节。
+fn nearest_text<'a>(geoms: impl Iterator<Item = &'a TextGeom>, pos: Point<gpui::Pixels>) -> Option<(&'a TextGeom, usize)> {
+    let gap = |v: gpui::Pixels, lo: gpui::Pixels, hi: gpui::Pixels| {
+        if v < lo { f32::from(lo - v) } else if v > hi { f32::from(v - hi) } else { 0.0 }
+    };
+    let mut best: Option<(f32, &TextGeom)> = None;
+    for g in geoms {
+        let score = gap(pos.y, g.bounds.top(), g.bounds.bottom()) * 1000.0 + gap(pos.x, g.bounds.left(), g.bounds.right());
+        if best.map_or(true, |(s, _)| score < s) {
+            best = Some((score, g));
+        }
+    }
+    let (_, g) = best?;
+    let inside = point(
+        pos.x.clamp(g.bounds.left(), g.bounds.right()),
+        pos.y.clamp(g.bounds.top(), g.bounds.bottom()),
+    );
+    Some((g, index_at(&g.layout, inside)))
+}
+
+impl Viewer {
+    // ──────────────── 编辑:事件接线 ────────────────
+
+    /// 编辑模式下正文区的鼠标监听:铺在文档区最上层(只登记事件,不挡下层),
+    /// 落光标、拖动扩选、双击选词、三击选整块、Ctrl+点击开链接。
+    fn edit_mouse_canvas(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let entity = cx.entity().downgrade();
+        let list_state = self.list_state.clone();
+        canvas(
+            |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+            move |_, hitbox, window, _cx: &mut App| {
+                window.on_mouse_event({
+                    let (entity, list_state) = (entity.clone(), list_state.clone());
+                    move |event: &MouseDownEvent, phase, window, cx: &mut App| {
+                        if phase != DispatchPhase::Bubble
+                            || event.button != MouseButton::Left
+                            || !hitbox.is_hovered(window)
+                        {
+                            return;
+                        }
+                        // 右侧滚动条那一窄条是拖滚动条,不算点正文
+                        let right = f32::from(list_state.viewport_bounds().right()) - SCROLLBAR_STRIP;
+                        if f32::from(event.position.x) >= right {
+                            return;
+                        }
+                        let _ = entity.update(cx, |viewer, cx| {
+                            viewer.mouse_down(
+                                event.position,
+                                event.click_count,
+                                event.modifiers.shift,
+                                event.modifiers.control,
+                                window,
+                                cx,
+                            )
+                        });
+                        cx.stop_propagation();
+                    }
+                });
+                window.on_mouse_event({
+                    let entity = entity.clone();
+                    move |event: &MouseMoveEvent, phase, _window, cx: &mut App| {
+                        if phase != DispatchPhase::Bubble || !event.dragging() {
+                            return;
+                        }
+                        let _ = entity.update(cx, |viewer, cx| viewer.mouse_drag(event.position, cx));
+                    }
+                });
+                window.on_mouse_event({
+                    let entity = entity.clone();
+                    move |_event: &MouseUpEvent, phase, _window, cx: &mut App| {
+                        if phase == DispatchPhase::Bubble {
+                            let _ = entity.update(cx, |viewer, cx| {
+                                viewer.selecting = false;
+                                // 解除冻结:活动块切到光标现在所在的块(点进代码块等多出的
+                                // 围栏行这时才出现,手势里的字节映射不受影响)
+                                viewer.gesture_live = None;
+                                cx.notify();
+                            });
+                        }
+                    }
+                });
+            },
+        )
+        .absolute()
+        .inset_0()
+        .into_any_element()
+    }
+
+    /// 每帧登记输入法接口(文字输入、候选窗定位都从这里进来):挂在根焦点句柄上,本身不占地方。
+    fn input_canvas(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let focus = self.focus_handle.clone();
+        let entity = cx.entity();
+        canvas(
+            |_, _, _| (),
+            move |bounds, (), window, cx: &mut App| {
+                window.handle_input(&focus, ElementInputHandler::new(bounds, entity.clone()), cx);
+            },
+        )
+        .into_any_element()
+    }
+}
+
+/// mermaid 后台渲染:阻塞调用放后台线程,完成后写回状态并刷新界面。
+/// 派发一张 mermaid 图的后台渲染(纯 Rust 内置渲染器),完成后写回状态并刷新界面。
+fn spawn_mermaid_render(cx: &mut App, entity: gpui::WeakEntity<Viewer>, text: String) {
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let key = mermaid::content_key(&text);
+        // 槽位宽 800 高约 416,2x 清晰度光栅化
+        let result = cx
+            .background_executor()
+            .spawn(async move { mermaid::render_to_bitmap(&text, 800.0, 416.0) })
+            .await;
+        let _ = entity.update(cx, |viewer, cx| {
+            viewer.mermaid.borrow_mut().insert(key,
+                match result {
+                    Ok(bitmap) => MermaidState::Ready(bitmap),
+                    Err(reason) => MermaidState::Failed(reason),
+                },
+            );
+            cx.notify();
+        });
+    })
+    .detach();
+}
+
+/// 输入法接口:文字输入(含 IME 上屏)与候选窗定位都经过这里,操作的都是全文缓冲。
+impl EntityInputHandler for Viewer {
+    fn text_for_range(
+        &mut self,
+        range: Range<usize>,
+        adjusted: &mut Option<Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let text = &self.buf.text;
+        let (a, b) = (byte_at_utf16(text, range.start), byte_at_utf16(text, range.end));
+        if a > b || b > text.len() {
+            return None;
+        }
+        *adjusted = Some(utf16_len(text, a)..utf16_len(text, b));
+        Some(text[a..b].to_string())
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        if !self.editing() {
+            return None;
+        }
+        let text = &self.buf.text;
+        let (head, tail) = (self.buf.cursor, self.buf.anchor.unwrap_or(self.buf.cursor));
+        Some(UTF16Selection {
+            range: utf16_len(text, head.min(tail))..utf16_len(text, head.max(tail)),
+            reversed: head < tail,
+        })
+    }
+
+    /// 输入法组字中:预编辑文本的范围(UTF-16 坐标)。平台层靠它知道上屏时该替换掉哪段。
+    fn marked_text_range(&self, _window: &mut Window, _cx: &mut Context<Self>) -> Option<Range<usize>> {
+        self.buf.marked_range().map(|r| utf16_len(&self.buf.text, r.start)..utf16_len(&self.buf.text, r.end))
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
+        self.buf.unmark_text();
+    }
+
+    /// 给了范围就替换那段(平台层收回预编辑时给的就是预编辑的范围);没给范围:
+    /// 组字中是上屏(替换预编辑),否则是普通输入(替换选区或在光标处插入)。
+    fn replace_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // 没落下光标时输入不入文(否则会在看不见的地方改掉文档)
+        if !self.editing() {
+            return;
+        }
+        // 表格单元格里:竖线转义、换行并成空格(单元格只有一行);行尾少写的格先补到行上
+        let in_cell = self.active_cell().is_some();
+        let text = if in_cell {
+            self.materialize_cell(window, cx);
+            table::escape(text)
+        } else {
+            text.to_string()
+        };
+        self.edit(
+            |buf| match range_utf16 {
+                Some(range) => {
+                    let (a, b) = (byte_at_utf16(&buf.text, range.start), byte_at_utf16(&buf.text, range.end));
+                    if buf.marked_range() == Some(a..b) { buf.clear_marked_text() } else { Some(buf.replace_range(a, b, &text)) }
+                }
+                None if buf.marked_range().is_some() => buf.commit_text(&text),
+                None => buf.insert(&text),
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// 输入法更新预编辑文本:替换当前预编辑(刚开始组字时替换选区),新文本成为预编辑。
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        _new_selected_range: Option<Range<usize>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.editing() {
+            return;
+        }
+        // 单元格里组字同样要转义;补格之后文本变了,平台给的旧范围作废
+        let in_cell = self.active_cell().is_some();
+        let (range_utf16, new_text) = if in_cell {
+            let filled = self.materialize_cell(window, cx);
+            (if filled { None } else { range_utf16 }, table::escape(new_text))
+        } else {
+            (range_utf16, new_text.to_string())
+        };
+        self.edit(
+            |buf| match range_utf16 {
+                Some(range) => buf.set_marked_range(
+                    byte_at_utf16(&buf.text, range.start),
+                    byte_at_utf16(&buf.text, range.end),
+                    &new_text,
+                ),
+                None => buf.set_marked_text(&new_text),
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _range_utf16: Range<usize>,
+        _element_bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        // 候选窗跟着光标走:直接用最近一帧画出来的光标矩形
+        self.caret_rect.get()
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        point: Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        let byte = self.hit_test(point)?.byte;
+        Some(utf16_len(&self.buf.text, byte))
+    }
+}
+
+/// 另存为对话框(kdialog/zenity)。
+fn pick_save_file() -> Option<PathBuf> {
+    for (program, args) in [
+        ("kdialog", vec!["--getsavefilename", ".", "*.md *.markdown *.txt"]),
+        ("zenity", vec!["--save", "--file-selection"]),
+    ] {
+        let Ok(output) = std::process::Command::new(program).args(&args).output() else {
+            continue;
+        };
+        if output.status.success() {
+            let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if !path.is_empty() {
+                return Some(PathBuf::from(path));
+            }
+        }
+    }
+    None
+}
+
+/// 渲染单条目录条目（虚拟化目录列表的条目构建）。
+fn render_toc_entry(
+    item_ix: usize,
+    toc: &std::sync::Arc<Vec<TocEntry>>,
+    theme: &Theme,
+    active_cell: &Rc<Cell<Option<usize>>>,
+    doc_list: &gpui::ListState,
+    toc_list: &ListState,
+    view_id: gpui::EntityId,
+) -> gpui::AnyElement {
+    let Some(entry) = toc.get(item_ix) else {
+        return div().into_any_element();
+    };
+    let block_ix = entry.block_ix;
+    let indent = px(toc_indent(entry.level));
+    let is_active = active_cell.get() == Some(block_ix);
+    let text_size = px(toc_font(entry.level));
+
+    let active_cell = active_cell.clone();
+    let doc_list = doc_list.clone();
+    let toc_list = toc_list.clone();
+    let toc = Arc::clone(toc);
+
+    div()
+        .id(("toc-entry", block_ix))
+        // 至少撑满侧边栏宽度:标题文字右侧的空白也属于这一行的点击区域
+        .min_w_full()
+        .h(px(TOC_ROW_H))
+        .flex()
+        .flex_row()
+        .items_center()
+        .pl(indent)
+        .pr(px(8.))
+        .rounded(px(5.))
+        .text_size(text_size)
+        // 单行显示:超出容器宽度的部分由外层横向滚动查看
+        .whitespace_nowrap()
+        .line_height(relative(1.45))
+        .when(is_active, |el| el.bg(theme.sidebar_active_bg))
+        .hover(|style| style.bg(theme.chrome_hover_bg).cursor_pointer())
+        .cursor_pointer()
+        .on_click(move |_event, _window, cx| {
+            jump_to_heading(&toc, block_ix, &doc_list, &toc_list, &active_cell);
+            cx.notify(view_id);
+        })
+        .child(text_el(
+            entry.text.clone(),
+            gpui::Font {
+                family: theme.body_font.clone(),
+                weight: if is_active { gpui::FontWeight::SEMIBOLD } else { gpui::FontWeight::NORMAL },
+                ..gpui::font("")
+            },
+            if is_active { theme.sidebar_active_fg } else { theme.chrome_fg },
+            theme,
+        ))
+        .into_any_element()
+}
+
+/// 文件选择对话框：优先 KDE 的 kdialog，退回通用的 zenity；都没有则返回 None。
+fn pick_markdown_file() -> Option<PathBuf> {
+    for (program, args) in [
+        ("kdialog", vec!["--getopenfilename", ".", "*.md *.markdown *.txt"]),
+        ("zenity", vec!["--file-selection"]),
+    ] {
+        let Ok(output) = std::process::Command::new(program).args(&args).output() else {
+            continue;
+        };
+        if output.status.success() {
+            let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if !path.is_empty() {
+                return Some(PathBuf::from(path));
+            }
+        }
+    }
+    None
+}
+
+impl Render for Viewer {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // 标题:当前文件名 - Typemark(变了才重新设置)
+        self.sync_title(window);
+        // 本帧显示中的图片记为"最近使用",缓存淘汰时保留它们;文本几何登记表每帧重建
+        self.images.borrow_mut().begin_frame();
+        self.geoms.borrow_mut().clear();
+        let selected_block_ix = match self.selection.borrow().as_ref() {
+            Some(Selection::CodeBlock { block_ix, .. }) => Some(*block_ix),
+            _ => None,
+        };
+        let view_id = cx.entity().entity_id();
+        let entity = cx.entity();
+        let m = self.metrics();
+        // 列表实际文字宽度与建表宽度不一致(首次布局/窗口变窄/缩放)时重建高度表
+        let viewport = self.list_state.viewport_bounds().size;
+        let text_width = f32::from(viewport.width);
+        if text_width > 1.0 && (self.table_width - text_width).abs() > 0.5 {
+            self.rebuild_height_table(text_width, window.text_system().clone());
+        }
+        // 激活块(源码形态)按这个宽度折行,键盘导航的整形也用它,两边才一致
+        if text_width > 1.0 {
+            self.text_width = text_width;
+        }
+        // 文末留白(视口高度的 3/4):末尾章节基本能滚到视口顶部,滚到底时顶部仍留着最后一段内容,
+        // 不会出现整屏空白。留白作为最后一块的额外下边距进入滚动范围,高度表同步记录
+        let tail_pad = (f32::from(viewport.height) * 0.75).max(0.0);
+        if tail_pad > 0.0 && self.height_table.tail != tail_pad {
+            let mut table = (*self.height_table).clone();
+            table.set_tail(tail_pad);
+            self.height_table = std::sync::Arc::new(table);
+            self.remeasure_items();
+        }
+        let opts = RenderOptions {
+            metrics: m,
+            selection: self.selection.clone(),
+            last_click: self.last_click.clone(),
+            selected_block_ix,
+            view_id,
+            image_kinds: self.image_kinds.clone(),
+            images: self.images.clone(),
+            pixel_ratio: window.scale_factor(),
+            mermaid_states: self.mermaid.clone(),
+            spawn_mermaid: Some(self.mermaid_requester()),
+            editing: self.edit_mode,
+            live_block: self.live_block(),
+            live_cell: self.live_block().and_then(|_| self.active_cell()),
+            cursor: self.buf.cursor,
+            caret_wrap_start: self.caret_wrap_start,
+            edit_selection: self.buf.selection().map(|(a, b)| a..b),
+            source: Arc::from(self.buf.text.as_str()),
+            ranges: self.block_ranges.clone(),
+            marked: self.buf.marked_range(),
+            caret_rect: self.caret_rect.clone(),
+            reveal_caret: self.reveal_caret.clone(),
+            geoms: self.geoms.clone(),
+            toc: self.toc.clone(),
+            list_state: self.list_state.clone(),
+            toc_list_state: self.toc_list_state.clone(),
+            active_block_ix: self.active_block_ix.clone(),
+            drag: self.drag.clone(),
+            link_hover: self.link_hover.clone(),
+            tail_pad,
+            code_scrolls: self.code_scrolls.clone(),
+        };
+        let zoom_percent = (self.theme.font_scale * 100.0).round() as i64;
+        let dirty = self.dirty;
+        // 编辑模式的鼠标监听(铺在文档区最上层)
+        let mouse_layer = self.edit_mode.then(|| self.edit_mouse_canvas(cx));
+        if self.toc_w <= 0.0 {
+            self.toc_w = toc_content_width(&self.toc, &self.theme, Some(window.text_system().clone()));
+        }
+        if self.open_menu.is_none() {
+            self.menu_bounds.set(None);
+        }
+
+        div()
+            .id("root")
+            .track_focus(&self.focus_handle)
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(self.theme.bg)
+            .text_color(self.theme.text)
+            // 快捷键动作（焦点在根节点上，菜单项点击也派发到这里，逻辑只有一份）
+            .on_action(cx.listener(Viewer::open_file_dialog))
+            .on_action(cx.listener(Viewer::reload_sample))
+            .on_action(cx.listener(Viewer::zoom_in))
+            .on_action(cx.listener(Viewer::zoom_out))
+            .on_action(cx.listener(Viewer::zoom_reset))
+            .on_action(cx.listener(Viewer::toggle_editing))
+            .on_action(cx.listener(Viewer::save_file))
+            .on_action(cx.listener(Viewer::undo))
+            .on_action(cx.listener(Viewer::redo))
+            .on_action(cx.listener(Viewer::cut))
+            .on_action(cx.listener(Viewer::paste))
+            .on_action(cx.listener(Viewer::select_all))
+            .on_action(cx.listener(Viewer::toggle_theme))
+            .on_action(cx.listener(Viewer::toggle_sidebar))
+            .on_action(cx.listener(Viewer::copy_selection))
+            .on_action(cx.listener(Viewer::copy_all_text))
+            .on_action(cx.listener(Viewer::copy_markdown))
+            .on_action(cx.listener(Viewer::clear_selection))
+            .on_action(cx.listener(Viewer::quit_app))
+            // 编辑模式的按键:方向键/Home/End/翻页/删除/回车/Tab(处理了就不再当成输入字符)
+            .on_key_down(cx.listener(|viewer, event: &KeyDownEvent, window, cx| {
+                if viewer.quit_prompt {
+                    if matches!(event.keystroke.key.as_str(), "enter" | "return" | "kp-enter") {
+                        viewer.save_and_quit(window, cx);
+                    }
+                    cx.stop_propagation();
+                } else if viewer.edit_mode && viewer.editor_key(event, window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            // 输入法接口(文字输入 + IME),每帧登记
+            .child(self.input_canvas(cx))
+            .child(self.menu_dismiss_guard(cx))
+            // 顶部菜单栏
+            .child(self.render_menu_bar(cx))
+            // 主体：侧边栏 + 文档区
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_row()
+                    .when(self.show_sidebar, |el| {
+                        let sw = self.sidebar_width.get();
+                        el.child(
+                            div()
+                                .w(px(sw))
+                                .min_w(px(200.))
+                                .max_w(px(480.))
+                                .h_full()
+                                .flex()
+                                .flex_col()
+                                .bg(self.theme.chrome_bg)
+                                .border_r_1()
+                                .border_color(self.theme.chrome_border)
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .px(px(16.))
+                                        .pt(px(12.))
+                                        .pb(px(8.))
+                                        .child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(self.theme.muted)
+                                                .child("目录 · OUTLINE"),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .relative()
+                                        .flex_1()
+                                        .min_h_0()
+                                        .child(self.toc_hscroll_bar(view_id))
+                                        .when(self.toc.is_empty(), |el| {
+                                            el.child(
+                                                div()
+                                                    .px(px(10.))
+                                                    .py(px(6.))
+                                                    .text_size(px(12.5))
+                                                    .text_color(self.theme.muted)
+                                                    .child("（本文档没有标题）"),
+                                            )
+                                        })
+                                        .child(scroll_x_only(
+                                            // 目录也虚拟化：大文档 3000+ 条目只渲染可见部分；
+                                            // 条目单行不换行,横向滚动查看超宽标题
+                                            div()
+                                                .id("toc-x")
+                                                .size_full()
+                                                .overflow_x_scroll()
+                                                .track_scroll(&self.toc_scroll)
+                                                .child(
+                                                    list(self.toc_list_state.clone(), {
+                                                        let toc = self.toc.clone();
+                                                        let theme = self.theme.clone();
+                                                        let active_cell =
+                                                            self.active_block_ix.clone();
+                                                        let doc_list = self.list_state.clone();
+                                                        let toc_list = self.toc_list_state.clone();
+                                                        move |item_ix, _window, _cx| {
+                                                            render_toc_entry(
+                                                                item_ix,
+                                                                &toc,
+                                                                &theme,
+                                                                &active_cell,
+                                                                &doc_list,
+                                                                &toc_list,
+                                                                view_id,
+                                                            )
+                                                            .into_any_element()
+                                                        }
+                                                    })
+                                                    // Auto:列表填满父容器。默认的 Infer 会把列表高度
+                                                    // 收缩到"已测量条目的总高",短列表的末尾几行画得出来却点不到
+                                                    .with_sizing_behavior(gpui::ListSizingBehavior::Auto)
+                                                    .size_full()
+                                                    // 宽度取"容器宽 / 最宽标题"的较大者,才有横向滚动范围
+                                                    .min_w_full()
+                                                    .w(px(self.toc_w))
+                                                    .px(px(8.))
+                                                    .pb(px(16.)),
+                                                )),
+                                        )
+                                        .child(self.render_scrollbar(
+                                            &self.toc_height_table,
+                                            &self.toc_list_state,
+                                            self.toc_drag.clone(),
+                                            "toc",
+                                            entity.clone(),
+                                            None,
+                                        )),
+                                ),
+                        )
+                        // 分隔条:拖拽调整侧边栏宽度
+                        .child(self.render_sidebar_resize(cx))
+                    })
+                                        .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                // 居中结构:外层交叉轴居中这个阅读列容器(文字 800 + 两侧内边距 32),
+                                // 窗口再宽内容也居中、再窄文字也不贴窗口边。
+                                // 不要给 list 条目包 flex/margin 做居中——测量宽度歧义导致文字重叠。
+                                div()
+                                    .relative()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .flex()
+                                    .flex_col()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .w(px(COLUMN_W + 2.0 * COLUMN_PAD))
+                                            .max_w(relative(1.))
+                                            .h_full()
+                                            .px(px(COLUMN_PAD))
+                                            .pt(px(m.gap()))
+                                            .pb(px(m.em(3.0)))
+                                            .flex()
+                                            .flex_col()
+                                            .child(
+                                                // 裁切层:边界与列表完全重合,预绘内容不出视口
+                                                // (列表自身不裁切,内边距区域会漏出上下方的预绘块)
+                                                div()
+                                                    .relative()
+                                                    .flex_1()
+                                                    .min_h_0()
+                                                    .overflow_hidden()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .child(
+                                                        // 虚拟化列表：只构建可见块（±600px 预绘）的元素，
+                                                        // 大文档的内存与渲染耗时不再随文档大小线性增长
+                                                        list(self.list_state.clone(), {
+                                                            let blocks = self.blocks.clone();
+                                                            let theme = self.theme.clone();
+                                                            let opts = opts.clone();
+                                                            move |item_ix, _window, _cx| {
+                                                                render_block_item(
+                                                                    item_ix,
+                                                                    &blocks,
+                                                                    &theme,
+                                                                    &opts,
+                                                                )
+                                                            }
+                                                        })
+                                                        .with_sizing_behavior(
+                                                            gpui::ListSizingBehavior::Auto,
+                                                        )
+                                                        .size_full()
+                                                        .cursor(gpui::CursorStyle::IBeam),
+                                                    )
+                                                    // 绘制末尾的滚动同步探针（零尺寸，不影响布局）
+                                                    .child(self.scroll_spy_canvas(view_id, cx.entity().downgrade())),
+                                            ),
+                                    )
+                                    // 编辑模式的鼠标监听铺在整个文档区上(阅读列连同它周围的留白,不占布局):
+                                    // 点在行首左边的留白也要能落下光标
+                                    .children(mouse_layer)
+                                    // 滚动条挂在全宽层,贴窗口右缘
+                                    .child(self.render_scrollbar(
+                                        &self.height_table,
+                                        &self.list_state,
+                                        self.doc_drag.clone(),
+                                        "doc",
+                                        entity.clone(),
+                                        Some(self.active_sync()),
+                                    )),
+                            )
+                            // 底部状态栏：来源文件名 + 统计信息
+                            .child(
+                                div()
+                                    .h(px(30.))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .px(px(14.))
+                                    .bg(self.theme.chrome_bg)
+                                    .border_t_1()
+                                    .border_color(self.theme.chrome_border)
+                                    .child(
+                                        // 有未保存的修改:文件名斜体并带星号
+                                        div().text_size(px(12.)).child(status_label_el(
+                                            &self.source_label,
+                                            dirty,
+                                            self.theme.muted,
+                                            &self.theme,
+                                        )),
+                                    )
+                                    .child(div().flex_1())
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(self.theme.muted)
+                                            .child(format!(
+                                                "{} · {} · {}% · {}",
+                                                if self.edit_mode { "编辑模式" } else { "预览模式" },
+                                                self.theme.name.label(),
+                                                zoom_percent,
+                                                self.stats
+                                            )),
+                                    ),
+                            ),
+                    ),
+            )
+            // 有未保存的修改却要退出:盖在整个窗口上的确认层
+            .children(self.quit_prompt.then(|| self.quit_prompt_overlay(cx)))
+    }
+}
+
+impl Viewer {
+    /// 退出确认层:保存并退出 / 不保存 / 取消;上次保存失败时显示原因,按钮变成重试。
+    fn quit_prompt_overlay(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let t = &self.theme;
+        let (heading, detail, primary) = match &self.save_error {
+            Some(err) => ("保存失败，文件没有写入", err.clone(), "重试保存并退出"),
+            None => (
+                "退出前保存修改？",
+                format!("“{}”有未保存的修改。", self.source_label),
+                "保存并退出",
+            ),
+        };
+        let button = |id: &'static str,
+                      label: &'static str,
+                      primary: bool,
+                      handler: fn(&mut Viewer, &gpui::ClickEvent, &mut Window, &mut Context<Self>)| {
+            div()
+                .id(id)
+                .px(px(14.))
+                .py(px(7.))
+                .rounded(px(6.))
+                .text_size(px(13.))
+                .cursor_pointer()
+                .when(primary, |el| {
+                    el.bg(t.sidebar_active_bg).text_color(t.sidebar_active_fg)
+                })
+                .when(!primary, |el| el.border_1().border_color(t.border).text_color(t.text))
+                .hover(|style| style.bg(t.chrome_hover_bg).cursor_pointer())
+                .on_click(cx.listener(handler))
+                .child(label)
+        };
+        div()
+            .absolute()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(gpui::black().opacity(0.35))
+            .occlude()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.))
+                    .p(px(20.))
+                    .w(px(400.))
+                    .bg(t.menu_bg)
+                    .border_1()
+                    .border_color(t.border)
+                    .rounded(px(10.))
+                    .shadow_lg()
+                    .child(
+                        div()
+                            .text_size(px(15.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(t.text)
+                            .child(heading),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .text_color(t.muted)
+                            .child(detail),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .justify_end()
+                            .gap(px(8.))
+                            .child(button("quit-save", primary, true, Viewer::quit_save))
+                            .child(button("quit-discard", "不保存", false, Viewer::quit_discard))
+                            .child(button("quit-cancel", "取消", false, Viewer::quit_cancel)),
+                    ),
+            )
+            .into_any_element()
+    }
+}
+
+impl Viewer {
+    /// 侧边栏宽度拖拽分隔条：按下记录起点,水平拖动实时更新宽度(200–480px)。
+    fn render_sidebar_resize(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let drag = self.sidebar_drag.clone();
+        let width_cell = self.sidebar_width.clone();
+        let entity = cx.entity();
+        div()
+            .id("sidebar-resize")
+            .w(px(6.))
+            .h_full()
+            .cursor(gpui::CursorStyle::ResizeLeftRight)
+            .hover(|style| style.bg(self.theme.chrome_hover_bg))
+            .child(
+                canvas(
+                    move |_, _, _| (),
+                    move |bounds, (), window, _cx| {
+                        window.on_mouse_event({
+                            let drag = drag.clone();
+                            let width_cell = width_cell.clone();
+                            move |event: &gpui::MouseDownEvent, phase: gpui::DispatchPhase, _, _| {
+                                if phase != gpui::DispatchPhase::Bubble {
+                                    return;
+                                }
+                                // 按下点在分隔条上才启动拖拽
+                                if !bounds.contains(&event.position) {
+                                    return;
+                                }
+                                *drag.borrow_mut() = Some((event.position.x, width_cell.get()));
+                            }
+                        });
+                        window.on_mouse_event({
+                            let drag = drag.clone();
+                            move |_: &gpui::MouseUpEvent, phase: gpui::DispatchPhase, _, _| {
+                                if phase != gpui::DispatchPhase::Bubble {
+                                    return;
+                                }
+                                *drag.borrow_mut() = None;
+                            }
+                        });
+                        window.on_mouse_event({
+                            let drag = drag.clone();
+                            let width_cell = width_cell.clone();
+                            let entity = entity.clone();
+                            move |event: &gpui::MouseMoveEvent, phase: gpui::DispatchPhase, _, cx: &mut gpui::App| {
+                                if phase != gpui::DispatchPhase::Bubble || !event.dragging() {
+                                    return;
+                                }
+                                let Some((press_x, start_w)) = *drag.borrow() else {
+                                    return;
+                                };
+                                // 拖拽量直接映射到宽度变化(分隔条在侧边栏右缘)
+                                let new_w: f32 =
+                                    f32::from(start_w) + f32::from(event.position.x - press_x);
+                                width_cell.set(new_w.clamp(200., 480.));
+                                cx.notify(entity.entity_id());
+                            }
+                        });
+                    },
+                )
+                .size_full(),
+            )
+            .into_any_element()
+    }
+
+    /// 目录底部的横向滑块(标题超宽时才出现);画在滚动容器外才不会跟着内容平移。
+    /// 目录底部的横向滚动条(标题超宽时才出现);挂在滚动容器外才不会跟着内容平移。
+    /// 右侧留出竖向滚动条的位置。
+    fn toc_hscroll_bar(&self, view_id: gpui::EntityId) -> gpui::AnyElement {
+        let scroll = HScrollState { handle: self.toc_scroll.clone(), drag: self.toc_hdrag.clone() };
+        hscroll_bar(scroll, 6.0, (8.0, 18.0, 5.0), &self.theme, view_id)
+    }
+
+    /// 菜单打开时,落在菜单栏和弹窗之外的按下只关菜单,不传给下面的内容。
+    fn menu_dismiss_guard(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let bounds = self.menu_bounds.clone();
+        let entity = cx.entity();
+        canvas(
+            |_, _, _| (),
+            move |_, (), window, _| {
+                window.on_mouse_event(
+                    move |event: &gpui::MouseDownEvent, phase, _, cx: &mut App| {
+                        if phase != gpui::DispatchPhase::Capture {
+                            return;
+                        }
+                        let Some(popup) = bounds.get() else { return };
+                        if event.position.y < px(MENU_BAR_H) || popup.contains(&event.position) {
+                            return;
+                        }
+                        let closed = entity.update(cx, |viewer, cx| {
+                            let closed = viewer.open_menu.take().is_some();
+                            if closed {
+                                cx.notify();
+                            }
+                            closed
+                        });
+                        if closed {
+                            cx.stop_propagation();
+                        }
+                    },
+                );
+            },
+        )
+        .into_any_element()
+    }
+
+    fn render_menu_bar(&mut self, cx: &mut Context<Self>) -> gpui::Div {
+        div()
+            .h(px(MENU_BAR_H))
+            .flex()
+            .flex_row()
+            .items_center()
+            .px(px(8.))
+            .bg(self.theme.chrome_bg)
+            .border_b_1()
+            .border_color(self.theme.chrome_border)
+            .child(self.menu_button("文件", MenuKind::File, cx))
+            .child(self.menu_button("视图", MenuKind::View, cx))
+            .child(self.menu_button("编辑", MenuKind::Edit, cx))
+            .child(div().flex_1())
+            .child(self.mode_switch(cx))
+            .child(
+                div()
+                    .px(px(10.))
+                    .text_size(px(11.5))
+                    .text_color(self.theme.muted)
+                    .child(format!(
+                        "{} 主题 · 缩放 {}%",
+                        self.theme.name.label(),
+                        (self.theme.font_scale * 100.0).round() as i64
+                    )),
+            )
+    }
+
+    /// 菜单栏右侧的模式切换:预览(只读)| 编辑,当前模式高亮。Ctrl+E 与视图菜单是同一个动作。
+    fn mode_switch(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let t = &self.theme;
+        let segment = |id: &'static str, label: &'static str, edit: bool, cx: &mut Context<Self>| {
+            let active = self.edit_mode == edit;
+            let (hover_bg, muted, active_bg, active_fg) =
+                (t.chrome_hover_bg, t.chrome_fg, t.sidebar_active_bg, t.sidebar_active_fg);
+            div()
+                .id(id)
+                .px(px(10.))
+                .py(px(3.))
+                .text_size(px(12.))
+                .rounded(px(5.))
+                .cursor_pointer()
+                .when(active, move |el| el.bg(active_bg).text_color(active_fg))
+                .when(!active, move |el| {
+                    el.text_color(muted).hover(move |style| style.bg(hover_bg).cursor_pointer())
+                })
+                .on_click(cx.listener(move |viewer, _event, _window, cx| viewer.set_edit_mode(edit, cx)))
+                .child(label)
+                .into_any_element()
+        };
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .mr(px(6.))
+            .p(px(2.))
+            .rounded(px(7.))
+            .border_1()
+            .border_color(t.border)
+            .child(segment("mode-preview", "预览", false, cx))
+            .child(segment("mode-edit", "编辑", true, cx))
+            .into_any_element()
+    }
+
+    fn menu_button(
+        &mut self,
+        label: &'static str,
+        menu: MenuKind,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let is_open = self.open_menu == Some(menu);
+        // 已有菜单打开时，悬停到另一个按钮上自动切换（经典菜单栏行为）
+        let switch_on_hover = self.open_menu.is_some();
+
+        div()
+            .relative()
+            .child(
+                div()
+                    .id(("menu-btn", menu as usize))
+                    .px(px(10.))
+                    .py(px(4.))
+                    .rounded(px(5.))
+                    .text_size(px(13.5))
+                    .child(label)
+                    .text_color(if is_open {
+                        self.theme.sidebar_active_fg
+                    } else {
+                        self.theme.chrome_fg
+                    })
+                    .when(is_open, |el| el.bg(self.theme.sidebar_active_bg))
+                    .hover(|style| style.bg(self.theme.chrome_hover_bg).cursor_pointer())
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |viewer, _event, _window, cx| {
+                        viewer.open_menu =
+                            if viewer.open_menu == Some(menu) { None } else { Some(menu) };
+                        cx.notify();
+                    }))
+                    .on_hover(cx.listener(move |viewer, hovered: &bool, _window, cx| {
+                        if *hovered && switch_on_hover && viewer.open_menu != Some(menu) {
+                            viewer.open_menu = Some(menu);
+                            cx.notify();
+                        }
+                    })),
+            )
+            .when(is_open, |el| {
+                // deferred：下拉延迟到整棵树绘制完再画，避免被后绘制的侧边栏盖住
+                el.child(
+                    deferred(anchored().anchor(Corner::BottomLeft).child(self.menu_popup(menu, cx)))
+                        .with_priority(1),
+                )
+            })
+    }
+
+    fn menu_popup(&mut self, menu: MenuKind, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let bounds_cell = self.menu_bounds.clone();
+        div()
+            .id("menu-popup")
+            // 挡住下面的内容:否则点菜单项时,弹窗正下方的目录行/链接也会同时被点中
+            .occlude()
+            .w(px(240.))
+            .relative()
+            .flex()
+            .flex_col()
+            .py(px(4.))
+            .bg(self.theme.menu_bg)
+            .border_1()
+            .border_color(self.theme.border)
+            .rounded(px(8.))
+            .shadow_lg()
+            .overflow_hidden()
+            // 记录弹窗位置(占位画布,不参与布局)
+            .child(
+                canvas(
+                    move |bounds, _window, _cx| bounds_cell.set(Some(bounds)),
+                    |_, (), _, _| (),
+                )
+                .absolute()
+                .inset_0(),
+            )
+            .children(self.menu_items(menu, cx))
+    }
+
+    fn menu_items(&mut self, menu: MenuKind, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
+        let is_dark = self.theme.name == ThemeName::Dark;
+        let sidebar_visible = self.show_sidebar;
+        let sep_bg = self.theme.border;
+        let mut sep_ix = 0usize;
+        let mut sep = move || {
+            sep_ix += 1;
+            div()
+                .id(("menu-sep", sep_ix))
+                .h(px(1.))
+                .mx(px(8.))
+                .my(px(4.))
+                .bg(sep_bg)
+                .into_any_element()
+        };
+
+        match menu {
+            MenuKind::File => vec![
+                self.menu_item_action(1, "打开...", "Ctrl+O", Viewer::open_file_dialog, Box::new(OpenFile), cx),
+                self.menu_item_action(2, "重新载入示例", "", Viewer::reload_sample, Box::new(ReloadSample), cx),
+                sep(),
+                self.menu_item_action(3, "退出", "Ctrl+Q", Viewer::quit_app, Box::new(Quit), cx),
+            ],
+            MenuKind::View => vec![
+                self.menu_item_action(
+                    0,
+                    if self.edit_mode { "切换到预览模式（只读）" } else { "切换到编辑模式" },
+                    "Ctrl+E",
+                    Viewer::toggle_editing,
+                    Box::new(ToggleEditing),
+                    cx,
+                ),
+                sep(),
+                self.menu_item_action(1, "放大", "Ctrl+=", Viewer::zoom_in, Box::new(ZoomIn), cx),
+                self.menu_item_action(2, "缩小", "Ctrl+-", Viewer::zoom_out, Box::new(ZoomOut), cx),
+                self.menu_item_action(3, "重置缩放", "Ctrl+0", Viewer::zoom_reset, Box::new(ZoomReset), cx),
+                sep(),
+                self.menu_item_action(
+                    4,
+                    if is_dark { "切换到浅色主题" } else { "切换到深色主题" },
+                    "Ctrl+T",
+                    Viewer::toggle_theme,
+                    Box::new(ToggleTheme),
+                    cx,
+                ),
+                self.menu_item_action(
+                    5,
+                    if sidebar_visible { "隐藏目录侧边栏" } else { "显示目录侧边栏" },
+                    "Ctrl+B",
+                    Viewer::toggle_sidebar,
+                    Box::new(ToggleSidebar),
+                    cx,
+                ),
+            ],
+            MenuKind::Edit => vec![
+                self.menu_item_action(2, "保存", "Ctrl+S", Viewer::save_file, Box::new(SaveFile), cx),
+                sep(),
+                self.menu_item_action(3, "撤销", "Ctrl+Z", Viewer::undo, Box::new(Undo), cx),
+                self.menu_item_action(4, "重做", "Ctrl+Y", Viewer::redo, Box::new(Redo), cx),
+                sep(),
+                self.menu_item_action(5, "剪切", "Ctrl+X", Viewer::cut, Box::new(Cut), cx),
+                self.menu_item_action(6, "复制所选", "Ctrl+C", Viewer::copy_selection, Box::new(CopySelection), cx),
+                self.menu_item_action(7, "粘贴", "Ctrl+V", Viewer::paste, Box::new(Paste), cx),
+                self.menu_item_action(9, "全选", "Ctrl+A", Viewer::select_all, Box::new(SelectAll), cx),
+                sep(),
+                self.menu_item_action(10, "复制全文（纯文本）", "Ctrl+Shift+C", Viewer::copy_all_text, Box::new(CopyAllText), cx),
+                self.menu_item_action(11, "复制 Markdown 源码", "Ctrl+Alt+C", Viewer::copy_markdown, Box::new(CopyMarkdown), cx),
+                sep(),
+                self.menu_item_action(8, "取消选择", "Esc", Viewer::clear_selection, Box::new(ClearSelection), cx),
+            ],
+        }
+    }
+
+    /// 菜单项：点击后关闭菜单并**直接调用** Viewer 的动作处理方法。
+    /// 不能在这里 dispatch_action：菜单项的 on_click 本身在 listener（实体更新）里，
+    /// 同步派发会让根节点的 on_action 再次 update 同一实体，触发嵌套更新 panic；
+    /// 快捷键路径（on_action）调用的是同一个方法，逻辑仍只有一份。
+    #[allow(clippy::too_many_arguments)]
+    fn menu_item_action<A: gpui::Action>(
+        &mut self,
+        id_ix: usize,
+        label: impl Into<SharedString>,
+        shortcut: &'static str,
+        handler: fn(&mut Viewer, &A, &mut Window, &mut Context<Self>),
+        action: Box<A>,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let label: SharedString = label.into();
+        let (fg, muted, mono, hover_bg) = (
+            self.theme.chrome_fg,
+            self.theme.muted,
+            self.theme.mono_font.clone(),
+            self.theme.menu_item_hover_bg,
+        );
+        div()
+            .id(("menu-item", id_ix))
+            .flex()
+            .flex_row()
+            .items_center()
+            .px(px(12.))
+            .py(px(6.))
+            .text_size(px(13.))
+            .text_color(fg)
+            .hover(move |style| style.bg(hover_bg).cursor_pointer())
+            .cursor_pointer()
+            .on_click(cx.listener(move |viewer, _event, window, cx| {
+                viewer.open_menu = None;
+                cx.notify();
+                handler(viewer, action.as_ref(), window, cx);
+            }))
+            .child(div().flex_1().child(label))
+            .child(
+                div()
+                    .ml(px(24.))
+                    .text_size(px(11.))
+                    .text_color(muted)
+                    .font_family(mono)
+                    .child(shortcut),
+            )
+            .into_any_element()
+    }
+
+    /// 自绘滚动条:全部基于静态高度表(恒定坐标系)。
+    /// 滑块高度 = 视口²/静态总高(恒定);位置 = 静态坐标当前值;点击/拖拽 =
+    /// 百分比 → 静态坐标 → 二分定位条目 → scroll_to。无运行时反馈,不漂移。
+    #[allow(clippy::too_many_arguments)]
+    fn render_scrollbar(
+        &self,
+        table: &std::sync::Arc<HeightTable>,
+        state: &gpui::ListState,
+        drag: DragState,
+        id_suffix: &'static str,
+        entity: gpui::Entity<Viewer>,
+        sync: Option<std::sync::Arc<dyn Fn(usize)>>,
+    ) -> gpui::AnyElement {
+        let viewport = state.viewport_bounds();
+        let view_height = viewport.size.height;
+        let max_scroll = (table.total - f32::from(view_height)).max(0.0);
+        if view_height <= px(0.) || max_scroll <= 1.0 {
+            return div().into_any_element();
+        }
+
+        // 滑块位置:拖拽中用拖拽的当前百分比(严格跟手);
+        // 非拖拽时由真实滚动位置映射到静态坐标
+        let dragging_pct = drag.borrow().map(|drag| drag.pct);
+        let current = match dragging_pct {
+            Some(pct) => max_scroll * pct,
+            None => {
+                let logical = state.logical_scroll_top();
+                let current_static =
+                    table.item_top(logical.item_ix) + f32::from(logical.offset_in_item);
+                current_static.clamp(0.0, max_scroll)
+            }
+        };
+
+        let track_height = view_height - px(8.);
+        let thumb_height = px(table.thumb_height(f32::from(view_height)));
+        let percentage = (current / max_scroll).clamp(0., 1.);
+        // 滑块顶部的可移动行程:拖动、轨道点击都按它换算,滑块才与鼠标 1:1 跟手
+        let travel = (track_height - thumb_height).max(px(1.));
+        let top = px(4.) + travel * percentage;
+
+        let entity = entity.clone();
+        let list_state = state.clone();
+        // 轨道原点由滑块的实际位置反推:滚动条容器与列表视口的原点不一定重合
+        let thumb_offset = top;
+        let (thumb, thumb_hover) = (self.theme.scrollbar_thumb, self.theme.scrollbar_thumb_hover);
+        let table_owned = table.clone();
+
+        div()
+            .id(SharedString::from(format!("scrollbar-thumb-{id_suffix}")))
+            // occlude:轨道点击优先于下层文档文本(否则文本元素的鼠标处理会吃掉事件,
+            // 导致"滚动条时灵时不灵")
+            .occlude()
+            .absolute()
+            .top(top)
+            .right_1()
+            .w(px(8.))
+            .h(thumb_height)
+            .rounded(px(4.))
+            .bg(thumb)
+            .hover(move |style| style.bg(thumb_hover).cursor_pointer())
+            .cursor_pointer()
+            .child(
+                canvas(
+                    move |_, _, _| (),
+                    move |thumb_bounds, (), window, _cx| {
+                        let container_top = thumb_bounds.origin.y - thumb_offset;
+                        // 按下:滑块内原地抓取;轨道空白 → 跳转到该比例(滑块居中)并转拖拽
+                        window.on_mouse_event({
+                            let drag = drag.clone();
+                            let list_state = list_state.clone();
+                            let table = table_owned.clone();
+                            let entity = entity.clone();
+                            let sync = sync.clone();
+                            move |event: &gpui::MouseDownEvent, phase: gpui::DispatchPhase, _, cx: &mut gpui::App| {
+                                if phase != gpui::DispatchPhase::Bubble {
+                                    return;
+                                }
+                                let strip = thumb_bounds.origin.x - px(4.)
+                                    ..thumb_bounds.right() + px(4.);
+                                let in_track_y = event.position.y >= container_top
+                                    && event.position.y <= container_top + view_height;
+                                if !strip.contains(&event.position.x) || !in_track_y {
+                                    return;
+                                }
+                                let jump_to = |pct: f32| {
+                                    let target_px = max_scroll * pct.clamp(0., 1.);
+                                    let (ix, off) = table.locate(target_px);
+                                    list_state.scroll_to(gpui::ListOffset {
+                                        item_ix: ix,
+                                        offset_in_item: px(off),
+                                    });
+                                    // 滚动条发起的跳转直接同步目录高亮,和正文同一帧生效
+                                    if let Some(sync) = &sync {
+                                        sync(ix);
+                                    }
+                                };
+                                if thumb_bounds.contains(&event.position) {
+                                    // 抓取滑块:锚定"按下鼠标 y + 当时百分比"
+                                    let pct = current / max_scroll;
+                                    *drag.borrow_mut() = Some(ScrollDrag {
+                                        press_y: event.position.y,
+                                        press_pct: pct,
+                                        pct,
+                                        applied: None,
+                                    });
+                                } else {
+                                    // 点轨道空白:滑块中心对齐点击处,随后可继续拖拽
+                                    let percentage = ((event.position.y
+                                        - container_top
+                                        - px(4.)
+                                        - thumb_height / 2.)
+                                        / travel)
+                                        .clamp(0., 1.);
+                                    jump_to(percentage);
+                                    *drag.borrow_mut() = Some(ScrollDrag {
+                                        press_y: event.position.y,
+                                        press_pct: percentage,
+                                        pct: percentage,
+                                        applied: None,
+                                    });
+                                    cx.notify(entity.entity_id());
+                                }
+                            }
+                        });
+                        // 松开:结束拖拽并补一帧——滑块从拖拽位置切回真实位置,
+                        // 滚动同步探针(绘制阶段回调)也需要这一帧把目录高亮画出来
+                        window.on_mouse_event({
+                            let drag = drag.clone();
+                            let entity = entity.clone();
+                            move |_: &gpui::MouseUpEvent, phase: gpui::DispatchPhase, _, cx: &mut gpui::App| {
+                                if phase != gpui::DispatchPhase::Bubble {
+                                    return;
+                                }
+                                if drag.borrow_mut().take().is_some() {
+                                    cx.notify(entity.entity_id());
+                                }
+                            }
+                        });
+                        // 拖拽:按按下点为锚的百分比连续跳转
+                        window.on_mouse_event({
+                            let drag = drag.clone();
+                            let list_state = list_state.clone();
+                            let table = table_owned.clone();
+                            let entity = entity.clone();
+                            let sync = sync.clone();
+                            move |event: &gpui::MouseMoveEvent, phase: gpui::DispatchPhase, _, cx: &mut gpui::App| {
+                                if phase != gpui::DispatchPhase::Bubble || !event.dragging() {
+                                    return;
+                                }
+                                let Some(anchor) = *drag.borrow() else {
+                                    return;
+                                };
+                                // 纯增量:百分比只由"按下锚点 + 鼠标位移"决定,
+                                // 与滑块实时位置完全解耦 —— 消除正反馈导致的乱飘
+                                let percentage = (anchor.press_pct
+                                    + f32::from(event.position.y - anchor.press_y) / f32::from(travel))
+                                    .clamp(0., 1.);
+                                let target_px = max_scroll * percentage;
+                                let (ix, off) = table.locate(target_px);
+                                // 同一滚动目标的重复事件直接丢弃:一次拖拽每秒会涌进上百个
+                                // mousemove,逐个整帧重绘是"滑块不跟手"的主因
+                                let target = (ix, (off * 2.0) as u32);
+                                {
+                                    let mut drag = drag.borrow_mut();
+                                    let anchor = drag.as_mut().unwrap();
+                                    if anchor.applied == Some(target) {
+                                        return;
+                                    }
+                                    anchor.applied = Some(target);
+                                    anchor.pct = percentage;
+                                }
+                                list_state.scroll_to(gpui::ListOffset {
+                                    item_ix: ix,
+                                    offset_in_item: px(off),
+                                });
+                                if let Some(sync) = &sync {
+                                    sync(ix);
+                                }
+                                cx.notify(entity.entity_id());
+                            }
+                        });
+                    },
+                )
+                .size_full(),
+            )
+            .into_any_element()
+    }
+
+}
+
+/// 不开窗的纯逻辑自检：解析内置示例 + 残缺输入，构建元素树，检查 run 长度不变量。
+fn selfcheck() {
+    let blocks = markdown::parse(SAMPLE_MD);
+    assert!(!blocks.is_empty(), "内置示例解析结果为空");
+    assert!(
+        blocks.iter().any(|b| matches!(b, markdown::Block::Heading { level: 1, .. })),
+        "内置示例缺少一级标题"
+    );
+    let toc = markdown::collect_headings(&blocks);
+    assert!(toc.len() >= 6, "内置示例应至少有 6 个标题，实际 {}", toc.len());
+    assert!(toc.iter().all(|e| e.block_ix < blocks.len()), "目录块索引越界");
+
+    let plain = markdown::document_to_plain_text(&blocks);
+    assert!(plain.contains("typemark"), "纯文本导出应包含标题文本");
+    assert!(plain.contains("fn hello"), "纯文本导出应包含代码块内容");
+
+    let theme = Theme::new(
+        ThemeName::Light,
+        "Noto Sans".into(),
+        "DejaVu Sans Mono".into(),
+        None,
+    );
+    let _ = render_document(&blocks, &theme);
+
+    let torture = "**未闭合\n> 引用未闭合\n[链接未闭合(https://x\n|表|格|\n- [ ] 任务";
+    let _ = render_document(&markdown::parse(torture), &theme);
+
+    println!(
+        "selfcheck ok：{} 个块、{} 个目录条目，残缺输入不 panic，元素树构建正常",
+        blocks.len(),
+        toc.len()
+    );
+}

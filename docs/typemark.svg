@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <!-- typemark 图标:圆角"纸面"上的一篇文档,光标竖条示意 Live Preview -->
+  <rect x="4" y="4" width="120" height="120" rx="24" fill="#1F2328"/>
+  <g stroke="#E6EDF3" stroke-width="7" stroke-linecap="round">
+    <line x1="34" y1="38" x2="86" y2="38"/>
+    <line x1="34" y1="56" x2="94" y2="56"/>
+    <line x1="34" y1="74" x2="78" y2="74"/>
+    <line x1="34" y1="92" x2="66" y2="92"/>
+  </g>
+  <rect x="90" y="80" width="7" height="20" rx="3.5" fill="#58A6FF"/>
+</svg>

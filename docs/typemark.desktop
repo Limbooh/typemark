@@ -1,0 +1,18 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=typemark
+Name[zh_CN]=typemark
+GenericName=Markdown Reader
+GenericName[zh_CN]=Markdown 阅读器
+Comment=GPU-rendered Markdown reader with live-preview editing
+Comment[zh_CN]=用 GPU 渲染的 Markdown 阅读器，支持 Live Preview 原地编辑
+# 按实际安装路径修改;桌面启动器不依赖 PATH,%f 接收文件管理器传入的文档
+Exec=/usr/local/bin/typemark %f
+Terminal=false
+Icon=typemark
+Categories=Utility;TextEditor;Documentation;
+Keywords=markdown;md;typemark;阅读器;reader;
+MimeType=text/markdown;text/x-markdown;
+InitialPreference=10
+StartupWMClass=typemark

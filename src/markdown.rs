@@ -1,0 +1,1730 @@
+//! Markdown 解析：pulldown-cmark 事件流 → 与渲染无关的文档树。
+//!
+//! 要点：
+//! - 解析结果是一个 `Vec<Block>`（块级）+ 嵌套 `Vec<Inline>`（行内），GPUI 渲染层只看这棵树；
+//! - 嵌套结构（列表嵌列表、引用套段落）用显式栈帧构建，不递归解析器；
+//! - 任务列表用行内文本 `☑ `/`☐ ` 前缀表达，渲染层据此隐藏项目符号。
+
+use std::ops::Range;
+
+use pulldown_cmark::{
+    CodeBlockKind, Event, Options, Parser, Tag, TagEnd,
+};
+
+/// 行内文本节点的内容，连同它在源文本里的字节区间。
+/// 渲染后的文字与源码不是逐字节对应的（`**粗**` 显示成 `粗`），
+/// 原位编辑要靠这个区间在"屏幕上的字"和"源码里的位置"之间换算。
+/// 相等性只比内容：手工构造的节点没有区间，也要能和解析结果对上。
+#[derive(Debug, Clone, Default)]
+pub struct Text {
+    pub s: String,
+    /// 在整篇源文本里的字节区间；手工构造时为 None。
+    pub src: Option<Range<usize>>,
+}
+
+impl Text {
+    pub fn new(s: impl Into<String>, src: Option<Range<usize>>) -> Self {
+        Self { s: s.into(), src }
+    }
+}
+
+impl From<&str> for Text {
+    fn from(s: &str) -> Self {
+        Self { s: s.to_string(), src: None }
+    }
+}
+
+impl From<String> for Text {
+    fn from(s: String) -> Self {
+        Self { s, src: None }
+    }
+}
+
+impl PartialEq for Text {
+    fn eq(&self, other: &Self) -> bool {
+        self.s == other.s
+    }
+}
+
+impl std::ops::Deref for Text {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.s
+    }
+}
+
+impl std::ops::DerefMut for Text {
+    fn deref_mut(&mut self) -> &mut str {
+        &mut self.s
+    }
+}
+
+impl std::fmt::Display for Text {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.s)
+    }
+}
+
+/// 行内内容：渲染层会把它摊平成带样式的文本段（StyledText runs）。
+#[derive(Debug, Clone, PartialEq)]
+pub enum Inline {
+    Text(Text),
+    Code(Text),
+    Strong(Vec<Inline>),
+    Emphasis(Vec<Inline>),
+    Strikethrough(Vec<Inline>),
+    Link { url: String, children: Vec<Inline> },
+    /// 图片：alt 文本 + 目标地址（本地路径或 URL）。`alt` 的区间是整段图片语法的范围。
+    Image { alt: Text, url: String },
+}
+
+/// 块级内容。
+#[derive(Debug, Clone, PartialEq)]
+pub enum Block {
+    Heading { level: u8, inlines: Vec<Inline> },
+    Paragraph(Vec<Inline>),
+    Code { lang: Option<String>, lines: Vec<String> },
+    Quote(Vec<Block>),
+    /// `tight`: 项之间没有空行(紧凑列表)。项间距按它区分。
+    List { ordered: bool, start: u64, tight: bool, items: Vec<Vec<Block>> },
+    Table { header: Vec<Vec<Inline>>, rows: Vec<Vec<Vec<Inline>>>, cells: TableCells },
+    Rule,
+    /// 块级 HTML 原样保留为灰色等宽文本，不做解析。
+    RawHtml(String),
+}
+
+/// 表格每个单元格在原文里的字节区间：从前一个竖线之后到下一个竖线/行尾，连两侧空白一起算。
+/// 行里缺的单元格（少于表头列数时解析器补的空格）区间为空，位置在行尾；多出的单元格不记录。
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct TableCells {
+    /// 表头的各格。
+    pub header: Vec<Range<usize>>,
+    /// 数据行，每行各格。与 [`Block::Table`] 的 `rows` 逐格对应。
+    pub rows: Vec<Vec<Range<usize>>>,
+}
+
+/// 一次解析的完整结果。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Document {
+    pub blocks: Vec<Block>,
+    /// 各顶层块的源码字节区间（含块尾换行），与 `blocks` 下标一一对应。
+    pub ranges: Vec<Range<usize>>,
+    /// YAML frontmatter 之后的位置；没有 frontmatter 时为 0。
+    pub meta_end: usize,
+}
+
+fn parser_options() -> Options {
+    let mut options = Options::empty();
+    options.insert(Options::ENABLE_STRIKETHROUGH);
+    options.insert(Options::ENABLE_TABLES);
+    options.insert(Options::ENABLE_TASKLISTS);
+    options.insert(Options::ENABLE_YAML_STYLE_METADATA_BLOCKS);
+    options
+}
+
+/// 各顶层块在原文中的字节区间（与 parse 输出顺序一致）。
+pub fn block_source_ranges(source: &str) -> Vec<Range<usize>> {
+    parse_document(source).ranges
+}
+
+pub fn parse(source: &str) -> Vec<Block> {
+    parse_document(source).blocks
+}
+
+/// 解析 markdown 源文本：文档树、顶层块区间、行内节点的源码区间在同一次事件流里产出，
+/// 三者不可能对不上。解析器宽松处理未闭合结构，绝不 panic。
+pub fn parse_document(source: &str) -> Document {
+    let mut document: Vec<Block> = Vec::new();
+    let mut ranges: Vec<Range<usize>> = Vec::new();
+    let mut stack: Vec<Frame> = Vec::new();
+    let mut meta_end = 0usize;
+    // 顶层块的起止：深度 0 的一对 Start/End 是一个块，Rule 是单个事件
+    let mut depth = 0usize;
+    let mut start = 0usize;
+
+    for (event, span) in Parser::new_ext(source, parser_options()).into_offset_iter() {
+        match &event {
+            Event::Start(tag) if !matches!(tag, Tag::MetadataBlock(_)) => {
+                if depth == 0 {
+                    start = span.start;
+                }
+                depth += 1;
+            }
+            Event::End(TagEnd::MetadataBlock(_)) => meta_end = span.end,
+            Event::End(_) => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    ranges.push(start..span.end);
+                }
+            }
+            Event::Rule | Event::Html(_) => {
+                if depth == 0 {
+                    ranges.push(span.clone());
+                }
+            }
+            _ => {}
+        }
+
+        match event {
+            Event::Start(tag) => match tag {
+                Tag::Paragraph => stack.push(Frame::Paragraph(Vec::new())),
+                Tag::Heading { level, .. } => {
+                    stack.push(Frame::Heading { level: level as u8, inlines: Vec::new() });
+                }
+                Tag::BlockQuote(_) => stack.push(Frame::Quote(Vec::new())),
+                Tag::CodeBlock(kind) => {
+                    let lang = match kind {
+                        CodeBlockKind::Fenced(info) => info
+                            .split([',', ' '])
+                            .next()
+                            .filter(|l| !l.is_empty())
+                            .map(str::to_string),
+                        _ => None,
+                    };
+                    stack.push(Frame::CodeBlock { lang, buf: String::new() });
+                }
+                // 一个 HTML 块会流出多条 Html 事件（每行一条），攒成一个块才和块区间一一对应
+                Tag::HtmlBlock => stack.push(Frame::HtmlBlock { buf: String::new() }),
+                Tag::List(start) => stack.push(Frame::List {
+                    ordered: start.is_some(),
+                    start: start.unwrap_or(1),
+                    loose: false,
+                    items: Vec::new(),
+                }),
+                Tag::Item => {
+                    stack.push(Frame::Item { blocks: Vec::new(), inlines: Vec::new() });
+                }
+                Tag::Table(_) => stack.push(Frame::Table {
+                    header: Vec::new(),
+                    rows: Vec::new(),
+                    row: Vec::new(),
+                    cell: Vec::new(),
+                    in_head: false,
+                    spans: Vec::new(),
+                    header_spans: Vec::new(),
+                    row_spans: Vec::new(),
+                }),
+                Tag::TableHead => {
+                    if let Some(Frame::Table { in_head, .. }) = stack.last_mut() {
+                        *in_head = true;
+                    }
+                }
+                Tag::TableRow => {
+                    if let Some(Frame::Table { row, spans, .. }) = stack.last_mut() {
+                        *row = Vec::new();
+                        *spans = Vec::new();
+                    }
+                }
+                Tag::TableCell => {
+                    if let Some(Frame::Table { cell, spans, .. }) = stack.last_mut() {
+                        *cell = Vec::new();
+                        // 开始事件的区间就是整格:竖线之后到下一个竖线/行尾
+                        spans.push(span.clone());
+                    }
+                }
+                Tag::Emphasis => stack.push(Frame::Emphasis(Vec::new())),
+                Tag::Strong => stack.push(Frame::Strong(Vec::new())),
+                Tag::Strikethrough => stack.push(Frame::Strikethrough(Vec::new())),
+                Tag::Link { dest_url, .. } => {
+                    stack.push(Frame::Link { url: dest_url.to_string(), children: Vec::new() });
+                }
+                Tag::Image { dest_url, .. } => stack.push(Frame::Image {
+                    alt: String::new(),
+                    url: dest_url.to_string(),
+                }),
+                Tag::MetadataBlock(_) => stack.push(Frame::Metadata),
+                _ => {}
+            },
+            Event::End(tag_end) => finish_tag(tag_end, span, &mut stack, &mut document),
+            Event::Text(text) => match stack.last_mut() {
+                Some(Frame::CodeBlock { buf, .. } | Frame::HtmlBlock { buf }) => buf.push_str(&text),
+                _ => push_inline(Inline::Text(Text::new(text, Some(span))), &mut stack),
+            },
+            Event::Code(code) => {
+                // 事件区间连两侧的反引号一起算;节点只记里面的代码,显示文本和源码才逐字节对应
+                let pad = span.len().saturating_sub(code.len()) / 2;
+                push_inline(Inline::Code(Text::new(code, Some(span.start + pad..span.end - pad))), &mut stack);
+            }
+            Event::Html(html) => match stack.last_mut() {
+                Some(Frame::CodeBlock { buf, .. } | Frame::HtmlBlock { buf }) => buf.push_str(&html),
+                _ => push_block(Block::RawHtml(html.to_string()), &mut stack, &mut document),
+            },
+            Event::InlineHtml(html) => {
+                push_inline(Inline::Text(Text::new(html, Some(span))), &mut stack);
+            }
+            // 软换行/硬换行在源码里是换行符，显示成空格/换行；区间记下换行符本身
+            Event::SoftBreak => push_inline(Inline::Text(Text::new(" ", Some(span))), &mut stack),
+            Event::HardBreak => push_inline(Inline::Text(Text::new("\n", Some(span))), &mut stack),
+            Event::Rule => push_block(Block::Rule, &mut stack, &mut document),
+            // 任务列表标记：紧列表没有段落事件，直接当作行内文本落入列表项
+            Event::TaskListMarker(checked) => push_inline(
+                Inline::Text(Text::new(if checked { "☑ " } else { "☐ " }, Some(span))),
+                &mut stack,
+            ),
+            Event::FootnoteReference(_) | Event::InlineMath(_) | Event::DisplayMath(_) => {}
+        }
+    }
+
+    document.extend(drain_frames(&mut stack));
+    rewrite_wikilink_embeds(&mut document);
+    Document { blocks: document, ranges, meta_end }
+}
+
+/// 把行内文本里的 Obsidian 双链图片嵌入 `![[目标]]` 改写为图片元素。
+/// pulldown-cmark 不认识这个语法，它只会以纯文本形式流出。
+fn rewrite_wikilink_embeds(blocks: &mut [Block]) {
+    for block in blocks {
+        match block {
+            Block::Paragraph(inlines) | Block::Heading { inlines, .. } => {
+                rewrite_wikilink_in_inlines(inlines)
+            }
+            Block::Quote(inner) => rewrite_wikilink_embeds(inner),
+            Block::List { items, .. } => {
+                items.iter_mut().for_each(|item| rewrite_wikilink_embeds(item))
+            }
+            _ => {}
+        }
+    }
+}
+
+fn rewrite_wikilink_in_inlines(inlines: &mut Vec<Inline>) {
+    // pulldown 会把 `![[目标]]` 拆成 "!"/"["/"目标"/"]"/"]" 多个文本节点，
+    // 先合并相邻 Text 节点才能让 contains 检查命中
+    let mut merged: Vec<Inline> = Vec::with_capacity(inlines.len());
+    for inline in std::mem::take(inlines) {
+        match inline {
+            Inline::Text(t) => {
+                let merged_in = match merged.last_mut() {
+                    Some(Inline::Text(prev)) => merge_text(prev, &t),
+                    _ => false,
+                };
+                if !merged_in {
+                    merged.push(Inline::Text(t));
+                }
+            }
+            other => merged.push(other),
+        }
+    }
+
+    let mut rewritten = Vec::with_capacity(merged.len());
+    for inline in std::mem::take(&mut merged) {
+        match inline {
+            Inline::Text(text) if text.contains("![[") => {
+                rewritten.extend(split_wikilink_text(&text));
+            }
+            Inline::Text(text) => rewritten.push(Inline::Text(text)),
+            Inline::Strong(c) => {
+                let mut c = c;
+                rewrite_wikilink_in_inlines(&mut c);
+                rewritten.push(Inline::Strong(c));
+            }
+            Inline::Emphasis(c) => {
+                let mut c = c;
+                rewrite_wikilink_in_inlines(&mut c);
+                rewritten.push(Inline::Emphasis(c));
+            }
+            Inline::Strikethrough(c) => {
+                let mut c = c;
+                rewrite_wikilink_in_inlines(&mut c);
+                rewritten.push(Inline::Strikethrough(c));
+            }
+            Inline::Link { url, children } => {
+                let mut children = children;
+                rewrite_wikilink_in_inlines(&mut children);
+                rewritten.push(Inline::Link { url, children });
+            }
+            other => rewritten.push(other),
+        }
+    }
+    *inlines = rewritten;
+}
+
+/// 把后一个文本节点并进前一个，返回是否并入。只有两个节点在源码里首尾相接才并：
+/// 中间隔着语法符号(比如没配对的 `**`)的不并，并了就对应不上源码位置。
+fn merge_text(prev: &mut Text, next: &Text) -> bool {
+    match (prev.src.clone(), &next.src) {
+        (Some(a), Some(b)) if a.end == b.start => prev.src = Some(a.start..b.end),
+        (None, None) => {}
+        _ => return false,
+    }
+    prev.s.push_str(&next.s);
+    true
+}
+
+/// 把含 `![[目标]]`（可带 `|说明`）的文本拆成 文本 + 图片 混合序列。
+/// 拆不出完整 `]]` 或不是图片语法的部分保持原文本。各片段的源码区间按原节点的区间推算。
+fn split_wikilink_text(text: &Text) -> Vec<Inline> {
+    let base = text.src.clone();
+    let sub = |a: usize, b: usize| base.clone().map(|r| r.start + a..r.start + b);
+    let plain = |s: &str, a: usize| Inline::Text(Text::new(s, sub(a, a + s.len())));
+    let src: &str = text;
+    let mut out: Vec<Inline> = Vec::new();
+    // `rest` 在 `src` 里的起点
+    let mut rest_start = 0usize;
+    let mut rest = src;
+    loop {
+        let Some(at) = rest.find("![[") else {
+            if !rest.is_empty() {
+                out.push(plain(rest, rest_start));
+            }
+            break;
+        };
+        let after_marker = &rest[at + 3..];
+        let Some(end) = after_marker.find("]]") else {
+            out.push(plain(rest, rest_start));
+            break;
+        };
+        if at > 0 {
+            out.push(plain(&rest[..at], rest_start));
+        }
+        let inner = &after_marker[..end];
+        // 目标可带 `|说明`；说明作为占位/alt 文本
+        // `|说明` 或 `|宽度`（纯数字是 Obsidian 的缩放参数，忽略，alt 用目标名）
+        let (target, alt) = match inner.split_once('|') {
+            Some((t, note)) => {
+                let target = t.trim().to_string();
+                let note = note.trim();
+                let alt = if note.is_empty() || note.chars().all(|c| c.is_ascii_digit()) {
+                    target.clone()
+                } else {
+                    note.to_string()
+                };
+                (target, alt)
+            }
+            None => (inner.trim().to_string(), inner.trim().to_string()),
+        };
+        out.push(Inline::Image {
+            alt: Text::new(alt, sub(rest_start + at, rest_start + at + 3 + end + 2)),
+            url: target,
+        });
+        rest = &after_marker[end + 2..];
+        rest_start += at + 3 + end + 2;
+    }
+    out
+}
+
+/// 栈帧：一个正在构建中的开标签。
+enum Frame {
+    Paragraph(Vec<Inline>),
+    Heading { level: u8, inlines: Vec<Inline> },
+    Quote(Vec<Block>),
+    CodeBlock { lang: Option<String>, buf: String },
+    HtmlBlock { buf: String },
+    List { ordered: bool, start: u64, loose: bool, items: Vec<Vec<Block>> },
+    /// 列表项兼任行内容器：紧列表没有段落事件，行内文本直接积累在 inlines 里
+    Item { blocks: Vec<Block>, inlines: Vec<Inline> },
+    Table {
+        header: Vec<Vec<Inline>>,
+        rows: Vec<Vec<Vec<Inline>>>,
+        row: Vec<Vec<Inline>>,
+        cell: Vec<Inline>,
+        in_head: bool,
+        /// 当前行各格的源码区间,与 `row` 逐格对应。
+        spans: Vec<Range<usize>>,
+        header_spans: Vec<Range<usize>>,
+        row_spans: Vec<Vec<Range<usize>>>,
+    },
+    Emphasis(Vec<Inline>),
+    Strong(Vec<Inline>),
+    Strikethrough(Vec<Inline>),
+    Link { url: String, children: Vec<Inline> },
+    Image { alt: String, url: String },
+    Metadata,
+}
+
+/// End 事件：从栈里弹出对应帧，折叠成 Block/Inline 挂到上层。`span` 是该 End 事件的源码区间。
+fn finish_tag(tag_end: TagEnd, span: Range<usize>, stack: &mut Vec<Frame>, document: &mut Vec<Block>) {
+    match tag_end {
+        TagEnd::Paragraph => {
+            if let Some(Frame::Paragraph(inlines)) = stack.pop() {
+                push_block(Block::Paragraph(inlines), stack, document);
+            }
+        }
+        TagEnd::Heading(_) => {
+            if let Some(Frame::Heading { level, inlines }) = stack.pop() {
+                push_block(Block::Heading { level, inlines }, stack, document);
+            }
+        }
+        TagEnd::BlockQuote(_) => {
+            if let Some(Frame::Quote(blocks)) = stack.pop() {
+                push_block(Block::Quote(blocks), stack, document);
+            }
+        }
+        TagEnd::CodeBlock => {
+            if let Some(Frame::CodeBlock { lang, buf }) = stack.pop() {
+                let lines = buf.lines().map(str::to_string).collect();
+                push_block(Block::Code { lang, lines }, stack, document);
+            }
+        }
+        TagEnd::HtmlBlock => {
+            if let Some(Frame::HtmlBlock { buf }) = stack.pop() {
+                push_block(Block::RawHtml(buf), stack, document);
+            }
+        }
+        // pulldown 0.13 的这个布尔值表示"是否有序",不表达松紧;松紧在 push_block 里按结构判定
+        TagEnd::List(_) => {
+            if let Some(Frame::List { ordered, start, loose, items }) = stack.pop() {
+                push_block(Block::List { ordered, start, tight: !loose, items }, stack, document);
+            }
+        }
+        TagEnd::Item => {
+            if let Some(Frame::Item { mut blocks, inlines }) = stack.pop() {
+                // 先积累的行内文本折叠成段落在前，块级（嵌套列表等）在后
+                if !inlines.is_empty() {
+                    blocks.insert(0, Block::Paragraph(inlines));
+                }
+                match stack.last_mut() {
+                    Some(Frame::List { items, .. }) => items.push(blocks),
+                    _ => blocks.into_iter().for_each(|b| push_block(b, stack, document)),
+                }
+            }
+        }
+        TagEnd::Table => {
+            if let Some(Frame::Table {
+                mut header,
+                mut rows,
+                mut row,
+                cell,
+                in_head: _,
+                mut spans,
+                mut header_spans,
+                mut row_spans,
+            }) = stack.pop()
+            {
+                // 容错：最后未闭合的行/单元格内容并入结果，避免丢文本。
+                if !cell.is_empty() {
+                    if let Some(last) = row.last_mut() {
+                        last.extend(cell);
+                    }
+                }
+                // 没等到结束事件的那一格不在行里,区间也不留
+                spans.truncate(row.len());
+                if !row.is_empty() {
+                    if header.is_empty() && rows.is_empty() {
+                        header = row;
+                        header_spans = spans;
+                    } else {
+                        rows.push(row);
+                        row_spans.push(spans);
+                    }
+                }
+                push_block(
+                    Block::Table { header, rows, cells: TableCells { header: header_spans, rows: row_spans } },
+                    stack,
+                    document,
+                );
+            }
+        }
+        TagEnd::TableHead => {
+            if let Some(Frame::Table { header, row, in_head, spans, header_spans, .. }) = stack.last_mut() {
+                *header = std::mem::take(row);
+                *header_spans = std::mem::take(spans);
+                *in_head = false;
+            }
+        }
+        TagEnd::TableRow => {
+            if let Some(Frame::Table { rows, row, spans, row_spans, .. }) = stack.last_mut() {
+                let finished = std::mem::take(row);
+                spans.truncate(finished.len());
+                rows.push(finished);
+                row_spans.push(std::mem::take(spans));
+            }
+        }
+        TagEnd::TableCell => {
+            if let Some(Frame::Table { row, cell, .. }) = stack.last_mut() {
+                row.push(std::mem::take(cell));
+            }
+        }
+        TagEnd::Emphasis => {
+            if let Some(Frame::Emphasis(children)) = stack.pop() {
+                push_inline(Inline::Emphasis(children), stack);
+            }
+        }
+        TagEnd::Strong => {
+            if let Some(Frame::Strong(children)) = stack.pop() {
+                push_inline(Inline::Strong(children), stack);
+            }
+        }
+        TagEnd::Strikethrough => {
+            if let Some(Frame::Strikethrough(children)) = stack.pop() {
+                push_inline(Inline::Strikethrough(children), stack);
+            }
+        }
+        TagEnd::Link { .. } => {
+            if let Some(Frame::Link { url, children }) = stack.pop() {
+                push_inline(Inline::Link { url, children }, stack);
+            }
+        }
+        TagEnd::Image => {
+            if let Some(Frame::Image { alt, url }) = stack.pop() {
+                // End 事件的区间覆盖整段 `![alt](url)` 语法
+                push_inline(Inline::Image { alt: Text::new(alt, Some(span)), url }, stack);
+            }
+        }
+        TagEnd::MetadataBlock(_) => {
+            stack.pop();
+        }
+        _ => {}
+    }
+}
+
+/// 行内内容放入最内层的行内容器（含兼任行内容器的列表项）。
+fn push_inline(inline: Inline, stack: &mut [Frame]) {
+    for frame in stack.iter_mut().rev() {
+        match frame {
+            Frame::Paragraph(inlines)
+            | Frame::Emphasis(inlines)
+            | Frame::Strong(inlines)
+            | Frame::Strikethrough(inlines) => {
+                inlines.push(inline);
+                return;
+            }
+            Frame::Heading { inlines, .. } => {
+                inlines.push(inline);
+                return;
+            }
+            Frame::Item { inlines, .. } => {
+                inlines.push(inline);
+                return;
+            }
+            Frame::Link { children, .. } => {
+                children.push(inline);
+                return;
+            }
+            Frame::Image { alt, .. } => {
+                if let Inline::Text(text) = &inline {
+                    alt.push_str(text);
+                }
+                return;
+            }
+            Frame::Table { cell, .. } => {
+                cell.push(inline);
+                return;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// 块级内容放入最内层的块容器（引用/列表项），没有则直接放文档根。
+fn push_block(block: Block, stack: &mut [Frame], document: &mut Vec<Block>) {
+    let Some(target) = stack
+        .iter()
+        .rposition(|frame| matches!(frame, Frame::Quote(_) | Frame::Item { .. }))
+    else {
+        document.push(block);
+        return;
+    };
+    // 紧列表的项只有行内内容;带段落标签说明项之间有空行(松列表)
+    if matches!(stack[target], Frame::Item { .. }) && matches!(block, Block::Paragraph(_)) {
+        for frame in stack[..target].iter_mut().rev() {
+            if let Frame::List { loose, .. } = frame {
+                *loose = true;
+                break;
+            }
+        }
+    }
+    match &mut stack[target] {
+        Frame::Quote(blocks) | Frame::Item { blocks, .. } => blocks.push(block),
+        _ => unreachable!("target 只会是引用或列表项"),
+    }
+}
+
+/// 流结束后未闭合的帧（截断的表格/列表等）尽量折叠，不丢内容。
+fn drain_frames(stack: &mut Vec<Frame>) -> Vec<Block> {
+    let mut blocks = Vec::new();
+    while let Some(frame) = stack.pop() {
+        match frame {
+            Frame::Paragraph(inlines) => blocks.push(Block::Paragraph(inlines)),
+            Frame::Heading { level, inlines } => blocks.push(Block::Heading { level, inlines }),
+            Frame::Quote(inner) => blocks.push(Block::Quote(inner)),
+            Frame::CodeBlock { lang, buf } => blocks.push(Block::Code {
+                lang,
+                lines: buf.lines().map(str::to_string).collect(),
+            }),
+            Frame::HtmlBlock { buf } => blocks.push(Block::RawHtml(buf)),
+            Frame::List { ordered, start, loose, items } => {
+                blocks.push(Block::List { ordered, start, tight: !loose, items })
+            }
+            Frame::Item { blocks: mut item_blocks, inlines } => {
+                if !inlines.is_empty() {
+                    item_blocks.insert(0, Block::Paragraph(inlines));
+                }
+                blocks.append(&mut item_blocks);
+            }
+            Frame::Table { header, mut rows, mut row, cell, in_head: _, mut spans, header_spans, mut row_spans } => {
+                if !cell.is_empty() {
+                    row.push(cell);
+                }
+                spans.truncate(row.len());
+                if !row.is_empty() {
+                    rows.push(row);
+                    row_spans.push(spans);
+                }
+                blocks.push(Block::Table { header, rows, cells: TableCells { header: header_spans, rows: row_spans } });
+            }
+            Frame::Emphasis(c) => blocks.push(Block::Paragraph(vec![Inline::Emphasis(c)])),
+            Frame::Strong(c) => blocks.push(Block::Paragraph(vec![Inline::Strong(c)])),
+            Frame::Strikethrough(c) => blocks.push(Block::Paragraph(vec![Inline::Strikethrough(c)])),
+            Frame::Link { url, children } => {
+                blocks.push(Block::Paragraph(vec![Inline::Link { url, children }]))
+            }
+            Frame::Image { alt, url } => {
+                blocks.push(Block::Paragraph(vec![Inline::Image { alt: alt.into(), url }]))
+            }
+            Frame::Metadata => {}
+        }
+    }
+    blocks.reverse();
+    blocks
+}
+
+/// 把行内树压平成纯文本（用于字数统计与测试）。
+pub fn flatten_inlines(inlines: &[Inline]) -> String {
+    let mut out = String::new();
+    fn walk(inlines: &[Inline], out: &mut String) {
+        for inline in inlines {
+            match inline {
+                Inline::Text(t) => out.push_str(t),
+                Inline::Code(c) => out.push_str(c),
+                Inline::Strong(c) | Inline::Emphasis(c) | Inline::Strikethrough(c) => walk(c, out),
+                Inline::Link { children, .. } => walk(children, out),
+                Inline::Image { alt, .. } => {
+                    out.push_str("[图片:");
+                    out.push_str(alt);
+                    out.push(']');
+                }
+            }
+        }
+    }
+    walk(inlines, &mut out);
+    out
+}
+
+// ──────────────────── 高度表(滚动条坐标系) ────────────────────
+//
+// 变高虚拟化列表拿不到精确总高度(全量测量会把所有条目加载进内存,大文档内存暴涨),
+// 运行时按"平均高度"估算又会让滑块长度随滚动位置伸缩。做法:打开文档时按排版度量
+// 一次性算出每块高度,生成恒定高度表,滚动条全程基于它。
+//
+// 折行数由调用方注入:默认按字符宽度估算;渲染层可以传入基于真实字体整形的计数器,
+// 与实际绘制逐行一致。两种方式共用这里的块结构高度(边距/行高/内边距),
+// 数值全部取自 Metrics。
+
+use crate::image::ImageBox;
+use crate::metrics::{heading_spec, Metrics, BORDER};
+
+/// 折行计数器:行内内容 + 字号(px) + 可用宽度(px) → 折行后的行数。
+pub type LineCounter<'a> = &'a dyn Fn(&[Inline], f32, f32) -> f32;
+
+/// 图片尺寸回调:文档里的图片地址 → 版面区域(渲染层用同一个回调,两边高度一致)。
+pub type ImageSizer<'a> = &'a dyn Fn(&str) -> ImageBox;
+
+/// 估算块高度需要的两个外部输入:折行计数与图片尺寸。
+#[derive(Clone, Copy)]
+pub struct Sizer<'a> {
+    pub lines: LineCounter<'a>,
+    pub image: ImageSizer<'a>,
+}
+
+impl<'a> Sizer<'a> {
+    /// 只提供折行计数,图片一律按说明框算(手头没有图片信息的场合)。
+    pub fn with_lines(lines: LineCounter<'a>) -> Self {
+        Self { lines, image: &|_| ImageBox::Note }
+    }
+
+    /// 按字符宽度估算折行。
+    pub fn estimated() -> Self {
+        Self::with_lines(&|inlines, font_px, width| est_line_count(inlines, font_px, width))
+    }
+}
+
+/// 估算上下文:首块无上边距;上一个兄弟块自带下边距时,本块上边距要扣掉它。
+#[derive(Clone, Copy)]
+struct EstCtx {
+    first: bool,
+    prev_gap: bool,
+    /// 在引用/列表项内部:块自己不留下边距,间距由后一块的上边距提供。
+    in_container: bool,
+}
+
+fn est_margins(ctx: EstCtx, m: &Metrics, space_above: f32) -> (f32, f32) {
+    let mt = if ctx.first {
+        0.0
+    } else if ctx.prev_gap {
+        (space_above - m.gap()).max(0.0)
+    } else {
+        space_above
+    };
+    (mt, if ctx.in_container { 0.0 } else { m.gap() })
+}
+
+/// 有序列表最大序号的位数(决定标记列宽度)。
+pub fn marker_digits(ordered: bool, start: u64, item_count: usize) -> usize {
+    if ordered {
+        (start + item_count.saturating_sub(1) as u64).to_string().len()
+    } else {
+        1
+    }
+}
+
+/// 含图片的段落高度:每张图片独占一块,其余内容按连续文本段折行,段间隔 gap。
+pub fn paragraph_height(inlines: &[Inline], m: &Metrics, width: f32, sizer: Sizer) -> f32 {
+    let Sizer { lines: count, image } = sizer;
+    let mut total = 0.0f32;
+    let mut parts = 0usize;
+    let mut text: Vec<Inline> = Vec::new();
+    let flush = |text: &mut Vec<Inline>, total: &mut f32, parts: &mut usize| {
+        if text.is_empty() {
+            return;
+        }
+        if *parts > 0 {
+            *total += m.gap();
+        }
+        *total += count(text, m.em(1.0), width).max(1.0) * m.line();
+        *parts += 1;
+        text.clear();
+    };
+    for inline in inlines {
+        match inline {
+            Inline::Image { url, .. } => {
+                flush(&mut text, &mut total, &mut parts);
+                if parts > 0 {
+                    total += m.gap();
+                }
+                total += image(url).size(m).1;
+                parts += 1;
+            }
+            other => text.push(other.clone()),
+        }
+    }
+    flush(&mut text, &mut total, &mut parts);
+    total
+}
+
+fn table_height(
+    header: &[Vec<Inline>],
+    rows: &[Vec<Vec<Inline>>],
+    m: &Metrics,
+    width: f32,
+    sizer: Sizer,
+) -> f32 {
+    let count = sizer.lines;
+    let cols = header
+        .len()
+        .max(rows.iter().map(Vec::len).max().unwrap_or(0))
+        .max(1);
+    // 单元格等分宽度;减去左边线和内边距后是文字可用宽度
+    let cell_text_w = ((width - 2.0 * BORDER) / cols as f32 - BORDER - 2.0 * m.table_pad_x()).max(1.0);
+    let row_h = |cells: &[Vec<Inline>], top_border: bool| {
+        let lines = cells
+            .iter()
+            .map(|cell| count(cell, m.table_font(), cell_text_w).max(1.0))
+            .fold(0.0, f32::max);
+        lines * m.table_line() + 2.0 * m.table_pad_y() + if top_border { BORDER } else { 0.0 }
+    };
+    let head = if header.is_empty() { 0.0 } else { row_h(header, false) };
+    head + rows
+        .iter()
+        .enumerate()
+        .map(|(ix, row)| row_h(row, ix > 0 || !header.is_empty()))
+        .sum::<f32>()
+        + 2.0 * BORDER
+}
+
+fn est_block_height(block: &Block, m: &Metrics, width: f32, ctx: EstCtx, sizer: Sizer) -> f32 {
+    let count = sizer.lines;
+    match block {
+        Block::Heading { level, inlines } => {
+            let (mt, mb) = est_margins(ctx, m, m.heading_space_above(*level));
+            let border = if heading_spec(*level).border { BORDER } else { 0.0 };
+            let lines = count(inlines, m.heading_size(*level), width).max(1.0);
+            mt + lines * m.heading_line(*level) + m.heading_pad_bottom(*level) + border + mb
+        }
+        Block::Paragraph(inlines) => {
+            let (mt, mb) = est_margins(ctx, m, m.gap());
+            mt + paragraph_height(inlines, m, width, sizer) + mb
+        }
+        Block::Code { lang: Some(lang), lines } if crate::mermaid::is_mermaid_lang(lang) => {
+            // mermaid 块渲染成固定槽位的图,高度与渲染层一致
+            let (mt, mb) = est_margins(ctx, m, m.gap());
+            mt + 2.0 * BORDER + m.mermaid_height() + mb
+        }
+        Block::Code { lines, .. } => {
+            let (mt, mb) = est_margins(ctx, m, m.gap());
+            // 代码块不折行(横向滚动),行数就是源码行数;上下各 1px 边框(未选中时透明)
+            mt + 2.0 * BORDER + 2.0 * m.code_pad_y() + lines.len().max(1) as f32 * m.code_line() + mb
+        }
+        Block::Quote(inner) => {
+            let (mt, mb) = est_margins(ctx, m, m.gap());
+            mt + est_blocks_height(inner, m, width - m.quote_pad(), true, sizer) + mb
+        }
+        Block::List { ordered, start, tight, items } => {
+            let digits = crate::markdown::marker_digits(*ordered, *start, items.len());
+            let space_above = if *tight { m.list_item_gap() } else { m.gap() };
+            let (mt, mb) = est_margins(ctx, m, space_above);
+            let item_w = width - m.list_level_w(digits);
+            let mut height = mt;
+            for (item_ix, item) in items.iter().enumerate() {
+                if item_ix > 0 {
+                    height += if *tight { m.list_item_gap() } else { m.gap() };
+                }
+                height += est_blocks_height(item, m, item_w, true, sizer);
+            }
+            height + mb
+        }
+        Block::Table { header, rows, .. } => {
+            let (mt, mb) = est_margins(ctx, m, m.gap());
+            mt + table_height(header, rows, m, width, sizer) + mb
+        }
+        Block::Rule => {
+            let (mt, _) = est_margins(ctx, m, m.rule_space());
+            mt + 2.0 + if ctx.in_container { 0.0 } else { m.rule_space() }
+        }
+        Block::RawHtml(source) => {
+            let (mt, mb) = est_margins(ctx, m, m.gap());
+            let source = [Inline::Text(html_text(source).into())];
+            mt + count(&source, m.html_font(), width).max(1.0) * m.html_line() + mb
+        }
+    }
+}
+
+/// HTML 块实际显示的文本：去掉块尾的换行（否则会多出一个空行）。
+pub fn html_text(source: &str) -> &str {
+    source.trim_end()
+}
+
+fn est_blocks_height(
+    blocks: &[Block],
+    m: &Metrics,
+    width: f32,
+    in_container: bool,
+    sizer: Sizer,
+) -> f32 {
+    blocks
+        .iter()
+        .enumerate()
+        .map(|(ix, block)| {
+            est_block_height(
+                block,
+                m,
+                width,
+                EstCtx { first: ix == 0, prev_gap: !in_container && ix > 0, in_container },
+                sizer,
+            )
+        })
+        .sum()
+}
+
+// ──────────────────── 字符宽度估算(默认折行计数器) ────────────────────
+
+/// 全宽字符:CJK、假名、谚文、全角符号、emoji。
+fn is_wide_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x1100..=0x115F
+            | 0x2E80..=0xA4CF
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE30..=0xFE4F
+            | 0xFF00..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x1F300..=0x1FAFF
+            | 0x20000..=0x3FFFD
+    )
+}
+
+/// 单个字符的宽度(em)。等宽字体按 0.6em。
+fn char_em(c: char, mono: bool) -> f32 {
+    if mono {
+        return match c {
+            '\t' => 2.0,
+            c if is_wide_char(c) => 1.0,
+            _ => 0.6,
+        };
+    }
+    if c.is_ascii() {
+        match c {
+            ' ' => 0.26,
+            'a'..='z' => 0.5,
+            'A'..='Z' => 0.66,
+            '0'..='9' => 0.57,
+            _ => 0.3,
+        }
+    } else if is_wide_char(c) {
+        1.0
+    } else {
+        0.65
+    }
+}
+
+/// 按"硬行"(换行符分隔)累计:总宽度、空格数、西文字符宽度(用于折行损耗)。
+/// 单行文本的宽度估算(em)。目录条目单行不折行,用它定内容宽度(横向滚动范围)。
+pub fn est_text_em(text: &str) -> f32 {
+    text.chars().map(|c| char_em(c, false)).sum()
+}
+
+#[derive(Default)]
+struct LineAcc {
+    lines: Vec<(f32, f32, f32)>,
+    cur: (f32, f32, f32),
+}
+
+fn walk_width(inlines: &[Inline], mono: bool, acc: &mut LineAcc) {
+    for inline in inlines {
+        match inline {
+            Inline::Text(text) => {
+                for c in text.chars() {
+                    if c == '\n' {
+                        acc.lines.push(std::mem::take(&mut acc.cur));
+                        continue;
+                    }
+                    acc.cur.0 += char_em(c, mono);
+                    if c == ' ' || c == '\t' {
+                        acc.cur.1 += 1.0;
+                    }
+                    if c.is_ascii() && !c.is_ascii_whitespace() && !mono {
+                        acc.cur.2 += char_em(c, mono);
+                    }
+                }
+            }
+            Inline::Code(code) => walk_width(&[Inline::Text(code.clone())], true, acc),
+            Inline::Strong(children) | Inline::Emphasis(children) | Inline::Strikethrough(children) => {
+                walk_width(children, mono, acc)
+            }
+            Inline::Link { children, .. } => walk_width(children, mono, acc),
+            Inline::Image { alt, .. } => {
+                walk_width(&[Inline::Text(format!("[图片:{alt}]").into())], mono, acc)
+            }
+        }
+    }
+}
+
+/// 各硬行(换行符分隔)的估算宽度(px)。
+fn hard_line_widths(inlines: &[Inline], font_px: f32) -> Vec<f32> {
+    let mut acc = LineAcc::default();
+    walk_width(inlines, false, &mut acc);
+    acc.lines.push(acc.cur);
+    acc.lines.into_iter().map(|(em, _, _)| em * font_px).collect()
+}
+
+/// 估算宽度远小于可用宽度时,每个硬行都必然放得下、不会折行:
+/// 返回硬行数,调用方可以跳过真实整形。留 1.35 倍余量给字符宽度估算误差。
+pub fn surely_unwrapped(inlines: &[Inline], font_px: f32, width: f32) -> Option<f32> {
+    let widths = hard_line_widths(inlines, font_px);
+    widths.iter().all(|px| px * 1.35 < width).then(|| widths.len() as f32)
+}
+
+/// 折行行数估算:CJK 逐字折行没有损耗;西文按词折行,每个折行处平均浪费半个词
+/// (损耗按西文宽度占比折算,中文里夹少量英文时几乎不计)。
+pub fn est_line_count(inlines: &[Inline], font_px: f32, width: f32) -> f32 {
+    let mut acc = LineAcc::default();
+    walk_width(inlines, false, &mut acc);
+    acc.lines.push(acc.cur);
+    let width = width.max(1.0);
+    acc.lines
+        .into_iter()
+        .map(|(em, spaces, latin_em)| {
+            let px = em * font_px;
+            if px <= 0.0 {
+                return 1.0;
+            }
+            let n = (px / width).ceil().max(1.0);
+            let latin_px = latin_em * font_px;
+            let avg_word_px = latin_px / (spaces + 1.0);
+            let wasted = (n - 1.0) * (latin_px / px).min(1.0) * avg_word_px * 0.5;
+            ((px + wasted) / width).ceil().max(1.0)
+        })
+        .sum()
+}
+
+// ──────────────────── 高度表 ────────────────────
+
+/// 恒定高度表:每块高度 + 前缀和(prefix[i] = 前 i 块高度之和,len = n+1)。
+#[derive(Clone)]
+pub struct HeightTable {
+    pub prefix: Vec<f32>,
+    /// 每块的高度(含上下留白)。
+    heights: Vec<f32>,
+    /// 可滚动的总高度(内容高度 + 文末留白)。
+    pub total: f32,
+    content_total: f32,
+    /// 文末留白(追加在最后一个块之后)。
+    pub tail: f32,
+}
+
+impl HeightTable {
+    fn from_heights(heights: Vec<f32>, tail: f32) -> Self {
+        let mut prefix = Vec::with_capacity(heights.len() + 1);
+        prefix.push(0.0);
+        for h in &heights {
+            prefix.push(prefix.last().copied().unwrap_or(0.0) + h);
+        }
+        let content_total = prefix.last().copied().unwrap_or(0.0);
+        Self { prefix, heights, total: content_total + tail, content_total, tail }
+    }
+
+    /// 设置文末留白:最后一个章节也能滚到视口顶部。
+    pub fn set_tail(&mut self, tail: f32) {
+        self.tail = tail;
+        self.total = self.content_total + tail;
+    }
+
+    /// 按字符宽度估算:不依赖字体,任何大小的文档都瞬时完成。
+    pub fn estimate(blocks: &[Block], m: &Metrics, width: f32) -> Self {
+        Self::build(blocks, m, width, Sizer::estimated())
+    }
+
+    /// 按注入的折行计数器与图片尺寸建表。
+    pub fn build(blocks: &[Block], m: &Metrics, width: f32, sizer: Sizer) -> Self {
+        let heights = blocks
+            .iter()
+            .enumerate()
+            .map(|(ix, block)| {
+                let ctx = EstCtx { first: ix == 0, prev_gap: ix > 0, in_container: false };
+                est_block_height(block, m, width, ctx, sizer)
+            })
+            .collect();
+        Self::from_heights(heights, 0.0)
+    }
+
+    /// 编辑后增量重建:新旧文档逐块比较,头尾没变的块沿用旧高度,只重算中间变化的一段。
+    /// 块高度只取决于块自身和它的下标(首块/是否带前距),所以按下标对齐是安全的。
+    pub fn rebuild_around(
+        old: &HeightTable,
+        old_blocks: &[Block],
+        new_blocks: &[Block],
+        m: &Metrics,
+        width: f32,
+        sizer: Sizer,
+    ) -> Self {
+        let (n_old, n_new) = (old_blocks.len(), new_blocks.len());
+        let mut head = 0;
+        while head < n_old && head < n_new && old_blocks[head] == new_blocks[head] {
+            head += 1;
+        }
+        let mut tail = 0;
+        while tail < n_old - head
+            && tail < n_new - head
+            && old_blocks[n_old - 1 - tail] == new_blocks[n_new - 1 - tail]
+        {
+            tail += 1;
+        }
+        let mut heights = Vec::with_capacity(n_new);
+        heights.extend_from_slice(&old.heights[..head]);
+        for ix in head..n_new - tail {
+            let ctx = EstCtx { first: ix == 0, prev_gap: ix > 0, in_container: false };
+            heights.push(est_block_height(&new_blocks[ix], m, width, ctx, sizer));
+        }
+        heights.extend_from_slice(&old.heights[n_old - tail..]);
+        Self::from_heights(heights, old.tail)
+    }
+
+    /// 每行等高的表(目录列表用)。
+    pub fn uniform(count: usize, row_h: f32) -> Self {
+        Self::from_heights(vec![row_h; count], 0.0)
+    }
+
+    /// 静态坐标里条目 ix 的起始高度。
+    pub fn item_top(&self, ix: usize) -> f32 {
+        self.prefix.get(ix.min(self.prefix.len().saturating_sub(1))).copied().unwrap_or(0.0)
+    }
+
+    /// 视口占总高的比例对应的滑块高度。
+    pub fn thumb_height(&self, viewport: f32) -> f32 {
+        if self.total <= viewport {
+            return 0.0;
+        }
+        (viewport * viewport / self.total).clamp(40.0, viewport - 8.0)
+    }
+
+    /// 静态坐标 → (条目索引, 条目内偏移)。
+    pub fn locate(&self, px: f32) -> (usize, f32) {
+        let px = px.clamp(0.0, self.total);
+        let ix = self
+            .prefix
+            .partition_point(|&v| v <= px)
+            .saturating_sub(1)
+            .min(self.prefix.len().saturating_sub(2).max(0));
+        (ix, px - self.item_top(ix))
+    }
+}
+
+/// 目录大纲条目：记录标题所在的顶层块索引（用于滚动定位）与层级、文本。
+#[derive(Debug, Clone, PartialEq)]
+pub struct TocEntry {
+    pub block_ix: usize,
+    pub level: u8,
+    pub text: String,
+}
+
+/// 收集文档顶层的标题（引用/列表内嵌套标题不进目录）。
+/// block_ix 是该标题在 `Vec<Block>` 里的下标，与滚动容器直接子元素一一对应。
+pub fn collect_headings(blocks: &[Block]) -> Vec<TocEntry> {
+    blocks
+        .iter()
+        .enumerate()
+        .filter_map(|(block_ix, block)| match block {
+            Block::Heading { level, inlines } => Some(TocEntry {
+                block_ix,
+                level: *level,
+                text: flatten_inlines(inlines),
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
+/// 把文档导出为纯文本（编辑菜单"复制全文"用）。
+pub fn document_to_plain_text(blocks: &[Block]) -> String {
+    let mut out = String::new();
+    for block in blocks {
+        match block {
+            Block::Heading { inlines, .. } => {
+                out.push_str(&flatten_inlines(inlines));
+                out.push_str("\n\n");
+            }
+            Block::Paragraph(inlines) => {
+                out.push_str(&flatten_inlines(inlines));
+                out.push_str("\n\n");
+            }
+            Block::Code { lines, .. } => {
+                out.push_str(&lines.join("\n"));
+                out.push_str("\n\n");
+            }
+            Block::Quote(inner) => {
+                for line in document_to_plain_text(inner).lines() {
+                    out.push_str("> ");
+                    out.push_str(line);
+                    out.push('\n');
+                }
+                out.push('\n');
+            }
+            Block::List { items, .. } => {
+                for item in items {
+                    let text = document_to_plain_text(item);
+                    let mut lines = text.lines();
+                    if let Some(first) = lines.next() {
+                        out.push_str("- ");
+                        out.push_str(first);
+                        out.push('\n');
+                    }
+                    for line in lines {
+                        out.push_str("  ");
+                        out.push_str(line);
+                        out.push('\n');
+                    }
+                }
+                out.push('\n');
+            }
+            Block::Table { header, rows, .. } => {
+                out.push_str(&header.iter().map(|c| flatten_inlines(c)).collect::<Vec<_>>().join(" | "));
+                out.push('\n');
+                for row in rows {
+                    out.push_str(&row.iter().map(|c| flatten_inlines(c)).collect::<Vec<_>>().join(" | "));
+                    out.push('\n');
+                }
+                out.push('\n');
+            }
+            Block::Rule => {
+                out.push_str("———\n\n");
+            }
+            Block::RawHtml(source) => {
+                out.push_str(source);
+                out.push_str("\n\n");
+            }
+        }
+    }
+    out.trim_end().to_string()
+}
+
+#[cfg(test)]
+mod span_tests {
+    use super::*;
+
+    #[test]
+    fn block_ranges_match_parsed_blocks() {
+        let src = "# 标题\n\n段落一。\n\n> 引用\n\n- 列表\n- 项二\n\n```rust\nfn x() {}\n```\n\n|a|b|\n|-|-|\n|1|2|\n\n---\n\n末段";
+        let blocks = parse(src);
+        let ranges = block_source_ranges(src);
+        assert_eq!(blocks.len(), ranges.len(), "块数与区间数必须一致");
+        let mut end = 0;
+        for (i, r) in ranges.iter().enumerate() {
+            assert!(r.start >= end && r.end <= src.len(), "区间无序越界: {r:?}");
+            assert!(r.end > r.start);
+            end = r.end;
+            // 每个区间的内容还原后应包含块的核心特征
+            let text = &src[r.clone()];
+            match i {
+                0 => assert!(text.contains("# 标题")),
+                4 => assert!(text.contains("fn x")),
+                7 => assert!(text.contains("末段")),
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn frontmatter_is_skipped() {
+        let src = "---\ntitle: x\n---\n\n正文一段";
+        let blocks = parse(src);
+        let ranges = block_source_ranges(src);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(ranges.len(), 1);
+        assert!(!ranges[0].contains(&0usize)); // 不从 frontmatter 开始
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn headings_and_paragraph() {
+        let blocks = parse("# 标题一\n\n正文**加粗**和*斜体*。");
+        assert_eq!(
+            blocks,
+            vec![
+                Block::Heading { level: 1, inlines: vec![Inline::Text("标题一".into())] },
+                Block::Paragraph(vec![
+                    Inline::Text("正文".into()),
+                    Inline::Strong(vec![Inline::Text("加粗".into())]),
+                    Inline::Text("和".into()),
+                    Inline::Emphasis(vec![Inline::Text("斜体".into())]),
+                    Inline::Text("。".into()),
+                ]),
+            ]
+        );
+    }
+
+    #[test]
+    fn nested_list_and_quote() {
+        let md = "- 外层\n  - 内层\n\n> 引用一段\n> > 再嵌套\n";
+        let blocks = parse(md);
+        // 空行后的块级引用是列表的兄弟节点，不在列表项里
+        assert_eq!(blocks.len(), 2);
+        let Block::List { ordered, start, items, .. } = &blocks[0] else {
+            panic!("expected list, got {blocks:?}");
+        };
+        assert!(!ordered);
+        assert_eq!(*start, 1);
+        // 外层项 = 段落(外层) + 嵌套列表(内层)
+        let nested = items[0]
+            .iter()
+            .find_map(|b| match b {
+                Block::List { items, .. } => Some(items),
+                _ => None,
+            })
+            .expect("外层项应包含嵌套列表");
+        assert_eq!(nested.len(), 1);
+        let Block::Quote(inner) = &blocks[1] else {
+            panic!("expected quote, got {:?}", blocks[1]);
+        };
+        assert_eq!(inner.len(), 2, "外层引用 = 段落 + 嵌套引用");
+        assert!(matches!(inner[1], Block::Quote(_)), "引用内层还是引用");
+    }
+
+    #[test]
+    fn ordered_list_start() {
+        let blocks = parse("3. c\n4. d\n");
+        let Block::List { ordered, start, items, .. } = &blocks[0] else {
+            panic!("expected list");
+        };
+        assert!(ordered);
+        assert_eq!(*start, 3);
+        assert_eq!(items.len(), 2);
+    }
+
+    #[test]
+    fn fenced_code_keeps_lang_and_lines() {
+        let blocks = parse("```rust fn main() {}\nlet a = 1;\nlet b = 2;\n```");
+        let Block::Code { lang, lines } = &blocks[0] else {
+            panic!("expected code");
+        };
+        assert_eq!(lang.as_deref(), Some("rust"));
+        assert_eq!(lines, &["let a = 1;".to_string(), "let b = 2;".to_string()]);
+    }
+
+    #[test]
+    fn table_header_and_rows() {
+        let src = "| a | b |\n|---|---|\n| 1 | 2 |\n| 3 |\n";
+        let blocks = parse(src);
+        let Block::Table { header, rows, cells } = &blocks[0] else {
+            panic!("expected table, got {blocks:?}");
+        };
+        assert_eq!(header.len(), 2);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(flatten_inlines(&header[0]), "a");
+        assert_eq!(flatten_inlines(&rows[0][1]), "2");
+        assert_eq!(flatten_inlines(&rows[1][1]), "");
+        // 每格的源码区间与格一一对应:从竖线之后到下一个竖线,行里少写的格区间为空
+        assert_eq!(cells.header, vec![1..4, 5..8]);
+        assert_eq!(cells.rows, vec![vec![21..24, 25..28], vec![31..34, 36..36]]);
+        assert_eq!(&src[cells.header[0].clone()], " a ");
+    }
+
+    #[test]
+    fn task_list_marker() {
+        let blocks = parse("- [x] 完成\n- [ ] 待办\n");
+        let Block::List { items, .. } = &blocks[0] else {
+            panic!("expected list");
+        };
+        let Block::Paragraph(inlines) = &items[0][0] else {
+            panic!("expected paragraph");
+        };
+        assert_eq!(flatten_inlines(inlines), "☑ 完成");
+        let Block::Paragraph(inlines) = &items[1][0] else {
+            panic!("expected paragraph");
+        };
+        assert_eq!(flatten_inlines(inlines), "☐ 待办");
+    }
+
+    #[test]
+    fn yaml_frontmatter_is_skipped() {
+        let blocks = parse("---\ntitle: hello\n---\n\n正文\n");
+        assert_eq!(blocks, vec![Block::Paragraph(vec![Inline::Text("正文".into())])]);
+    }
+
+    #[test]
+    fn link_and_image() {
+        let blocks = parse("[GPUI](https://gpui.rs) 和 ![logo](img.png)");
+        let Block::Paragraph(inlines) = &blocks[0] else {
+            panic!("expected paragraph");
+        };
+        assert!(matches!(&inlines[0], Inline::Link { url, .. } if url == "https://gpui.rs"));
+        assert_eq!(flatten_inlines(inlines), "GPUI 和 [图片:logo]");
+    }
+
+    #[test]
+    fn image_only_paragraph() {
+        let blocks = parse("![相对路径截图](截图测试.png)\n");
+        assert_eq!(blocks.len(), 1, "单图片段落应只产生一个块");
+        let Block::Paragraph(inlines) = &blocks[0] else {
+            panic!("expected paragraph");
+        };
+        assert_eq!(
+            inlines,
+            &vec![Inline::Image { alt: "相对路径截图".into(), url: "截图测试.png".into() }],
+            "单图片段落的行内内容应只有 Image 本身，实际 {:?}",
+            inlines
+        );
+    }
+
+    #[test]
+    fn height_table_is_constant_and_locates_correctly() {
+        let source = format!(
+    "# 甲标题\n\n{}\n\n## 乙标题\n\n```rust\nfn x() {{}}\n```\n",
+    "正文段落内容,长度足够折行。".repeat(50)
+);
+let blocks = parse(&source);
+        let m = Metrics::new(1.0);
+        let table = HeightTable::estimate(&blocks, &m, 800.0);
+        assert!(table.total > 0.0);
+        // 恒定性:多次 build 结果一致(静态、无运行时反馈)
+        let again = HeightTable::estimate(&blocks, &m, 800.0);
+        assert!((table.total - again.total).abs() < 1e-6);
+        // 定位:locate(0) → 条目 0;locate(total) → 最后一块
+        let (ix0, off0) = table.locate(0.0);
+        assert_eq!((ix0, off0), (0, 0.0));
+        let (ix_last, _) = table.locate(table.total);
+        assert_eq!(ix_last, blocks.len() - 1);
+        // 单调性:滚动目标越大,条目索引不回退
+        let mut prev = 0;
+        for f in [0.1, 0.3, 0.5, 0.7, 0.9] {
+            let (ix, _) = table.locate(table.total * f);
+            assert!(ix >= prev, "locate 在 f={f} 处回退");
+            prev = ix;
+        }
+        // 前缀和自洽:item_top(ix+1) - item_top(ix) ≥ 0
+        for ix in 0..blocks.len() {
+            assert!(table.item_top(ix + 1) >= table.item_top(ix));
+        }
+    }
+
+    #[test]
+    fn obsidian_wikilink_embed_becomes_image() {
+        // pulldown 把 ![[x]] 拆成多个文本节点，重写必须先合并相邻 Text
+        let blocks = parse("![[L1-p8-NGS测序原理.png]] 第一张图。\n\n带说明 ![[L2.png|300]] 后续。\n");
+        let Block::Paragraph(inlines) = &blocks[0] else {
+            panic!("expected paragraph");
+        };
+        assert_eq!(
+            inlines[0],
+            Inline::Image { alt: "L1-p8-NGS测序原理.png".into(), url: "L1-p8-NGS测序原理.png".into() }
+        );
+        assert_eq!(inlines[1], Inline::Text(" 第一张图。".into()));
+        let Block::Paragraph(inlines) = &blocks[1] else {
+            panic!("expected paragraph");
+        };
+        assert_eq!(flatten_inlines(inlines), "带说明 [图片:L2.png] 后续。");
+        assert!(matches!(&inlines[1], Inline::Image { url, .. } if url == "L2.png"));
+    }
+
+    #[test]
+    fn unclosed_markup_does_not_panic() {
+        // 截断/残缺输入：解析不能 panic，且文本尽量保留
+        let blocks = parse("**未闭合\n> 未闭合引用\n[未闭合链接(https://x");
+        assert!(!flatten_blocks(&blocks).is_empty());
+    }
+
+    #[test]
+    fn list_tightness_is_recorded() {
+        let blocks = parse("- 甲\n- 乙\n");
+        let Block::List { tight, items, .. } = &blocks[0] else {
+            panic!("expected list");
+        };
+        assert_eq!(items.len(), 2);
+        assert!(*tight, "项之间没有空行的是紧列表");
+
+        let blocks = parse("- 甲\n\n- 乙\n");
+        let Block::List { tight, .. } = &blocks[0] else {
+            panic!("expected list");
+        };
+        assert!(!*tight, "项之间有空行的是松列表");
+    }
+
+    #[test]
+    fn cjk_line_estimate_is_exact_per_character() {
+        // 可用宽度 160px = 10 个全宽字符
+        let lines = |n: usize| {
+            est_line_count(&[Inline::Text("字".repeat(n).into())], 16.0, 160.0)
+        };
+        assert_eq!(lines(10), 1.0);
+        assert_eq!(lines(11), 2.0);
+        assert_eq!(lines(25), 3.0);
+    }
+
+    #[test]
+    fn short_lines_skip_shaping_but_long_ones_do_not() {
+        let m = Metrics::new(1.0);
+        let short = vec![Inline::Text("短句".into())];
+        assert_eq!(surely_unwrapped(&short, m.em(1.0), 800.0), Some(1.0));
+        // 40 个全宽字 = 640px,×1.35 = 864 > 800:不能断定单行
+        let long = vec![Inline::Text("字".repeat(40).into())];
+        assert_eq!(surely_unwrapped(&long, m.em(1.0), 800.0), None);
+        let mid = vec![Inline::Text("字".repeat(30).into())];
+        assert_eq!(surely_unwrapped(&mid, m.em(1.0), 800.0), Some(1.0));
+        // 含硬换行:每个硬行都不折行时返回硬行数
+        let two = vec![Inline::Text("甲\n乙".into())];
+        assert_eq!(surely_unwrapped(&two, m.em(1.0), 800.0), Some(2.0));
+    }
+
+    #[test]
+    fn latin_line_estimate_accounts_for_word_wrap() {
+        // 10 个 10 字母的词:总宽约 842px。词不能拆开,800px 宽放不下第 10 个词 → 2 行;860px 放得下 → 1 行
+        let words = vec![Inline::Text("abcdefghij ".repeat(10).into())];
+        assert_eq!(est_line_count(&words, 16.0, 800.0), 2.0);
+        assert_eq!(est_line_count(&words, 16.0, 860.0), 1.0);
+        // 中文里夹一个英文词:折行损耗应可忽略(不能被放大成多一行)
+        let mixed = vec![Inline::Text("汉".repeat(100).into()), Inline::Text(" word ".into())];
+        assert_eq!(est_line_count(&mixed, 16.0, 800.0), 3.0);
+    }
+
+    #[test]
+    fn inline_nodes_carry_source_ranges() {
+        let src = "# 标题 **粗** `码`\n\n[链](https://a.b/c) ![图](x.png)\n";
+        let doc = parse_document(src);
+        assert_eq!(doc.meta_end, 0);
+        // 每个叶子节点的区间切出来必须正好是它的内容:显示文本与源码才能逐字节对应
+        fn check(src: &str, inlines: &[Inline]) {
+            for inline in inlines {
+                match inline {
+                    Inline::Text(t) | Inline::Code(t) => assert_eq!(&src[t.src.clone().unwrap()], t.s),
+                    Inline::Strong(inner) | Inline::Emphasis(inner) | Inline::Strikethrough(inner) => check(src, inner),
+                    Inline::Link { children, .. } => check(src, children),
+                    Inline::Image { .. } => {}
+                }
+            }
+        };
+        let Block::Heading { inlines, .. } = &doc.blocks[0] else { panic!("expected heading") };
+        check(src, inlines);
+        let Inline::Text(t) = &inlines[0] else { panic!("expected text") };
+        assert_eq!((t.s.as_str(), t.src.clone()), ("标题 ", Some(2..9)));
+        let Inline::Strong(inner) = &inlines[1] else { panic!("expected strong") };
+        let Inline::Text(t) = &inner[0] else { panic!("expected text") };
+        assert_eq!((t.s.as_str(), t.src.clone()), ("粗", Some(11..14)));
+        // 行内代码的区间不含反引号(事件区间是连反引号一起给的)
+        let Inline::Code(t) = &inlines[3] else { panic!("expected code") };
+        assert_eq!(t.src, Some(18..21));
+
+        let Block::Paragraph(inlines) = &doc.blocks[1] else { panic!("expected paragraph") };
+        check(src, inlines);
+        let Inline::Link { children, .. } = &inlines[0] else { panic!("expected link") };
+        let Inline::Text(t) = &children[0] else { panic!("expected text") };
+        assert_eq!(t.src, Some(25..28));
+        // 图片节点的区间覆盖整段语法
+        let Inline::Image { alt, .. } = &inlines[2] else { panic!("expected image") };
+        assert_eq!(&src[alt.src.clone().unwrap()], "![图](x.png)");
+
+        // 多个反引号围起来的代码:两侧各去掉同样多的反引号
+        let ticks = "a ``x`y`` b";
+        let doc = parse_document(ticks);
+        let Block::Paragraph(inlines) = &doc.blocks[0] else { panic!("expected paragraph") };
+        let Inline::Code(t) = &inlines[1] else { panic!("expected code") };
+        assert_eq!(&ticks[t.src.clone().unwrap()], "x`y");
+    }
+
+    #[test]
+    fn html_block_is_a_single_block_matching_its_range() {
+        let src = "<div>\n  <img src=\"x\">\n</div>\n\n尾\n";
+        let doc = parse_document(src);
+        assert_eq!(doc.blocks.len(), 2, "HTML 块的多条 Html 事件要攒成一个块");
+        assert_eq!(doc.ranges.len(), 2);
+        assert!(matches!(&doc.blocks[0], Block::RawHtml(s) if s.contains("<img")));
+        assert!(src[doc.ranges[0].clone()].starts_with("<div>"));
+
+        // 各种块混排:块数与区间数必须一致,区间按序不重叠
+        let mixed = "# 甲\n\n标题二\n=====\n\n> 引用\n> - 引用里的列表\n\n- 甲\n\n- 乙\n\n  1. 有序\n\n|a|b|\n|-|-|\n|1|2|\n\n---\n\n<div>x</div>\n\n    缩进代码\n\n尾";
+        let doc = parse_document(mixed);
+        assert_eq!(doc.blocks.len(), doc.ranges.len());
+        let mut end = 0;
+        for r in &doc.ranges {
+            assert!(r.start >= end && r.end >= r.start, "区间乱序: {r:?}");
+            end = r.end;
+        }
+    }
+
+    #[test]
+    fn wikilink_rewrite_keeps_ranges() {
+        let src = "前 ![[a.png]] 后\n";
+        let doc = parse_document(src);
+        let Block::Paragraph(inlines) = &doc.blocks[0] else { panic!("expected paragraph") };
+        assert_eq!(inlines.len(), 3);
+        let Inline::Text(t) = &inlines[0] else { panic!("expected text") };
+        assert_eq!((t.s.as_str(), t.src.clone()), ("前 ", Some(0..4)));
+        let Inline::Image { alt, .. } = &inlines[1] else { panic!("expected image") };
+        assert_eq!(&src[alt.src.clone().unwrap()], "![[a.png]]");
+        let Inline::Text(t) = &inlines[2] else { panic!("expected text") };
+        assert_eq!((t.s.as_str(), t.src.clone()), (" 后", Some(14..18)));
+    }
+
+    #[test]
+    fn unpaired_markers_keep_each_text_nodes_range() {
+        // 没配对的 ** 是字面文本:pulldown 吐出互不相连的文本节点,合并成一个会丢掉源码区间
+        let src = "> 引用里的文字 **也是粗体\n> **\n> 引用第二行\n";
+        let Block::Quote(blocks) = &parse_document(src).blocks[0] else { panic!("expected quote") };
+        let Block::Paragraph(inlines) = &blocks[0] else { panic!("expected paragraph") };
+        assert!(inlines.len() > 1, "不相连的文本节点不应合并");
+        for inline in inlines {
+            let Inline::Text(t) = inline else { panic!("expected text") };
+            let range = t.src.clone().expect("每个文本节点都带源码区间");
+            // 软换行显示成空格,源码里是换行符;除此之外显示文本就是源码原文
+            assert_eq!(t.s, src[range].replace('\n', " "));
+        }
+    }
+
+    #[test]
+    fn frontmatter_end_is_recorded_and_skipped() {
+        let doc = parse_document("---\ntitle: x\n---\n\n正文\n");
+        assert_eq!(doc.meta_end, 16);
+        assert_eq!(doc.blocks.len(), 1);
+        assert!(doc.ranges[0].start >= 16);
+    }
+
+    #[test]
+    fn rebuild_around_matches_full_rebuild() {
+        let m = Metrics::new(1.0);
+        let head = "# 甲\n\n段落一";
+        let tail = "\n\n- 列表\n- 项\n\n```rust\nfn x() {}\n```\n\n尾段\n";
+        let old_doc = parse_document(&format!("{head}{tail}"));
+        let old = HeightTable::estimate(&old_doc.blocks, &m, 800.0);
+        // 改中间一块 / 中间多出一块
+        for mid in [" 改", "\n\n新增一段"] {
+            let new_doc = parse_document(&format!("{head}{mid}{tail}"));
+            let full = HeightTable::estimate(&new_doc.blocks, &m, 800.0);
+            let inc =
+                HeightTable::rebuild_around(&old, &old_doc.blocks, &new_doc.blocks, &m, 800.0, Sizer::estimated());
+            assert_eq!(inc.prefix, full.prefix, "mid = {mid:?}");
+            assert_eq!(inc.total, full.total);
+        }
+        // 没有任何变化:整表照搬
+        let same = parse_document(&format!("{head}{tail}"));
+        let inc = HeightTable::rebuild_around(&old, &old_doc.blocks, &same.blocks, &m, 800.0, Sizer::estimated());
+        assert_eq!(inc.prefix, old.prefix);
+    }
+
+    #[test]
+    fn image_paragraph_height_follows_image_boxes() {
+        let m = Metrics::new(1.0);
+        let sizer = Sizer {
+            lines: &|_: &[Inline], _: f32, _: f32| 1.0,
+            image: &|url: &str| match url {
+                "a.png" => ImageBox::Sized(640.0, 320.0),
+                "b.png" => ImageBox::Note,
+                _ => panic!("unexpected url {url}"),
+            },
+        };
+        let inlines = vec![
+            Inline::Image { alt: "a".into(), url: "a.png".into() },
+            Inline::Text("说明".into()),
+        ];
+        assert_eq!(paragraph_height(&inlines, &m, 800.0, sizer), 320.0 + m.gap() + m.line());
+        // 说明框(网络图片/文件缺失)只有一行高
+        let note = vec![Inline::Text("前".into()), Inline::Image { alt: "b".into(), url: "b.png".into() }];
+        assert_eq!(paragraph_height(&note, &m, 800.0, sizer), m.line() + m.gap() + m.image_note_height());
+        assert_eq!(paragraph_height(&[], &m, 800.0, sizer), 0.0);
+        // 高度表与单段公式一致
+        let doc = parse("前\n\n![a](a.png) 说明\n");
+        let table = HeightTable::build(&doc, &m, 800.0, sizer);
+        let Block::Paragraph(inlines) = &doc[1] else { panic!("expected paragraph") };
+        let para = paragraph_height(inlines, &m, 800.0, sizer) + m.gap();
+        assert!((table.item_top(1) + para - table.total).abs() < 1e-3);
+    }
+
+    #[test]
+    fn height_table_follows_the_spacing_rules() {
+        let m = Metrics::new(1.0);
+        let blocks = parse("# 标题\n\n正文\n\n---\n");
+        let table = HeightTable::estimate(&blocks, &m, 800.0);
+        // h1:首块无上边距;1 行 × 28×1.25 + 下边线内边距 0.3em(标题字号) + 1px 线 + 下边距 gap
+        let h1 = 28.0 * 1.25 + 0.3 * 28.0 + BORDER + m.gap();
+        // 段落:上边距 0,1 行 25.6,下边距 gap
+        let paragraph = m.line() + m.gap();
+        // 分隔线:上方补差额(24 − 16),自身 2px,下方 24px
+        let rule = (m.rule_space() - m.gap()) + 2.0 + m.rule_space();
+        assert!((table.item_top(1) - h1).abs() < 1e-3, "{} vs {h1}", table.item_top(1));
+        assert!((table.item_top(2) - h1 - paragraph).abs() < 1e-3);
+        assert!((table.total - h1 - paragraph - rule).abs() < 1e-3);
+
+        // 容器内:引用里两个段落之间只有一个 gap(块自己不留下边距)
+        let quote_doc = parse("> 甲\n>\n> 乙\n");
+        let quoted = HeightTable::estimate(&quote_doc, &m, 800.0).total;
+        assert!((quoted - (2.0 * m.line() + m.gap()) - m.gap()).abs() < 1e-3, "{quoted}");
+    }
+
+    #[test]
+    fn tight_and_loose_lists_get_different_item_spacing() {
+        let m = Metrics::new(1.0);
+        let tight = parse("- 甲\n- 乙\n");
+        let loose = parse("- 甲\n\n- 乙\n");
+        let tight_h = HeightTable::estimate(&tight, &m, 800.0).total;
+        let loose_h = HeightTable::estimate(&loose, &m, 800.0).total;
+        assert!((loose_h - tight_h - (m.gap() - m.list_item_gap())).abs() < 1e-3, "{tight_h} {loose_h}");
+    }
+
+    fn flatten_blocks(blocks: &[Block]) -> String {
+        let mut out = String::new();
+        fn walk(blocks: &[Block], out: &mut String) {
+            for b in blocks {
+                match b {
+                    Block::Paragraph(i) | Block::Heading { inlines: i, .. } => {
+                        out.push_str(&flatten_inlines(i))
+                    }
+                    Block::Code { lines, .. } => out.push_str(&lines.join("\n")),
+                    Block::Quote(inner) => walk(inner, out),
+                    Block::List { items, .. } => items.iter().for_each(|i| walk(i, out)),
+                    Block::Table { header, rows, .. } => {
+                        header.iter().for_each(|c| out.push_str(&flatten_inlines(c)));
+                        rows.iter().for_each(|r| {
+                            r.iter().for_each(|c| out.push_str(&flatten_inlines(c)))
+                        });
+                    }
+                    Block::Rule | Block::RawHtml(_) => {}
+                }
+            }
+        }
+        walk(blocks, &mut out);
+        out
+    }
+}
