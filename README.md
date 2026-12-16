@@ -190,12 +190,14 @@ GPUI 不内置文本输入控件，typemark 自己实现了光标、选区、增
 仓库自带两份 vendored 依赖（与 crates.io 同名同版本，各自只改一两处，
 由根 `Cargo.toml` 的 `[patch.crates-io]` 指向），升级上游时需重新拷贝并保留改动：
 
-- **`vendor/gpui`**（0.2.2）三处本地修正：
+- **`vendor/gpui`**（0.2.2）四处本地修正：
   1. Linux 按族名加载字体时放行彩色 emoji 字体（上游会把它踢出字体库，emoji 只能走
      全系统缺字回退，一次加载几百个字体文件，内存多占 100MB+）；
   2. 列表滚轮一格 20px → 55px（读长文时鼠标滚轮太迟钝）；
   3. Wayland 后端在座位能力变化时新建 `zwp_text_input_v3` 前先禁用并销毁旧对象
      （上游不销毁，合成器把输入法事件发给新旧所有对象，上屏文字重复入文）；
+  4. Windows 运行时着色器的 HLSL 路径优先取可执行文件旁的 `src/platform/windows/`
+     （上游写死 `CARGO_MANIFEST_DIR`，交叉编译的发行包不带源码树就无法渲染）；
 - **`vendor/xattr`**（0.2.3）：引用了 Linux libc 没有的 `ENOATTR`
   （Linux 上同义 errno 是 `ENODATA`），上游依赖链无法降级 libc，本地修正；
 - blade（渲染后端）会把 `termcolor` 特性 workspace 级统一打开，使依赖图里的
@@ -207,7 +209,8 @@ GPUI 不内置文本输入控件，typemark 自己实现了光标、选区、增
 
 ## 已知限制
 
-- 仅支持 Linux（Wayland / X11）；macOS / Windows 未适配；
+- 主力支持 Linux（Wayland / X11）；Windows 版为交叉编译的实验包（DirectX 渲染，
+  需把 `src/platform/windows/` 目录放在 exe 旁边供首次启动编译着色器），macOS 未适配；
 - 预览模式的选区不支持跨段落拖拽（逐段命中是自绘文本元素的边界）；编辑模式的拖动
   选择可以跨块，但进不了表格单元格；
 - 编辑以纯文本方式进行：代码块里回车不自动缩进；图片、分隔线这类没有文字的块点击时

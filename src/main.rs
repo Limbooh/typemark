@@ -15,6 +15,9 @@
 //!
 //! 系统要求（Linux）：Wayland 或 X11 会话 + Vulkan 驱动（blade 渲染）+ fontconfig 字体。
 
+// Windows 上以 GUI 子系统运行(双击不弹控制台);--selfcheck 等终端输出在 Windows 下不可见。
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+
 use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -781,7 +784,10 @@ fn spawn_image_decode(cx: &mut App, entity: gpui::WeakEntity<Viewer>, key: Image
                 let result = decode_scaled(&path, max);
                 // 解码的瞬时峰值(原图像素 + 缩放副本)用完即释放,glibc 的 arena 不主动
                 // 还页,滚动长文后 RSS 会停在峰值上;主动裁一把,内存回到"几十兆"量级
-                unsafe { libc::malloc_trim(0) };
+                #[cfg(target_os = "linux")]
+                unsafe {
+                    libc::malloc_trim(0)
+                };
                 result
             })
             .await;

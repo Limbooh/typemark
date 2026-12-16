@@ -1516,8 +1516,18 @@ pub(crate) mod shader_resources {
 
             let mut compile_blob = None;
             let mut error_blob = None;
-            let shader_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join(&format!("src/platform/windows/{}", shader_name))
+            // 交叉编译的发行版不带源码树:优先从可执行文件旁的 src/platform/windows/ 读 HLSL
+            // (发行包随附这些文件);源码内构建(调试)回落到 CARGO_MANIFEST_DIR。
+            let shader_path = std::env::current_exe()
+                .ok()
+                .and_then(|exe| {
+                    let p = exe.parent()?.join(&format!("src/platform/windows/{}", shader_name));
+                    p.is_file().then_some(p)
+                })
+                .unwrap_or_else(|| {
+                    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                        .join(&format!("src/platform/windows/{}", shader_name))
+                })
                 .canonicalize()?;
 
             let entry_point = PCSTR::from_raw(entry.as_ptr());
