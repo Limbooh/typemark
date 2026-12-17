@@ -24,6 +24,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
+use typemark::commands;
 use typemark::config;
 use typemark::editor::{
     byte_at_utf16, line_col_at_byte, line_range, line_start, next_char_boundary, next_word_boundary,
@@ -53,7 +54,7 @@ use gpui::{
     Application, AsyncApp, Bounds, ClipboardItem, Context, Corner, DispatchPhase, ElementInputHandler,
     FocusHandle, HitboxBehavior, EntityInputHandler, KeyBinding, KeyDownEvent, ListAlignment, ListOffset,
     ListState, MouseDownEvent, MouseMoveEvent, MouseUpEvent, MouseButton, Pixels, Point, SharedString,
-    TitlebarOptions, Window, WindowBounds, WindowOptions, UTF16Selection,
+    TitlebarOptions, Window, WindowBounds, WindowOptions, UTF16Selection, img,
 };
 
 const SAMPLE_MD: &str = include_str!("sample.md");
@@ -91,7 +92,8 @@ actions!(
     [
         OpenFile, ReloadSample, Quit, ZoomIn, ZoomOut, ZoomReset, ToggleTheme, ToggleSidebar,
         CopySelection, CopyAllText, CopyMarkdown, ClearSelection, ToggleEditing, SaveFile, Undo,
-        Redo, Cut, Paste, SelectAll
+        Redo, Cut, Paste, SelectAll, Heading1, Heading2, Heading3, Heading4, Heading5, Heading6,
+        ClearHeading, UnorderedList, OrderedList, TaskList, QuoteBlock, CodeBlock, Table, Link, Image
     ]
 );
 
@@ -202,6 +204,12 @@ fn main() {
             KeyBinding::new("ctrl-+", ZoomIn, None),
             KeyBinding::new("ctrl--", ZoomOut, None),
             KeyBinding::new("ctrl-0", ZoomReset, None),
+            KeyBinding::new("ctrl-1", Heading1, None),
+            KeyBinding::new("ctrl-2", Heading2, None),
+            KeyBinding::new("ctrl-3", Heading3, None),
+            KeyBinding::new("ctrl-4", Heading4, None),
+            KeyBinding::new("ctrl-5", Heading5, None),
+            KeyBinding::new("ctrl-6", Heading6, None),
             KeyBinding::new("ctrl-t", ToggleTheme, None),
             KeyBinding::new("ctrl-b", ToggleSidebar, None),
             KeyBinding::new("ctrl-c", CopySelection, None),
@@ -268,6 +276,24 @@ enum MenuKind {
     File,
     View,
     Edit,
+    /// 右键弹出的插入菜单（在光标位置弹开）。
+    Context,
+}
+
+/// 放大弹框的内容。
+#[derive(Clone)]
+enum ZoomView {
+    /// 本地图片：按弹框尺寸再解码一份
+    Image(ImageKey),
+    /// Mermaid 图表：文本 + 弹框分辨率的光栅化结果（zoom_bitmap）
+    Mermaid { text: String },
+}
+
+/// 渲染层发来的放大请求。
+#[derive(Clone)]
+enum ZoomRequest {
+    Image(String),
+    Mermaid(String),
 }
 
 struct Viewer {
@@ -302,6 +328,14 @@ struct Viewer {
     open_menu: Option<MenuKind>,
     /// 打开中的菜单弹窗位置:判断"点击是否落在菜单外"。
     menu_bounds: Rc<Cell<Option<Bounds<gpui::Pixels>>>>,
+    /// 右键菜单的弹出位置（窗口坐标）。
+    context_menu_point: Option<Point<Pixels>>,
+    /// 点击放大的弹框内容（预览模式点图片 / Mermaid 图）；None = 关闭。
+    zoom: Option<ZoomView>,
+    /// 渲染层发来的放大请求（渲染闭包只推队列，由滚动画布统一派发）。
+    zoom_queue: Rc<RefCell<Vec<ZoomRequest>>>,
+    /// Mermaid 弹框图渲染中/完成的状态。
+    zoom_bitmap: Option<Result<Arc<gpui::RenderImage>, String>>,
     show_sidebar: bool,
     focus_handle: FocusHandle,
     /// 侧边栏宽度（可拖拽调整，200–480px）
@@ -410,6 +444,10 @@ impl Viewer {
             last_click: Rc::new(RefCell::new(None)),
             open_menu: None,
             menu_bounds: Rc::new(Cell::new(None)),
+            context_menu_point: None,
+            zoom: None,
+            zoom_queue: Rc::new(RefCell::new(Vec::new())),
+            zoom_bitmap: None,
             show_sidebar: true,
             focus_handle: cx.focus_handle(),
             sidebar_width: Rc::new(Cell::new(SIDEBAR_WIDTH)),
@@ -580,6 +618,11 @@ impl Viewer {
     }
 
     fn clear_selection(&mut self, _action: &ClearSelection, _window: &mut gpui::Window, cx: &mut Context<Self>) {
+        if self.zoom.take().is_some() {
+            self.zoom_bitmap = None;
+            cx.notify();
+            return;
+        }
         // Esc 的优先级:先取消退出确认,再关菜单,都没开才清选区
         if self.quit_prompt {
             self.quit_prompt = false;
@@ -752,6 +795,7 @@ impl Viewer {
         let images = self.images.clone();
         let mermaid_queue = self.mermaid_queue.clone();
         let mermaid_inflight = self.mermaid_inflight.clone();
+        let zoom_queue = self.zoom_queue.clone();
         canvas(
             move |_, _, _| {},
             move |_, (), _window, cx| {
@@ -768,6 +812,18 @@ impl Viewer {
                         drop(inflight);
                         spawn_mermaid_render(cx, entity.clone(), text);
                     }
+                }
+                // 放大请求同样在渲染帧里派发（渲染闭包只推队列）
+                let zoom_reqs: Vec<ZoomRequest> = zoom_queue.borrow_mut().drain(..).collect();
+                if !zoom_reqs.is_empty() {
+                    let _ = entity.update(cx, |viewer, cx| {
+                        for req in zoom_reqs {
+                            match req {
+                                ZoomRequest::Image(url) => viewer.zoom_image(url, cx),
+                                ZoomRequest::Mermaid(text) => viewer.zoom_mermaid(text, cx),
+                            }
+                        }
+                    });
                 }
                 if changed {
                     cx.notify(view_id);
@@ -1723,6 +1779,281 @@ impl Viewer {
         }
     }
 
+    // ---- 插入/转换命令（编辑菜单与右键菜单共用；纯文本变换在 commands.rs，可单测） ----
+
+    /// 结构类命令的公共闸门：只在工作于可编辑的正文/列表/引用/标题时生效。
+    fn line_command_ready(&self) -> bool {
+        if !self.editing() {
+            return false;
+        }
+        let ix = self.block_at(self.buf.cursor);
+        !matches!(
+            self.blocks.get(ix),
+            Some(markdown::Block::Code { .. }) | Some(markdown::Block::Table { .. }) | Some(markdown::Block::RawHtml(_))
+        )
+    }
+
+    /// 应用 commands.rs 算出的行级变换；替换为空且区间为空时视为无操作。
+    fn apply_line_edit(&mut self, edit: commands::LineEdit, window: &mut Window, cx: &mut Context<Self>) {
+        let (a, b, ins, caret) = edit;
+        if ins.is_empty() && a == b {
+            return;
+        }
+        self.edit(
+            |buf| {
+                let op = buf.replace_range(a, b, &ins);
+                buf.set_cursor(caret.min(buf.text.len()), false);
+                Some(op)
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn set_heading(&mut self, level: u8, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.line_command_ready() {
+            return;
+        }
+        let text = self.buf.text.clone();
+        let cursor = self.buf.cursor;
+        if let Some(edit) = commands::heading_edit(&text, cursor, level) {
+            self.apply_line_edit(edit, window, cx);
+        }
+    }
+
+    fn insert_list(&mut self, marker: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.line_command_ready() {
+            return;
+        }
+        let text = self.buf.text.clone();
+        let cursor = self.buf.cursor;
+        if let Some(edit) = commands::list_edit(&text, cursor, marker) {
+            self.apply_line_edit(edit, window, cx);
+        }
+    }
+
+    fn insert_code_block(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.line_command_ready() {
+            return;
+        }
+        let text = self.buf.text.clone();
+        let cursor = self.buf.cursor;
+        if let Some(edit) = commands::code_block_edit(&text, cursor) {
+            self.apply_line_edit(edit, window, cx);
+        }
+    }
+
+    fn insert_table(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.line_command_ready() {
+            return;
+        }
+        let text = self.buf.text.clone();
+        let cursor = self.buf.cursor;
+        if let Some(edit) = commands::table_edit(&text, cursor) {
+            self.apply_line_edit(edit, window, cx);
+        }
+    }
+
+    fn insert_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.editing() || self.cell.is_some() {
+            return;
+        }
+        let text = self.buf.text.clone();
+        let cursor = self.buf.cursor;
+        let sel = self.buf.selection().filter(|_| !matches!(self.blocks.get(self.block_at(cursor)), Some(markdown::Block::Code { .. })));
+        let (a, b, ins, caret) = commands::link_edit(&text, cursor, sel);
+        if ins.is_empty() {
+            return;
+        }
+        let keep_sel = sel.is_some();
+        self.edit(
+            move |buf| {
+                let op = buf.replace_range(a, b, &ins);
+                // 链接选区路径：选中占位的 url 供直接输入；无选区路径：光标落在"标题"后
+                if keep_sel {
+                    buf.select(caret, caret + 3);
+                } else {
+                    buf.set_cursor(caret.min(buf.text.len()), false);
+                }
+                Some(op)
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn insert_image(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.line_command_ready() {
+            return;
+        }
+        let cursor = self.buf.cursor;
+        let (a, b, ins, caret) = commands::image_edit(cursor);
+        self.edit(
+            move |buf| {
+                let op = buf.replace_range(a, b, &ins);
+                buf.select(caret, caret + 6); // 选中占位的"描述"
+                Some(op)
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// 右键：记录弹出位置并打开插入菜单（预览模式也打开，只含复制类条目）。
+    fn open_context_menu(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        self.context_menu_point = Some(position);
+        self.open_menu = Some(MenuKind::Context);
+        cx.notify();
+    }
+
+    // 动作入口（快捷键 / 菜单派发到这里，逻辑与菜单项共用）
+
+    fn heading_1(&mut self, _: &Heading1, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_heading(1, window, cx);
+    }
+    fn heading_2(&mut self, _: &Heading2, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_heading(2, window, cx);
+    }
+    fn heading_3(&mut self, _: &Heading3, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_heading(3, window, cx);
+    }
+    fn heading_4(&mut self, _: &Heading4, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_heading(4, window, cx);
+    }
+    fn heading_5(&mut self, _: &Heading5, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_heading(5, window, cx);
+    }
+    fn heading_6(&mut self, _: &Heading6, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_heading(6, window, cx);
+    }
+    fn clear_heading(&mut self, _: &ClearHeading, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_heading(0, window, cx);
+    }
+    fn unordered_list(&mut self, _: &UnorderedList, window: &mut Window, cx: &mut Context<Self>) {
+        self.insert_list("- ", window, cx);
+    }
+    fn ordered_list(&mut self, _: &OrderedList, window: &mut Window, cx: &mut Context<Self>) {
+        self.insert_list("1. ", window, cx);
+    }
+    fn task_list(&mut self, _: &TaskList, window: &mut Window, cx: &mut Context<Self>) {
+        self.insert_list("- [ ] ", window, cx);
+    }
+    fn quote_block(&mut self, _: &QuoteBlock, window: &mut Window, cx: &mut Context<Self>) {
+        self.insert_list("> ", window, cx);
+    }
+    fn code_block(&mut self, _: &CodeBlock, window: &mut Window, cx: &mut Context<Self>) {
+        self.insert_code_block(window, cx);
+    }
+    fn insert_table_action(&mut self, _: &Table, window: &mut Window, cx: &mut Context<Self>) {
+        self.insert_table(window, cx);
+    }
+    fn insert_link_action(&mut self, _: &Link, window: &mut Window, cx: &mut Context<Self>) {
+        self.insert_link(window, cx);
+    }
+    fn insert_image_action(&mut self, _: &Image, window: &mut Window, cx: &mut Context<Self>) {
+        self.insert_image(window, cx);
+    }
+
+    // ---- 放大弹框（预览模式点击图片 / Mermaid 图） ----
+
+    fn zoom_image_requester(&self) -> Rc<dyn Fn(String)> {
+        let queue = self.zoom_queue.clone();
+        Rc::new(move |url: String| queue.borrow_mut().push(ZoomRequest::Image(url)))
+    }
+
+    fn zoom_mermaid_requester(&self) -> Rc<dyn Fn(String)> {
+        let queue = self.zoom_queue.clone();
+        Rc::new(move |text: String| queue.borrow_mut().push(ZoomRequest::Mermaid(text)))
+    }
+
+    /// 打开图片弹框：按弹框尺寸解码（矢量图放大没有意义，跳过）。
+    fn zoom_image(&mut self, url: String, cx: &mut Context<Self>) {
+        let kind = ImageKind::classify(&url, self.base_dir.as_deref(), &self.attachments);
+        let ImageKind::Local { path, .. } = kind else { return };
+        if image::is_svg(&path) {
+            return;
+        }
+        let key = ImageKey::new(&path, (1200.0, 760.0), 2.0);
+        self.zoom = Some(ZoomView::Image(key.clone()));
+        let entity = cx.entity().downgrade();
+        spawn_image_decode(cx, entity, key);
+        cx.notify();
+    }
+
+    /// 打开 Mermaid 弹框：按弹框分辨率重新光栅化。
+    fn zoom_mermaid(&mut self, text: String, cx: &mut Context<Self>) {
+        self.zoom = Some(ZoomView::Mermaid { text: text.clone() });
+        self.zoom_bitmap = None;
+        let entity = cx.entity().downgrade();
+        spawn_zoom_mermaid(cx, entity, text);
+        cx.notify();
+    }
+
+    /// 放大弹框：铺满窗口的深色遮罩 + 居中大图，Esc 或点击空白关闭。
+    fn zoom_overlay(&mut self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let state = self.zoom.clone()?;
+        let mono = self.theme.mono_font.clone();
+        let (bitmap, notice): (Option<Arc<gpui::RenderImage>>, Option<String>) = match &state {
+            ZoomView::Image(key) => match self.images.borrow_mut().get_or_request(key.clone()) {
+                image::ImageState::Ready(bitmap) => (Some(bitmap), None),
+                image::ImageState::Failed(reason) => (None, Some(reason.clone())),
+                image::ImageState::Pending => (None, None),
+            },
+            ZoomView::Mermaid { .. } => match self.zoom_bitmap.clone() {
+                Some(Ok(bitmap)) => (Some(bitmap), None),
+                Some(Err(reason)) => (None, Some(reason)),
+                None => (None, Some("Mermaid 渲染中…".to_string())),
+            },
+        };
+        let mut content = vec![];
+        if let Some(bitmap) = bitmap {
+            content.push(
+                img(bitmap)
+                    .object_fit(gpui::ObjectFit::Contain)
+                    .max_w(relative(0.92))
+                    .max_h(relative(0.88))
+                    .into_any_element(),
+            );
+        } else if let Some(reason) = notice {
+            content.push(
+                div()
+                    .text_size(px(13.))
+                    .font_family(mono)
+                    .text_color(gpui::white())
+                    .child(reason)
+                    .into_any_element(),
+            );
+        }
+        content.push(
+            div()
+                .mt(px(12.))
+                .text_size(px(11.5))
+                .text_color(gpui::white().opacity(0.7))
+                .child("Esc 或点击空白处关闭")
+                .into_any_element(),
+        );
+        Some(
+            div()
+                .id("zoom-scrim")
+                .occlude()
+                .absolute()
+                .inset_0()
+                .bg(gpui::black().opacity(0.62))
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .on_click(cx.listener(|viewer, _event, _window, cx| {
+                    viewer.zoom = None;
+                    viewer.zoom_bitmap = None;
+                    cx.notify();
+                }))
+                .children(content),
+        )
+        .map(|el| el.into_any_element())
+    }
+
     /// 在光标所在行的下面加一个空行(沿用这一行的写法),光标落到新行第 `col` 格。
     fn table_new_row(&mut self, col: usize, window: &mut Window, cx: &mut Context<Self>) {
         let ix = self.block_at(self.buf.cursor);
@@ -2103,7 +2434,9 @@ impl Viewer {
         canvas(
             |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
             move |_, hitbox, window, _cx: &mut App| {
+                let hitbox = std::rc::Rc::new(hitbox);
                 window.on_mouse_event({
+                    let hitbox = hitbox.clone();
                     let (entity, list_state) = (entity.clone(), list_state.clone());
                     move |event: &MouseDownEvent, phase, window, cx: &mut App| {
                         if phase != DispatchPhase::Bubble
@@ -2128,6 +2461,21 @@ impl Viewer {
                             )
                         });
                         cx.stop_propagation();
+                    }
+                });
+                // 右键：打开插入菜单（预览模式的右键菜单走文档列上层的另一块画布，这里只在编辑层）
+                window.on_mouse_event({
+                    let (entity, hitbox) = (entity.clone(), hitbox.clone());
+                    move |event: &MouseDownEvent, phase, window, cx: &mut App| {
+                        if phase != DispatchPhase::Bubble
+                            || event.button != MouseButton::Right
+                            || !hitbox.is_hovered(window)
+                        {
+                            return;
+                        }
+                        let _ = entity.update(cx, |viewer, cx| viewer.open_context_menu(event.position, cx));
+                        cx.stop_propagation();
+                        let _ = window;
                     }
                 });
                 window.on_mouse_event({
@@ -2191,6 +2539,21 @@ fn spawn_mermaid_render(cx: &mut App, entity: gpui::WeakEntity<Viewer>, text: St
                     Err(reason) => MermaidState::Failed(reason),
                 },
             );
+            cx.notify();
+        });
+    })
+    .detach();
+}
+
+/// 后台按弹框分辨率光栅化 Mermaid 图,完成后写进放大弹框状态。
+fn spawn_zoom_mermaid(cx: &mut App, entity: gpui::WeakEntity<Viewer>, text: String) {
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let result = cx
+            .background_executor()
+            .spawn(async move { mermaid::render_to_bitmap(&text, 1200.0, 760.0) })
+            .await;
+        let _ = entity.update(cx, |viewer, cx| {
+            viewer.zoom_bitmap = Some(result);
             cx.notify();
         });
     })
@@ -2472,6 +2835,8 @@ impl Render for Viewer {
             pixel_ratio: window.scale_factor(),
             mermaid_states: self.mermaid.clone(),
             spawn_mermaid: Some(self.mermaid_requester()),
+            on_zoom_image: Some(self.zoom_image_requester()),
+            on_zoom_mermaid: Some(self.zoom_mermaid_requester()),
             editing: self.edit_mode,
             live_block: self.live_block(),
             live_cell: self.live_block().and_then(|_| self.active_cell()),
@@ -2497,6 +2862,18 @@ impl Render for Viewer {
         let dirty = self.dirty;
         // 编辑模式的鼠标监听(铺在文档区最上层)
         let mouse_layer = self.edit_mode.then(|| self.edit_mouse_canvas(cx));
+        // 右键插入菜单(挂在鼠标位置上,延迟绘制保证盖在最上层)
+        let context_popup = (self.open_menu == Some(MenuKind::Context)).then(|| {
+            let point = self.context_menu_point.unwrap_or_default();
+            deferred(
+                anchored()
+                    .anchor(Corner::TopLeft)
+                    .position(point)
+                    .snap_to_window()
+                    .child(self.menu_popup(MenuKind::Context, cx)),
+            )
+            .with_priority(1)
+        });
         if self.toc_w <= 0.0 {
             self.toc_w = toc_content_width(&self.toc, &self.theme, Some(window.text_system().clone()));
         }
@@ -2532,6 +2909,21 @@ impl Render for Viewer {
             .on_action(cx.listener(Viewer::copy_markdown))
             .on_action(cx.listener(Viewer::clear_selection))
             .on_action(cx.listener(Viewer::quit_app))
+            .on_action(cx.listener(Viewer::heading_1))
+            .on_action(cx.listener(Viewer::heading_2))
+            .on_action(cx.listener(Viewer::heading_3))
+            .on_action(cx.listener(Viewer::heading_4))
+            .on_action(cx.listener(Viewer::heading_5))
+            .on_action(cx.listener(Viewer::heading_6))
+            .on_action(cx.listener(Viewer::clear_heading))
+            .on_action(cx.listener(Viewer::unordered_list))
+            .on_action(cx.listener(Viewer::ordered_list))
+            .on_action(cx.listener(Viewer::task_list))
+            .on_action(cx.listener(Viewer::quote_block))
+            .on_action(cx.listener(Viewer::code_block))
+            .on_action(cx.listener(Viewer::insert_table_action))
+            .on_action(cx.listener(Viewer::insert_link_action))
+            .on_action(cx.listener(Viewer::insert_image_action))
             // 编辑模式的按键:方向键/Home/End/翻页/删除/回车/Tab(处理了就不再当成输入字符)
             .on_key_down(cx.listener(|viewer, event: &KeyDownEvent, window, cx| {
                 if viewer.quit_prompt {
@@ -2720,6 +3112,7 @@ impl Render for Viewer {
                                     // 编辑模式的鼠标监听铺在整个文档区上(阅读列连同它周围的留白,不占布局):
                                     // 点在行首左边的留白也要能落下光标
                                     .children(mouse_layer)
+            .children(context_popup)
                                     // 滚动条挂在全宽层,贴窗口右缘
                                     .child(self.render_scrollbar(
                                         &self.height_table,
@@ -2767,6 +3160,7 @@ impl Render for Viewer {
                     ),
             )
             // 有未保存的修改却要退出:盖在整个窗口上的确认层
+            .children(self.zoom_overlay(cx))
             .children(self.quit_prompt.then(|| self.quit_prompt_overlay(cx)))
     }
 }
@@ -2945,7 +3339,8 @@ impl Viewer {
                             }
                             closed
                         });
-                        if closed {
+                        // 右键不吞事件:气泡阶段会在新位置重新弹出右键菜单
+                        if closed && event.button != MouseButton::Right {
                             cx.stop_propagation();
                         }
                     },
@@ -3075,6 +3470,8 @@ impl Viewer {
             // 挡住下面的内容:否则点菜单项时,弹窗正下方的目录行/链接也会同时被点中
             .occlude()
             .w(px(240.))
+            .max_h(px(560.))
+            .overflow_y_scroll()
             .relative()
             .flex()
             .flex_col()
@@ -3166,7 +3563,46 @@ impl Viewer {
                 self.menu_item_action(11, "复制 Markdown 源码", "Ctrl+Alt+C", Viewer::copy_markdown, Box::new(CopyMarkdown), cx),
                 sep(),
                 self.menu_item_action(8, "取消选择", "Esc", Viewer::clear_selection, Box::new(ClearSelection), cx),
+                sep(),
+                self.menu_item_action(20, "标题 1", "Ctrl+1", Viewer::heading_1, Box::new(Heading1), cx),
+                self.menu_item_action(21, "标题 2", "Ctrl+2", Viewer::heading_2, Box::new(Heading2), cx),
+                self.menu_item_action(22, "标题 3", "Ctrl+3", Viewer::heading_3, Box::new(Heading3), cx),
+                self.menu_item_action(23, "正文", "", Viewer::clear_heading, Box::new(ClearHeading), cx),
+                self.menu_item_action(24, "无序列表", "", Viewer::unordered_list, Box::new(UnorderedList), cx),
+                self.menu_item_action(25, "有序列表", "", Viewer::ordered_list, Box::new(OrderedList), cx),
+                self.menu_item_action(26, "任务列表", "", Viewer::task_list, Box::new(TaskList), cx),
+                self.menu_item_action(27, "引用", "", Viewer::quote_block, Box::new(QuoteBlock), cx),
+                self.menu_item_action(28, "代码块", "", Viewer::code_block, Box::new(CodeBlock), cx),
+                self.menu_item_action(29, "表格", "", Viewer::insert_table_action, Box::new(Table), cx),
+                self.menu_item_action(30, "链接", "", Viewer::insert_link_action, Box::new(Link), cx),
+                self.menu_item_action(31, "图片", "", Viewer::insert_image_action, Box::new(Image), cx),
             ],
+            MenuKind::Context => {
+                if self.edit_mode {
+                    vec![
+                        self.menu_item_action(40, "标题 1", "Ctrl+1", Viewer::heading_1, Box::new(Heading1), cx),
+                        self.menu_item_action(41, "标题 2", "Ctrl+2", Viewer::heading_2, Box::new(Heading2), cx),
+                        self.menu_item_action(42, "标题 3", "Ctrl+3", Viewer::heading_3, Box::new(Heading3), cx),
+                        self.menu_item_action(43, "正文", "", Viewer::clear_heading, Box::new(ClearHeading), cx),
+                        sep(),
+                        self.menu_item_action(44, "无序列表", "", Viewer::unordered_list, Box::new(UnorderedList), cx),
+                        self.menu_item_action(45, "有序列表", "", Viewer::ordered_list, Box::new(OrderedList), cx),
+                        self.menu_item_action(46, "任务列表", "", Viewer::task_list, Box::new(TaskList), cx),
+                        self.menu_item_action(47, "引用", "", Viewer::quote_block, Box::new(QuoteBlock), cx),
+                        sep(),
+                        self.menu_item_action(48, "代码块", "", Viewer::code_block, Box::new(CodeBlock), cx),
+                        self.menu_item_action(49, "表格", "", Viewer::insert_table_action, Box::new(Table), cx),
+                        self.menu_item_action(50, "链接", "", Viewer::insert_link_action, Box::new(Link), cx),
+                        self.menu_item_action(51, "图片", "", Viewer::insert_image_action, Box::new(Image), cx),
+                    ]
+                } else {
+                    vec![
+                        self.menu_item_action(52, "复制所选", "Ctrl+C", Viewer::copy_selection, Box::new(CopySelection), cx),
+                        self.menu_item_action(53, "复制全文（纯文本）", "Ctrl+Shift+C", Viewer::copy_all_text, Box::new(CopyAllText), cx),
+                        self.menu_item_action(54, "复制 Markdown 源码", "Ctrl+Alt+C", Viewer::copy_markdown, Box::new(CopyMarkdown), cx),
+                    ]
+                }
+            }
         }
     }
 

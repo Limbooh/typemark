@@ -67,6 +67,9 @@ A single binary, a native window, rendered directly on the GPU.
   start of a line removes a marker or joins blocks; arrows / Home / End / PageUp /
   PageDown move continuously across wrapped lines and blocks, and the view follows
   the caret;
+- **Format without memorizing syntax**: insert headings (Ctrl+1..6), bullet / ordered /
+  task lists, quotes, code blocks, table templates, links and images from the context
+  menu or the Edit menu; clicking the same marker again removes it;
 - **In-place table editing**: tables always stay drawn; only the cell under the
   caret shows its inline source. Enter moves to the same column in the next row, Tab
   to the next cell, Enter/Tab in the last cell appends a row; `|` typed inside a
@@ -217,6 +220,7 @@ typemark --selfcheck # headless logic self-check (parsing + element tree)
 | `Ctrl+C`                     | Copy selection (preview mode)       |
 | `Ctrl+Shift+C` / `Ctrl+Alt+C` | Copy whole document as plain text / as Markdown |
 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Zoom in / out / reset             |
+| `Ctrl+1` .. `Ctrl+6`       | Heading 1–6 (paragraph via context / Edit menu) |
 | `Ctrl+T`                     | Toggle light / dark theme           |
 | `Ctrl+B`                     | Show / hide the outline sidebar     |
 | `Esc`                        | Cancel quit prompt / clear selection / close menu |

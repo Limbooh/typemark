@@ -83,16 +83,23 @@ fn render_mermaid_block(text: &str, theme: &Theme, opts: &RenderOptions) -> AnyE
             ))
             .into_any_element()
         }
-        MermaidState::Ready(bitmap) => div()
-            .flex()
-            .justify_center()
-            .child(
-                img(bitmap)
-                    .object_fit(gpui::ObjectFit::Contain)
-                    .w(px(slot_w))
-                    .h(px(slot_h)),
-            )
-            .into_any_element(),
+        MermaidState::Ready(bitmap) => {
+            let zoom = opts.on_zoom_mermaid.clone();
+            let text = text.to_string();
+            let mut inner = img(bitmap)
+                .object_fit(gpui::ObjectFit::Contain)
+                .w(px(slot_w))
+                .h(px(slot_h));
+            let inner = match zoom {
+                Some(zoom) => inner
+                    .id(("zoom-mermaid", mermaid::content_key(text.as_str())))
+                    .cursor_pointer()
+                    .on_click(move |_, _, _| zoom(text.clone()))
+                    .into_any_element(),
+                None => inner.into_any_element(),
+            };
+            div().flex().justify_center().child(inner).into_any_element()
+        }
         #[allow(unreachable_patterns)]
         _ => div().into_any_element(),
         #[allow(unreachable_patterns)]
@@ -1516,6 +1523,10 @@ pub struct RenderOptions {
     pub tail_pad: f32,
     /// 代码块横向滚动句柄缓存。
     pub code_scrolls: CodeScrolls,
+    /// 预览模式点击图片 → 请求放大（值是图片 url）。
+    pub on_zoom_image: Option<Rc<dyn Fn(String)>>,
+    /// 预览模式点击 Mermaid 图 → 请求放大（值是图表源码）。
+    pub on_zoom_mermaid: Option<Rc<dyn Fn(String)>>,
 }
 
 impl RenderOptions {
@@ -1552,6 +1563,8 @@ impl RenderOptions {
             link_hover: Rc::new(Cell::new(None)),
             tail_pad: 0.0,
             code_scrolls: Rc::new(RefCell::new(std::collections::HashMap::new())),
+            on_zoom_image: None,
+            on_zoom_mermaid: None,
         }
     }
 }
@@ -1646,12 +1659,24 @@ fn render_image(url: &str, alt: &str, theme: &Theme, opts: &RenderOptions) -> An
                     .borrow_mut()
                     .get_or_request(ImageKey::new(path, (w, h), opts.pixel_ratio));
                 match state {
-                    ImageState::Ready(bitmap) => img(bitmap)
-                        .object_fit(gpui::ObjectFit::Contain)
-                        .w(px(w))
-                        .h(px(h))
-                        .max_w(relative(1.))
-                        .into_any_element(),
+                    ImageState::Ready(bitmap) => {
+                        let zoom = opts.on_zoom_image.clone();
+                        let url = url.to_string();
+                        let mut inner = img(bitmap)
+                            .object_fit(gpui::ObjectFit::Contain)
+                            .w(px(w))
+                            .h(px(h))
+                            .max_w(relative(1.));
+                        let inner = match zoom {
+                            Some(zoom) => inner
+                                .id(("zoom-img", crate::mermaid::content_key(url.as_str())))
+                                .cursor_pointer()
+                                .on_click(move |_, _, _| zoom(url.clone()))
+                                .into_any_element(),
+                            None => inner.into_any_element(),
+                        };
+                        inner
+                    }
                     ImageState::Failed(reason) => image_notice(
                         w,
                         h,
