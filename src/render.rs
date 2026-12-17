@@ -54,6 +54,7 @@ fn render_mermaid_block(text: &str, theme: &Theme, opts: &RenderOptions) -> AnyE
             }
         }
     };
+    eprintln!("[mermaid] key={:016x} state={:?} slot={slot_w}x{slot_h} spawn={}", key, match &state { MermaidState::Pending => "pending", MermaidState::Failed(_) => "failed", MermaidState::Ready(_) => "ready" }, opts.spawn_mermaid.is_some());
     let inner: AnyElement = match state {
         MermaidState::Pending => div()
             .flex()

@@ -15,6 +15,7 @@ set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 TARGET=x86_64-pc-windows-gnu
 TOOLCHAINS_DIR=${TOOLCHAINS_DIR:-$HOME/toolchains}
+OUT_DIR=${1:-}   # 先记下输出目录（后面的 set -- 会覆盖脚本位置参数）
 
 die() { echo "错误：$*" >&2; exit 1; }
 
@@ -185,10 +186,11 @@ STUB
     export WINEPREFIX=${WINEPREFIX:-$HOME/tmp/fxc/pfx}
     ok=0
     for m in quad opaque_quad shadow path_tile underline monochrome_sprite subpixel_sprite polychrome_sprite; do
-        for pair in "vertex vs_5_0" "fragment ps_5_0"; do
-            set -- $pair; stage=$1; prof=$2
-            wine "$HOME/tmp/fxc/stub.exe" "${m}_${stage}" "$prof" "$HLSL" "$SHADERS_DIR/${m}_${stage%%_*}.cso" >/dev/null 2>&1
-            [ -s "$SHADERS_DIR/${m}_${stage%%_*}.cso" ] || die "着色器编译失败：${m}_${stage}"
+        for pair in "vertex vs" "fragment ps"; do
+            set -- $pair; stage=$1; suffix=$2
+            prof="${suffix}_5_0"
+            wine "$HOME/tmp/fxc/stub.exe" "${m}_${stage}" "$prof" "$HLSL" "$SHADERS_DIR/${m}_${suffix}.cso" >/dev/null 2>&1
+            [ -s "$SHADERS_DIR/${m}_${suffix}.cso" ] || die "着色器编译失败：${m}_${stage}"
             ok=$((ok+1))
         done
     done
@@ -216,7 +218,7 @@ cp "$ROOT/LICENSE" "$STAGE/"
 sed "s/@VERSION@/$VERSION/g" "$ROOT/packaging/windows/使用说明-Windows.txt" > "$STAGE/使用说明-Windows.txt"
 
 # ---- NSIS ----
-OUT_DIR=${1:-$ROOT/target/$TARGET/release/bundle}
+[ -n "$OUT_DIR" ] || OUT_DIR=$ROOT/target/$TARGET/release/bundle
 mkdir -p "$OUT_DIR"
 OUT="$OUT_DIR/typemark-v$VERSION-windows-x64-setup.exe"
 "$MAKE_NSIS" -V2 -NOCD -INPUTCHARSET UTF8 \

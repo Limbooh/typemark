@@ -12,11 +12,11 @@ built with Zed's [GPUI](https://gpui.rs) framework.*
 
 **[English](README.en.md)**
 
-### 下载 v0.1.0
+### 下载 v0.1.1
 
-**[Linux 安装程序（.run）](https://gitee.com/limbooh/typemark/releases/download/v0.1.0/typemark-v0.1.0-linux-x64-setup.run)**
-· [Linux 免安装（.tar.gz）](https://gitee.com/limbooh/typemark/releases/download/v0.1.0/typemark-v0.1.0-linux-x64.tar.gz)
-· **[Windows 安装程序（.exe）](https://gitee.com/limbooh/typemark/releases/download/v0.1.0/typemark-v0.1.0-windows-x64-setup.exe)**
+**[Linux 安装程序（.run）](https://gitee.com/limbooh/typemark/releases/download/v0.1.1/typemark-v0.1.1-linux-x64-setup.run)**
+· [Linux 免安装（.tar.gz）](https://gitee.com/limbooh/typemark/releases/download/v0.1.1/typemark-v0.1.1-linux-x64.tar.gz)
+· **[Windows 安装程序（.exe）](https://gitee.com/limbooh/typemark/releases/download/v0.1.1/typemark-v0.1.1-windows-x64-setup.exe)**
 · [全部版本](https://gitee.com/limbooh/typemark/releases)
 
 </div>
@@ -91,9 +91,9 @@ typemark 选了第三条路——**默认就是排好版的纸**，想改哪里�
 从 [Releases](https://gitee.com/limbooh/typemark/releases) 下载 `typemark-v<版本>-linux-x64-setup.run`：
 
 ```bash
-chmod +x typemark-v0.1.0-linux-x64-setup.run
-./typemark-v0.1.0-linux-x64-setup.run          # 装到 ~/.local，不需要 root
-sudo ./typemark-v0.1.0-linux-x64-setup.run     # 或装到 /usr/local，所有用户可用
+chmod +x typemark-v0.1.1-linux-x64-setup.run
+./typemark-v0.1.1-linux-x64-setup.run          # 装到 ~/.local，不需要 root
+sudo ./typemark-v0.1.1-linux-x64-setup.run     # 或装到 /usr/local，所有用户可用
 ```
 
 安装程序会做这些事：把 `typemark` 放进 PATH（`~/.local/bin` 或 `/usr/local/bin`）；安装桌面入口
@@ -272,8 +272,7 @@ GPUI 不内置文本输入控件，typemark 自己实现了光标、选区、增
 ## 已知限制
 
 - 主力支持 Linux（Wayland / X11）；Windows 版是交叉编译的安装程序（NSIS，按当前用户安装，
-  DirectX 渲染），仍属实验性质：安装目录里的 `src\platform\windows\` 存放着色器源码，首次启动时
-  现场编译，不要删除；macOS 未适配；
+  DirectX 渲染，着色器已内嵌），仍属实验性质，图形界面未在真实 Windows 上充分测试；macOS 未适配；
 - 预览模式的选区不支持跨段落拖拽（逐段命中是自绘文本元素的边界）；编辑模式的拖动
   选择可以跨块，但进不了表格单元格；
 - 编辑以纯文本方式进行：代码块里回车不自动缩进；图片、分隔线这类没有文字的块点击时

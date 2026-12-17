@@ -12,11 +12,11 @@ built with Zed's [GPUI](https://gpui.rs) framework.*
 
 **[简体中文](README.md)**
 
-### Download v0.1.0
+### Download v0.1.1
 
-**[Linux installer (.run)](https://gitee.com/limbooh/typemark/releases/download/v0.1.0/typemark-v0.1.0-linux-x64-setup.run)**
-· [Linux portable (.tar.gz)](https://gitee.com/limbooh/typemark/releases/download/v0.1.0/typemark-v0.1.0-linux-x64.tar.gz)
-· **[Windows installer (.exe)](https://gitee.com/limbooh/typemark/releases/download/v0.1.0/typemark-v0.1.0-windows-x64-setup.exe)**
+**[Linux installer (.run)](https://gitee.com/limbooh/typemark/releases/download/v0.1.1/typemark-v0.1.1-linux-x64-setup.run)**
+· [Linux portable (.tar.gz)](https://gitee.com/limbooh/typemark/releases/download/v0.1.1/typemark-v0.1.1-linux-x64.tar.gz)
+· **[Windows installer (.exe)](https://gitee.com/limbooh/typemark/releases/download/v0.1.1/typemark-v0.1.1-windows-x64-setup.exe)**
 · [All releases](https://gitee.com/limbooh/typemark/releases)
 
 </div>
@@ -114,9 +114,9 @@ Download `typemark-v<version>-linux-x64-setup.run` from
 [Releases](https://gitee.com/limbooh/typemark/releases):
 
 ```bash
-chmod +x typemark-v0.1.0-linux-x64-setup.run
-./typemark-v0.1.0-linux-x64-setup.run          # install to ~/.local, no root needed
-sudo ./typemark-v0.1.0-linux-x64-setup.run     # or to /usr/local, for all users
+chmod +x typemark-v0.1.1-linux-x64-setup.run
+./typemark-v0.1.1-linux-x64-setup.run          # install to ~/.local, no root needed
+sudo ./typemark-v0.1.1-linux-x64-setup.run     # or to /usr/local, for all users
 ```
 
 The installer puts `typemark` on your PATH (`~/.local/bin` or `/usr/local/bin`),
@@ -328,9 +328,8 @@ Things that aren't implemented yet — written down to pick up over time, not sc
 ## Known limitations
 
 - Linux (Wayland / X11) is the primary platform; the Windows build is a cross-compiled
-  installer (NSIS, per-user install, DirectX rendering) and still experimental — the
-  `src\platform\windows\` directory inside the install directory holds the shader
-  sources that are compiled on first launch, don't delete it; macOS is not supported;
+  installer (NSIS, per-user install, DirectX rendering with shaders embedded) and still
+  experimental — the GUI has not been thoroughly tested on real Windows; macOS is not supported;
 - Preview-mode selection can't drag across paragraphs (each paragraph is hit-tested
   by its own text element); in edit mode drag selection crosses blocks but can't enter
   table cells;
