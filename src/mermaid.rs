@@ -6,6 +6,8 @@ use std::sync::Arc;
 
 use gpui::RenderImage;
 
+use crate::config::home_dir;
+
 /// mermaid 代码块的渲染状态(按内容哈希缓存于视图)。
 #[derive(Clone, Debug)]
 pub enum MermaidState {
@@ -53,7 +55,7 @@ pub fn cache_dir() -> PathBuf {
         .ok()
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into())).join(".cache"));
+        .unwrap_or_else(|| home_dir().join(".cache"));
     root.join("typemark").join("mermaid")
 }
 

@@ -177,6 +177,10 @@ fn main() {
 
     // SVG 资源从本地文件系统读取(gpui 默认 AssetSource 只认打包资源,
     // mermaid 渲染缓存和文档里的 .svg 图片都是绝对/相对文件路径)
+    // Linux 上先筛掉本机不可用的 Vulkan 驱动，gpui 建 Vulkan 实例时才不会白初始化它们
+    #[cfg(target_os = "linux")]
+    typemark::vulkan::prefer_icds(&config::load_or_create());
+
     Application::new().with_assets(FsAssetSource).run(move |cx: &mut App| {
         // 配置文件（不存在则写出默认），附件目录供图片兜底解析
         let config = config::load_or_create();

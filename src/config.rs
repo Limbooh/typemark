@@ -18,6 +18,9 @@ pub struct Config {
     /// 附件目录列表（相对当前文档目录）。图片在文档目录找不到时依次到这些目录里找。
     #[serde(default = "default_attachments")]
     pub attachments: Vec<String>,
+    /// Vulkan 驱动筛选（仅 Linux）：`"all"` 关闭"自动跳过不可用 NVIDIA 驱动"的行为。
+    #[serde(default)]
+    pub vulkan_icd: Option<String>,
 }
 
 fn default_attachments() -> Vec<String> {
@@ -26,8 +29,17 @@ fn default_attachments() -> Vec<String> {
 
 impl Default for Config {
     fn default() -> Self {
-        Self { attachments: default_attachments() }
+        Self { attachments: default_attachments(), vulkan_icd: None }
     }
+}
+
+/// 家目录：Windows 没有 HOME 环境变量，改取 USERPROFILE。
+pub fn home_dir() -> PathBuf {
+    let var = if cfg!(target_os = "windows") { "USERPROFILE" } else { "HOME" };
+    std::env::var_os(var)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
 }
 
 /// 配置文件路径：`~/.config/typemark/config.toml`（尊重 XDG_CONFIG_HOME）。
@@ -36,10 +48,7 @@ pub fn config_path() -> PathBuf {
         .ok()
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".to_string()))
-                .join(".config")
-        });
+        .unwrap_or_else(|| home_dir().join(".config"));
     config_root.join(CONFIG_DIR_NAME).join("config.toml")
 }
 
@@ -49,7 +58,11 @@ pub fn default_config_toml() -> String {
         "# typemark 配置文件\n\
          # 附件目录：图片在文档同目录找不到时，依次到这些目录（相对当前文档目录）中查找。\n\
          # 例：Obsidian 的默认附件目录就是 attachments。\n\
-         attachments = [\"{DEFAULT_ATTACHMENTS}\"]\n"
+         attachments = [\"{DEFAULT_ATTACHMENTS}\"]\n\
+         \n\
+         # Vulkan 驱动筛选（仅 Linux）。默认在 NVIDIA 内核驱动没有可用的 DRM 卡时\n\
+         # 跳过它的 Vulkan 初始化（没有设备却要几百毫秒）；设 \"all\" 加载全部驱动。\n\
+         vulkan_icd = \"auto\"\n"
     )
 }
 
