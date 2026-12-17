@@ -6,8 +6,6 @@ typemark v@VERSION@（Windows x64）
 卸载：“设置 → 应用 → 安装的应用”，或在安装目录运行 uninstall.exe。
 
 【使用须知】
-1. 不要移动或删除安装目录下的 src\platform\windows\（.hlsl 着色器）：typemark.exe
-   启动时要从 exe 旁边的这个目录读取着色器来初始化渲染。
 2. 需要支持 DirectX 11 的显卡/驱动（系统自带组件，无需另装）；建议 Windows 10 / 11 x64。
 3. “打开文件”对话框在 Windows 上暂不可用。打开文档请用：
    - 把 .md 文件拖到 typemark 的快捷方式或 typemark.exe 上；

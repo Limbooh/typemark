@@ -85,9 +85,6 @@ Section "${PRODUCT_NAME}" SecApp
     File "${STAGE}/${PRODUCT_EXE}"
     File "${STAGE}/LICENSE"
     File "${STAGE}/使用说明-Windows.txt"
-    ; 着色器必须放在 exe 旁边的 src\platform\windows\ 里，启动时按这个相对路径读取
-    SetOutPath "$INSTDIR\src\platform\windows"
-    File "${STAGE}/src/platform/windows/*.hlsl"
     SetOutPath "$INSTDIR"
     WriteUninstaller "$INSTDIR\uninstall.exe"
 
@@ -150,9 +147,6 @@ Section "Uninstall"
     DeleteRegKey SHCTX "Software\Classes\${PRODUCT_PROGID}"
 
     ; 只删安装器放进去的文件：不碰用户放进安装目录的其他内容，也不碰用户的配置文件
-    Delete "$INSTDIR\src\platform\windows\*.hlsl"
-    RMDir "$INSTDIR\src\platform\windows"
-    RMDir "$INSTDIR\src\platform"
     RMDir "$INSTDIR\src"
     Delete "$INSTDIR\${PRODUCT_EXE}"
     Delete "$INSTDIR\LICENSE"

@@ -133,21 +133,85 @@ fi
 export RUSTC="$RUSTC_BIN"
 echo "使用 $("$CARGO" --version) + $("$RUSTC_BIN" --version)"
 
-cd "$ROOT"
-# release 档要打开 debug_assertions：不开的话 gpui 要用 fxc.exe 预编译的着色器（只有 Windows 主机上才有），
-# 交叉编译拿不到；打开后改为启动时从 exe 旁的 .hlsl 运行时编译，所以安装包要带上这些文件。
+# ---- 着色器：gpui 0.3 的 d3d11 渲染器把 CSO 编进二进制 ----
+# 官方流程要用 Windows 主机的 fxc.exe；这里用等价物：一个调用 D3DCompile 的迷你程序
+# 在 Wine 下运行（Wine 自带的 d3dcompiler 支持本仓库用到的 SM5 profile），产物经
+# GPUI_SHADERS_DIR 喂给 build.rs，摘要校验通过后内嵌进 exe，安装包无需携带 HLSL。
+SHADERS_DIR="$STAGE/shaders"
+mkdir -p "$SHADERS_DIR"
+if [ "$(ls "$SHADERS_DIR"/*.cso 2>/dev/null | wc -l)" -ne 16 ]; then
+    D3DLL_SRC=$(find ~/.cargo/registry/src -maxdepth 2 -type d -name 'gpui_renderer_d3d11-0.3.0' 2>/dev/null | head -1)
+    HLSL=${GPUI_HLSL:-"$D3DLL_SRC/src/shaders.hlsl"}
+    [ -n "$D3DLL_SRC" ] && [ -f "$HLSL" ] || die "找不到 gpui_renderer_d3d11 的 shaders.hlsl（先 cargo fetch）"
+    if [ ! -x "$HOME/tmp/fxc/stub.exe" ]; then
+        mkdir -p "$HOME/tmp/fxc"
+        cat > "$HOME/tmp/fxc/stub.c" <<'STUB'
+/* 迷你 fxc 替身：调用 D3DCompile 把 HLSL 编译成 CSO，在 Wine 下运行 */
+#include <d3dcompiler.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <windows.h>
+
+int main(int argc, char **argv) {
+    if (argc != 5) { fprintf(stderr, "usage: stub <entry> <profile> <in.hlsl> <out.cso>\n"); return 2; }
+    FILE *f = fopen(argv[3], "rb");
+    if (!f) { fprintf(stderr, "cannot open %s\n", argv[3]); return 1; }
+    fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
+    char *src = malloc(n + 1);
+    if (fread(src, 1, n, f) != (size_t)n) { fprintf(stderr, "read failed\n"); return 1; }
+    src[n] = 0; fclose(f);
+
+    ID3DBlob *blob = NULL, *errs = NULL;
+    HRESULT hr = D3DCompile(src, n, argv[3], NULL, NULL, argv[1], argv[2],
+                            D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &blob, &errs);
+    if (errs) {
+        fprintf(stderr, "%.*s", (int)errs->lpVtbl->GetBufferSize(errs),
+                (char *)errs->lpVtbl->GetBufferPointer(errs));
+        errs->lpVtbl->Release(errs);
+    }
+    if (FAILED(hr)) { fprintf(stderr, "D3DCompile failed hr=0x%08lx\n", (unsigned long)hr); return 1; }
+    FILE *o = fopen(argv[4], "wb");
+    SIZE_T size = blob->lpVtbl->GetBufferSize(blob);
+    fwrite(blob->lpVtbl->GetBufferPointer(blob), 1, size, o);
+    fclose(o);
+    blob->lpVtbl->Release(blob);
+    printf("%s OK (%ld bytes)\n", argv[4], (long)size);
+    return 0;
+}
+STUB
+        x86_64-w64-mingw32-gcc -O2 -o "$HOME/tmp/fxc/stub.exe" "$HOME/tmp/fxc/stub.c" -ld3dcompiler_47
+    fi
+    command -v wine >/dev/null 2>&1 || die "缺少 wine（编译 D3D 着色器用）"
+    export WINEPREFIX=${WINEPREFIX:-$HOME/tmp/fxc/pfx}
+    ok=0
+    for m in quad opaque_quad shadow path_tile underline monochrome_sprite subpixel_sprite polychrome_sprite; do
+        for pair in "vertex vs_5_0" "fragment ps_5_0"; do
+            set -- $pair; stage=$1; prof=$2
+            wine "$HOME/tmp/fxc/stub.exe" "${m}_${stage}" "$prof" "$HLSL" "$SHADERS_DIR/${m}_${stage%%_*}.cso" >/dev/null 2>&1
+            [ -s "$SHADERS_DIR/${m}_${stage%%_*}.cso" ] || die "着色器编译失败：${m}_${stage}"
+            ok=$((ok+1))
+        done
+    done
+    # build.rs 校验 sha256(shaders.hlsl 去掉 \r)
+    python3 - "$HLSL" "$SHADERS_DIR/shaders.sha256" <<'PY'
+import hashlib, sys
+data = open(sys.argv[1], 'rb').read()
+open(sys.argv[2], 'w').write(hashlib.sha256(data.replace(b'\r', b'')).hexdigest() + '\n')
+PY
+    echo "已编译 $ok 个 D3D 着色器（Wine + D3DCompile）"
+fi
+export GPUI_SHADERS_DIR="$SHADERS_DIR"
+
+# ---- 交叉编译 ----
 # 链接参数只传给最终的二进制（cargo rustc），不影响依赖的编译缓存。
-"$CARGO" rustc --release --locked --target "$TARGET" --bin typemark \
-    --config 'profile.release.debug-assertions=true' -- -C "link-arg=$RES_DIR/typemark.res.o"
+"$CARGO" rustc --release --locked --target "$TARGET" --bin typemark -- -C "link-arg=$RES_DIR/typemark.res.o"
 
 EXE="$ROOT/target/$TARGET/release/typemark.exe"
 x86_64-w64-mingw32-objdump -h "$EXE" | grep -q '\.rsrc' || die "typemark.exe 没有 .rsrc 段，资源没有链接进去"
 
 # ---- 暂存要打进安装包的文件 ----
-# src/platform/windows/*.hlsl 必须和 exe 同层：运行时从 exe 旁边读着色器
+# 着色器已编进 exe（GPUI_SHADERS_DIR），安装包只需 exe 与许可文件
 cp "$EXE" "$STAGE/"
-mkdir -p "$STAGE/src/platform/windows"
-cp "$ROOT"/vendor/gpui/src/platform/windows/*.hlsl "$STAGE/src/platform/windows/"
 cp "$ROOT/LICENSE" "$STAGE/"
 sed "s/@VERSION@/$VERSION/g" "$ROOT/packaging/windows/使用说明-Windows.txt" > "$STAGE/使用说明-Windows.txt"
 
