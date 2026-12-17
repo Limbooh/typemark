@@ -86,7 +86,7 @@ A single binary, a native window, rendered directly on the GPU.
 
 **Under the hood**
 
-- **GPU rendering**: Zed's open-source GPUI framework with the blade backend on
+- **GPU rendering**: Zed's official GPUI 0.3 framework with the wgpu backend on
   Vulkan (Wayland / X11);
 - **Smooth on large documents**: the body and the outline are fully virtualized —
   only visible elements are built, so memory and smoothness don't grow with the
@@ -267,7 +267,7 @@ render.rs ──▶ GPUI element tree (nested divs + StyledText rich text)
                 │  block under the caret: the same source shown with that block's typography (Live Preview)
                 │  tables: stay rendered, only the cell under the caret shows its inline source
                 ▼
-           GPU paint (blade → Vulkan; Wayland / X11 window)
+           GPU paint (gpui 0.3 + wgpu → Vulkan; Wayland / X11 window)
 ```
 
 Three GPUI mechanics that every GPUI application runs into — all with working answers here:
@@ -290,29 +290,11 @@ a reference implementation.
 
 ### Build notes
 
-The repository ships two vendored dependencies (same names and versions as on
-crates.io, each with one to four local changes, pointed to by `[patch.crates-io]` in the
-root `Cargo.toml`). When upgrading upstream, copy them again and keep the changes:
-
-- **`vendor/gpui`** (0.2.2), four local fixes:
-  1. Let color emoji fonts into the font library when loading by family name on Linux
-     (upstream drops them, so emoji can only go through the whole-system fallback,
-     which loads hundreds of font files and costs 100 MB+ of memory);
-  2. List wheel-scroll step 20px → 55px (reading long documents with a mouse wheel
-     was too slow);
-  3. On Wayland, disable and destroy the old `zwp_text_input_v3` object before
-     creating a new one when seat capabilities change (upstream doesn't destroy it,
-     so the compositor delivers IME events to both objects and committed text is
-     inserted twice);
-  4. Windows runtime shaders look for their HLSL files next to the executable in
-     `src/platform/windows/` first (upstream hard-codes `CARGO_MANIFEST_DIR`, so a
-     cross-compiled release without the source tree can't render);
-- **`vendor/xattr`** (0.2.3): references `ENOATTR`, which Linux libc doesn't have
-  (Linux uses `ENODATA`), and the upstream dependency chain can't downgrade libc;
-- blade (the rendering backend) turns on the `termcolor` feature workspace-wide,
-  which makes naga 27 in the dependency graph hit a `String: WriteColor` compile
-  error; this package depends explicitly on `naga@27.0.3` with `termcolor` on to
-  unify the fix (see `Cargo.toml`).
+Rendering uses [gpui](https://gpui.rs) (Zed's official crates.io release, from
+0.3.0) + `gpui_platform` to wire the platform (Wayland / X11; the wgpu renderer
+runs on Vulkan). Windows uses `gpui_renderer_d3d11` (shaders compiled at build
+time — release packages no longer carry HLSL sources). No vendored patches or
+local fixes are needed; clone and build.
 
 Release builds default to thin LTO + one codegen unit (the reader runs its hot path
 every frame; measured another 20–30% off frame time).
@@ -360,8 +342,9 @@ Things that aren't implemented yet — written down to pick up over time, not sc
 - When the caret enters a list or a quote the whole block turns into source (Obsidian
   switches line by line, typemark block by block);
 - Images in the body take a whole line and never flow with text; animated images show
-  their first frame; remote images are not downloaded and show a notice; code blocks
-  have no syntax highlighting;
+  their first frame; remote images are not downloaded and show a notice; code-block
+  syntax highlighting covers common languages (SQL / Rust / C / Python / JS / JSON /
+  Bash / TOML) and other languages render in a single colour;
 - The file dialogs rely on `kdialog` or `zenity` (KDE ships kdialog by default); with
   neither installed, "Open…" does nothing;
 - `[[note]]` wiki links don't navigate yet (`![[image.png]]` embeds work).

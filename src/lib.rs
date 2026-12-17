@@ -13,7 +13,4 @@ pub mod theme;
 #[cfg(target_os = "linux")]
 pub mod vulkan;
 
-// naga 不被本 crate 代码使用：它是特性统一的“开关”（见 Cargo.toml 注释），
-// 用空引用声明为有意保留，避免 cargo 的 unused_dependencies 警告。
-use naga as _;
 pub mod editor;

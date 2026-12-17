@@ -50,8 +50,8 @@ use typemark::theme::{
 };
 
 use gpui::{
-    actions, anchored, canvas, deferred, div, font, list, point, prelude::*, px, relative, size, App,
-    Application, AsyncApp, Bounds, ClipboardItem, Context, Corner, DispatchPhase, ElementInputHandler,
+    actions, anchored, canvas, deferred, div, font, list, point, prelude::*, px, relative, size, Anchor, App,
+    Application, AsyncApp, Bounds, ClipboardItem, Context, DispatchPhase, ElementInputHandler,
     FocusHandle, HitboxBehavior, EntityInputHandler, KeyBinding, KeyDownEvent, ListAlignment, ListOffset,
     ListState, MouseDownEvent, MouseMoveEvent, MouseUpEvent, MouseButton, Pixels, Point, SharedString,
     TitlebarOptions, Window, WindowBounds, WindowOptions, UTF16Selection, img,
@@ -184,7 +184,7 @@ fn main() {
     #[cfg(target_os = "linux")]
     typemark::vulkan::prefer_icds(&config::load_or_create());
 
-    Application::new().with_assets(FsAssetSource).run(move |cx: &mut App| {
+    gpui_platform::application().with_assets(FsAssetSource).run(move |cx: &mut App| {
         // 配置文件（不存在则写出默认），附件目录供图片兜底解析
         let config = config::load_or_create();
         let attachments = std::sync::Arc::new(config.attachments.clone());
@@ -235,48 +235,46 @@ fn main() {
             KeyBinding::new("ctrl-a", SelectAll, None),
         ]);
         let bounds = Bounds::centered(None, size(px(1180.), px(780.)), cx);
-        let window = cx
-            .open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    titlebar: Some(TitlebarOptions {
-                        title: Some(SharedString::from(window_title(&title_name, false))),
-                        ..Default::default()
-                    }),
-                    window_min_size: Some(size(px(760.), px(420.))),
-                    ..Default::default()
-                },
-                |window, cx| {
-                    // 字体预热：cosmic-text 懒加载字体，首帧若按不完整字宽折行并缓存，
-                    // 字体加载完成后绘制变高 → 虚拟化列表按陈旧槽位裁切 → 文字重叠。
-                    // 开窗回调里先整形一段含 CJK/拉丁/数字的文本，把字体与整形缓存砸热。
-                    let warm = "生信AaBb123 西里尔Привет Emoji\u{1F600} 混排宽度基准";
-                    let _warm = window.text_system().shape_line(
-                        warm.to_string().into(),
-                        px(16.),
-                        &plain_runs(warm, font(theme.body_font.clone()), gpui::black(), &theme),
-                        None,
-                    );
-                    cx.new(|cx| Viewer::new(source, label, title_name, theme, base_dir, attachments.clone(), config, file_path, cx))
-                },
-            )
-            .expect("打开窗口失败");
-        // Wayland 后端开窗时不应用初始标题，打开后立刻补一次（之后标题变了才再设）；
-        // app_id 与 .desktop 的 StartupWMClass 保持一致，KDE 才能把窗口归组到启动器；
-        // 焦点放到根节点，快捷键动作（on_action）才能被接收
-        window
-            .update(cx, |viewer, window, cx| {
-                viewer.sync_title(window);
-                window.set_app_id("typemark");
-                window.focus(&viewer.focus_handle);
-                // 窗口关闭按钮:有未保存的修改时先问
-                let entity = cx.entity().downgrade();
-                window.on_window_should_close(cx, move |_window, cx| {
-                    entity.update(cx, |viewer, cx| viewer.confirm_before_close(cx)).unwrap_or(true)
-                });
-            })
-            .ok();
-        cx.activate(true);
+    cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(TitlebarOptions {
+                title: Some(SharedString::from(window_title(&title_name, false))),
+                ..Default::default()
+            }),
+            window_min_size: Some(size(px(760.), px(420.))),
+            ..Default::default()
+        },
+        move |window, cx| {
+            // 字体预热：文字整形懒加载，首帧若按不完整字宽折行并缓存，
+            // 字体加载完成后绘制变高 → 虚拟化列表按陈旧槽位裁切 → 文字重叠。
+            // 开窗回调里先整形一段含 CJK/拉丁/数字的文本，把整形缓存砸热。
+            let warm = "生信AaBb123 西里尔Привет Emoji\u{1F600} 混排宽度基准";
+            let _warm = window.text_system().shape_line(
+                warm.to_string().into(),
+                px(16.),
+                &plain_runs(warm, font(theme.body_font.clone()), gpui::black(), &theme),
+                None,
+            );
+            let viewer = cx.new(|cx| {
+                Viewer::new(source, label, title_name, theme, base_dir, attachments.clone(), config, file_path, cx)
+            });
+            // Wayland 后端开窗时不应用初始标题，打开后立刻补一次（之后标题变了才再设）；
+            // app_id 与 .desktop 的 StartupWMClass 保持一致，KDE 才能把窗口归组到启动器；
+            // 焦点放到根节点，快捷键动作（on_action）才能被接收；关闭按钮先确认
+            let focus_handle = viewer.read(cx).focus_handle.clone();
+            viewer.update(cx, |viewer, cx| viewer.sync_title(window));
+            window.set_app_id("typemark");
+            window.focus(&focus_handle, cx);
+            let entity = viewer.downgrade();
+            window.on_window_should_close(cx, move |_window, cx| {
+                entity.update(cx, |viewer, cx| viewer.confirm_before_close(cx)).unwrap_or(true)
+            });
+            viewer
+        },
+    )
+    .detach_and_log_err(cx);
+    cx.activate(true);
     });
 }
 
@@ -519,7 +517,7 @@ impl Viewer {
 
     /// 按当前字号缩放与文字宽度重建高度表(滚动条的恒定坐标系)。
     /// 行数用真实字体整形,与绘制结果一致;过大的文档改用估算。
-    fn rebuild_height_table(&mut self, width: f32, text_system: Arc<gpui::WindowTextSystem>) {
+    fn rebuild_height_table(&mut self, width: f32, text_system: Rc<gpui::WindowTextSystem>) {
         let started = std::time::Instant::now();
         let m = self.metrics();
         let images = |url: &str| self.image_box(url, &m);
@@ -2464,7 +2462,7 @@ impl Viewer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.focus_handle.focus(window);
+        self.focus_handle.focus(window, cx);
         // 先记下手势开始时的活动块:本次手势里形态保持不变,字节映射才稳定
         self.gesture_live = self.live_block();
         let Some(Hit { byte: hit_byte, at_wrap_start, cell }) = self.hit_test(pos) else { return };
@@ -3068,7 +3066,7 @@ impl Render for Viewer {
             let point = self.context_menu_point.unwrap_or_default();
             deferred(
                 anchored()
-                    .anchor(Corner::TopLeft)
+                    .anchor(Anchor::TopLeft)
                     .position(point)
                     .snap_to_window()
                     .child(self.menu_popup(MenuKind::Context, cx)),
@@ -3660,7 +3658,7 @@ impl Viewer {
             .when(is_open, |el| {
                 // deferred：下拉延迟到整棵树绘制完再画，避免被后绘制的侧边栏盖住
                 el.child(
-                    deferred(anchored().anchor(Corner::BottomLeft).child(self.menu_popup(menu, cx)))
+                    deferred(anchored().anchor(Anchor::BottomLeft).child(self.menu_popup(menu, cx)))
                         .with_priority(1),
                 )
             })

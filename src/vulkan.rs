@@ -10,7 +10,7 @@
 //! 里剔除。用户已设置 ICD 环境变量，或配置了 `vulkan_icd = "all"` 时不做任何事。
 
 use crate::config::Config;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// 在 gpui 初始化 Vulkan 之前调用；此时进程还是单线程，env::set_var 安全。
 pub fn prefer_icds(config: &Config) {

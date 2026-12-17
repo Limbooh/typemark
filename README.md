@@ -68,7 +68,7 @@ typemark 选了第三条路——**默认就是排好版的纸**，想改哪里�
 
 **底层**
 
-- **GPU 渲染**：Zed 开源的 GPUI 框架，blade 后端走 Vulkan（Wayland / X11）；
+- **GPU 渲染**：Zed 官方 GPUI 0.3 框架，wgpu 后端走 Vulkan（Wayland / X11）；
 - **大文档流畅**：正文与目录全部虚拟化，只构建可视区域的元素，内存与流畅度不随文档
   大小增长——0.9MB / 12420 块的文档实测约 88MB 内存、滚动全程持平；
 - **轻与快**：冷启动到首帧实测约 0.25 秒（双显卡机器上自动跳过不可用的 NVIDIA Vulkan
@@ -221,7 +221,7 @@ render.rs ──▶ GPUI 元素树（div 嵌套 + StyledText 富文本段）
                 │  光标所在块：同一段源码按该块的排版规格显示（Live Preview）
                 │  表格：整表保持渲染，只有光标所在格显示行内源码
                 ▼
-           GPU 绘制（blade → Vulkan；Wayland / X11 窗口）
+           GPU 绘制（gpui 0.3 + wgpu → Vulkan；Wayland / X11 窗口）
 ```
 
 三个 GPUI 关键机制（写任何 GPUI 应用都会遇到，这里都有现成答案）：
@@ -239,22 +239,10 @@ GPUI 不内置文本输入控件，typemark 自己实现了光标、选区、增
 
 ### 构建细节
 
-仓库自带两份 vendored 依赖（与 crates.io 同名同版本，各自只改一两处，
-由根 `Cargo.toml` 的 `[patch.crates-io]` 指向），升级上游时需重新拷贝并保留改动：
-
-- **`vendor/gpui`**（0.2.2）四处本地修正：
-  1. Linux 按族名加载字体时放行彩色 emoji 字体（上游会把它踢出字体库，emoji 只能走
-     全系统缺字回退，一次加载几百个字体文件，内存多占 100MB+）；
-  2. 列表滚轮一格 20px → 55px（读长文时鼠标滚轮太迟钝）；
-  3. Wayland 后端在座位能力变化时新建 `zwp_text_input_v3` 前先禁用并销毁旧对象
-     （上游不销毁，合成器把输入法事件发给新旧所有对象，上屏文字重复入文）；
-  4. Windows 运行时着色器的 HLSL 路径优先取可执行文件旁的 `src/platform/windows/`
-     （上游写死 `CARGO_MANIFEST_DIR`，交叉编译的发行包不带源码树就无法渲染）；
-- **`vendor/xattr`**（0.2.3）：引用了 Linux libc 没有的 `ENOATTR`
-  （Linux 上同义 errno 是 `ENODATA`），上游依赖链无法降级 libc，本地修正；
-- blade（渲染后端）会把 `termcolor` 特性 workspace 级统一打开，使依赖图里的
-  naga 27 撞上 `String: WriteColor` 编译错误，本包显式依赖 `naga@27.0.3` 并开启
-  `termcolor` 统一修复（见 `Cargo.toml`）。
+渲染用 [gpui](https://gpui.rs)（Zed 官方 crates.io 版本，0.3.0 起）+
+`gpui_platform` 接线平台（Wayland / X11，wgpu 渲染后端走 Vulkan）。Windows 用
+`gpui_renderer_d3d11`（构建期编译着色器，发行包不再需要携带 HLSL 源码）。
+依赖无需任何 vendored 补丁或本地修正，clone 后直接构建。
 
 发布构建默认开 thin LTO + 单 codegen unit（阅读器每帧都跑热路径，实测能再挤出
 两三成帧耗时）。
@@ -294,7 +282,8 @@ GPUI 不内置文本输入控件，typemark 自己实现了光标、选区、增
   删行得删源码）；引用、列表里嵌套的表格不能就地编辑；
 - 光标进入列表或引用块时，整块换成源码形态（Obsidian 是逐行切换，这里是逐块切换）；
 - 正文里的图片独占一行，不与文字混排；动图只显示第一帧；网络图片不下载，显示说明框；
-  代码块不做语法高亮；
+  代码块语法高亮只覆盖常用语言（SQL / Rust / C / Python / JS / JSON / Bash / TOML），
+  其余语言单色显示；
 - 文件对话框依赖 kdialog 或 zenity（KDE 默认带 kdialog），都没有时"打开…"无反应；
 - `[[笔记]]` 双链暂不支持跳转（`![[图片.png]]` 嵌入已支持）。
 

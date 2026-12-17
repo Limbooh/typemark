@@ -21,7 +21,7 @@ use gpui::{
     GlobalElementId, Hitbox, HitboxBehavior, Hsla, InteractiveElement, LayoutId, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollHandle, SharedString,
     StatefulInteractiveElement, StrikethroughStyle, StyledText, TextLayout, TextRun, UnderlineStyle,
-    Window, WrappedLine, WindowTextSystem,
+    Window, WrappedLine, TextSystem,
 };
 
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
@@ -1084,14 +1084,6 @@ impl Element for DocText {
     }
 }
 
-impl IntoElement for DocText {
-    type Element = Self;
-
-    fn into_element(self) -> Self {
-        self
-    }
-}
-
 fn set_selection(selection: &SelectionState, block_ix: usize, text: &str, start: usize, end: usize) {
     *selection.borrow_mut() = Some(Selection::Inline {
         block_ix,
@@ -1341,7 +1333,7 @@ pub fn open_url(url: &str) {
 /// 整形失败时退回字符宽度估算。
 pub fn shaped_line_counter(
     theme: Theme,
-    text_system: std::sync::Arc<gpui::WindowTextSystem>,
+    text_system: std::rc::Rc<gpui::WindowTextSystem>,
 ) -> impl Fn(&[Inline], f32, f32) -> f32 {
     move |inlines, font_px, width| {
         let flattened = flatten_inlines_styled(inlines, &theme);
@@ -2265,7 +2257,7 @@ const TOC_SHAPE_LIMIT: usize = 8000;
 pub fn toc_content_width(
     toc: &[crate::markdown::TocEntry],
     theme: &Theme,
-    text_system: Option<std::sync::Arc<gpui::WindowTextSystem>>,
+    text_system: Option<std::rc::Rc<gpui::WindowTextSystem>>,
 ) -> f32 {
     let shape = text_system.filter(|_| toc.len() <= TOC_SHAPE_LIMIT);
     let widest = toc
@@ -2326,7 +2318,7 @@ fn hscroll_geometry(
     bar_h: f32,
     insets: (f32, f32, f32),
 ) -> Option<HScrollGeom> {
-    let max = f32::from(scroll.max_offset().width);
+    let max = f32::from(scroll.max_offset().x);
     if max <= 0.0 {
         return None;
     }
@@ -3363,7 +3355,7 @@ impl ShapedText {
 
 /// 按激活块的排版规格整形一段源码文本。`wrap_width` 为 None 时不折行。
 pub fn shape_live(
-    text_system: &WindowTextSystem,
+    text_system: &gpui::WindowTextSystem,
     content: &LiveContent,
     wrap_width: Option<f32>,
 ) -> Option<ShapedText> {
