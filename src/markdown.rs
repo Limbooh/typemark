@@ -77,6 +77,10 @@ pub enum Inline {
     Link { url: String, children: Vec<Inline> },
     /// 图片：alt 文本 + 目标地址（本地路径或 URL）。`alt` 的区间是整段图片语法的范围。
     Image { alt: Text, url: String },
+    /// 脚注引用：`[^名称]`。
+    FootnoteRef(String),
+    /// 行内公式 `$x^2$`，文本含定界符（渲染按原样带上）。
+    Math(Text),
 }
 
 /// 块级内容。
@@ -92,6 +96,10 @@ pub enum Block {
     Rule,
     /// 块级 HTML 原样保留为灰色等宽文本，不做解析。
     RawHtml(String),
+    /// 脚注定义体 `[^名称]: 内容`（渲染时在文末汇总，正文只留引用标）。
+    FootnoteDefinition { label: String, blocks: Vec<Block> },
+    /// 块级公式 `$$…$$`（含定界符）。
+    Math(String),
 }
 
 /// 表格每个单元格在原文里的字节区间：从前一个竖线之后到下一个竖线/行尾，连两侧空白一起算。
@@ -120,7 +128,13 @@ fn parser_options() -> Options {
     options.insert(Options::ENABLE_TABLES);
     options.insert(Options::ENABLE_TASKLISTS);
     options.insert(Options::ENABLE_YAML_STYLE_METADATA_BLOCKS);
+    options.insert(Options::ENABLE_FOOTNOTES);
+    options.insert(Options::ENABLE_MATH);
     options
+}
+
+fn tag_end_footnote(event: &pulldown_cmark::Event) -> bool {
+    matches!(event, pulldown_cmark::Event::End(pulldown_cmark::TagEnd::FootnoteDefinition))
 }
 
 /// 各顶层块在原文中的字节区间（与 parse 输出顺序一致）。
@@ -139,27 +153,35 @@ pub fn parse_document(source: &str) -> Document {
     let mut ranges: Vec<Range<usize>> = Vec::new();
     let mut stack: Vec<Frame> = Vec::new();
     let mut meta_end = 0usize;
-    // 顶层块的起止：深度 0 的一对 Start/End 是一个块，Rule 是单个事件
+    // 顶层块的起止：深度 0 的一对 Start/End 是一个块，Rule 是单个事件。
+    // 脚注定义体当作黑盒：里面的段落不算顶层块，整个定义是一个块。
     let mut depth = 0usize;
     let mut start = 0usize;
+    let mut footnote_depth = 0usize;
 
     for (event, span) in Parser::new_ext(source, parser_options()).into_offset_iter() {
         match &event {
             Event::Start(tag) if !matches!(tag, Tag::MetadataBlock(_)) => {
-                if depth == 0 {
+                if matches!(tag, pulldown_cmark::Tag::FootnoteDefinition(_)) {
+                    footnote_depth += 1;
+                }
+                if depth == 0 && footnote_depth == 0 {
                     start = span.start;
                 }
                 depth += 1;
             }
             Event::End(TagEnd::MetadataBlock(_)) => meta_end = span.end,
             Event::End(_) => {
+                if tag_end_footnote(&event) {
+                    footnote_depth = footnote_depth.saturating_sub(1);
+                }
                 depth = depth.saturating_sub(1);
-                if depth == 0 {
+                if depth == 0 && footnote_depth == 0 {
                     ranges.push(start..span.end);
                 }
             }
             Event::Rule | Event::Html(_) => {
-                if depth == 0 {
+                if depth == 0 && footnote_depth == 0 {
                     ranges.push(span.clone());
                 }
             }
@@ -234,6 +256,10 @@ pub fn parse_document(source: &str) -> Document {
                     url: dest_url.to_string(),
                 }),
                 Tag::MetadataBlock(_) => stack.push(Frame::Metadata),
+                Tag::FootnoteDefinition(label) => stack.push(Frame::FootnoteDefinition {
+                    label: label.to_string(),
+                    blocks: Vec::new(),
+                }),
                 _ => {}
             },
             Event::End(tag_end) => finish_tag(tag_end, span, &mut stack, &mut document),
@@ -262,7 +288,16 @@ pub fn parse_document(source: &str) -> Document {
                 Inline::Text(Text::new(if checked { "☑ " } else { "☐ " }, Some(span))),
                 &mut stack,
             ),
-            Event::FootnoteReference(_) | Event::InlineMath(_) | Event::DisplayMath(_) => {}
+            Event::FootnoteReference(label) => {
+                push_inline(Inline::FootnoteRef(label.to_string()), &mut stack);
+            }
+            Event::InlineMath(text) => {
+                // 事件文本不含定界符，带上 $ 供原样展示
+                push_inline(Inline::Math(Text::new(format!("${text}$"), Some(span))), &mut stack);
+            }
+            Event::DisplayMath(text) => {
+                push_inline(Inline::Math(Text::new(format!("$${text}$$"), Some(span))), &mut stack);
+            }
         }
     }
 
@@ -431,6 +466,7 @@ enum Frame {
     Link { url: String, children: Vec<Inline> },
     Image { alt: String, url: String },
     Metadata,
+    FootnoteDefinition { label: String, blocks: Vec<Block> },
 }
 
 /// End 事件：从栈里弹出对应帧，折叠成 Block/Inline 挂到上层。`span` 是该 End 事件的源码区间。
@@ -565,6 +601,11 @@ fn finish_tag(tag_end: TagEnd, span: Range<usize>, stack: &mut Vec<Frame>, docum
         TagEnd::MetadataBlock(_) => {
             stack.pop();
         }
+        TagEnd::FootnoteDefinition => {
+            if let Some(Frame::FootnoteDefinition { label, blocks }) = stack.pop() {
+                push_block(Block::FootnoteDefinition { label, blocks }, stack, document);
+            }
+        }
         _ => {}
     }
 }
@@ -609,10 +650,9 @@ fn push_inline(inline: Inline, stack: &mut [Frame]) {
 
 /// 块级内容放入最内层的块容器（引用/列表项），没有则直接放文档根。
 fn push_block(block: Block, stack: &mut [Frame], document: &mut Vec<Block>) {
-    let Some(target) = stack
-        .iter()
-        .rposition(|frame| matches!(frame, Frame::Quote(_) | Frame::Item { .. }))
-    else {
+    let Some(target) = stack.iter().rposition(|frame| {
+        matches!(frame, Frame::Quote(_) | Frame::Item { .. } | Frame::FootnoteDefinition { .. })
+    }) else {
         document.push(block);
         return;
     };
@@ -627,7 +667,8 @@ fn push_block(block: Block, stack: &mut [Frame], document: &mut Vec<Block>) {
     }
     match &mut stack[target] {
         Frame::Quote(blocks) | Frame::Item { blocks, .. } => blocks.push(block),
-        _ => unreachable!("target 只会是引用或列表项"),
+        Frame::FootnoteDefinition { blocks, .. } => blocks.push(block),
+        _ => unreachable!("target 只会是引用、列表项或脚注定义"),
     }
 }
 
@@ -644,6 +685,10 @@ fn drain_frames(stack: &mut Vec<Frame>) -> Vec<Block> {
                 lines: buf.lines().map(str::to_string).collect(),
             }),
             Frame::HtmlBlock { buf } => blocks.push(Block::RawHtml(buf)),
+            Frame::FootnoteDefinition { label, blocks: body } => {
+                blocks.push(Block::FootnoteDefinition { label, blocks: body })
+            }
+
             Frame::List { ordered, start, loose, items } => {
                 blocks.push(Block::List { ordered, start, tight: !loose, items })
             }
@@ -695,6 +740,12 @@ pub fn flatten_inlines(inlines: &[Inline]) -> String {
                     out.push_str(alt);
                     out.push(']');
                 }
+                Inline::FootnoteRef(label) => {
+                    out.push_str("[^");
+                    out.push_str(label);
+                    out.push(']');
+                }
+                Inline::Math(text) => out.push_str(text),
             }
         }
     }
@@ -878,6 +929,12 @@ fn est_block_height(block: &Block, m: &Metrics, width: f32, ctx: EstCtx, sizer: 
             let (mt, mb) = est_margins(ctx, m, m.gap());
             mt + table_height(header, rows, m, width, sizer) + mb
         }
+        Block::FootnoteDefinition { blocks, .. } => {
+            // 脚注定义体不直接显示在正文流里（文末汇总），正文估算只留一行占位
+            let _ = blocks;
+            m.gap()
+        }
+        Block::Math(text) => count(&[Inline::Text(text.clone().into())], m.code_font(), width).max(1.0),
         Block::Rule => {
             let (mt, _) = est_margins(ctx, m, m.rule_space());
             mt + 2.0 + if ctx.in_container { 0.0 } else { m.rule_space() }
@@ -997,6 +1054,10 @@ fn walk_width(inlines: &[Inline], mono: bool, acc: &mut LineAcc) {
             Inline::Image { alt, .. } => {
                 walk_width(&[Inline::Text(format!("[图片:{alt}]").into())], mono, acc)
             }
+            Inline::FootnoteRef(label) => {
+                walk_width(&[Inline::Text(format!("[^{label}]").into())], mono, acc)
+            }
+            Inline::Math(text) => walk_width(&[Inline::Text(text.clone())], true, acc),
         }
     }
 }
@@ -1226,6 +1287,17 @@ pub fn document_to_plain_text(blocks: &[Block]) -> String {
                     out.push('\n');
                 }
                 out.push('\n');
+            }
+            Block::FootnoteDefinition { label, blocks } => {
+                out.push_str(&format!("[^{label}]: "));
+                for b in blocks {
+                    out.push_str(&document_to_plain_text(std::slice::from_ref(b)));
+                }
+                out.push_str("\n\n");
+            }
+            Block::Math(text) => {
+                out.push_str(text);
+                out.push_str("\n\n");
             }
             Block::Rule => {
                 out.push_str("———\n\n");
@@ -1521,6 +1593,56 @@ let blocks = parse(&source);
         assert_eq!(est_line_count(&mixed, 16.0, 800.0), 3.0);
     }
 
+
+    #[test]
+    fn footnotes_parse_into_refs_and_definitions() {
+        let src = "正文一[^1] 和正文二[^note]。\n\n[^1]: 第一条脚注内容。\n[^note]: 第二条，含 **粗体**。\n";
+        let doc = parse_document(src);
+        // 正文段 + 两条脚注定义（各一条）
+        assert_eq!(doc.blocks.len(), 3, "实际块：{:?}", doc.blocks);
+        // 正文段里应有引用
+        if let Block::Paragraph(inlines) = &doc.blocks[0] {
+            assert!(inlines.iter().any(|i| matches!(i, Inline::FootnoteRef(l) if l == "1")));
+            assert!(inlines.iter().any(|i| matches!(i, Inline::FootnoteRef(l) if l == "note")));
+        } else {
+            panic!("expected paragraph, got {:?}", doc.blocks[0]);
+        }
+        let Block::FootnoteDefinition { label, blocks } = &doc.blocks[1] else { panic!("expected footnote definition: {:?}", doc.blocks[1]) };
+        assert_eq!(label, "1");
+        assert!(!blocks.is_empty());
+        // 区间对齐
+        assert_eq!(doc.blocks.len(), doc.ranges.len());
+    }
+
+    #[test]
+    fn inline_and_display_math_carry_delimiters() {
+        let src = "行内 $a^2$ 与块：\n\n$$\nx = 1\n$$\n";
+        let doc = parse_document(src);
+        if let Block::Paragraph(inlines) = &doc.blocks[0] {
+            assert!(inlines.iter().any(|i| matches!(i, Inline::Math(t) if t.s == "$a^2$")));
+        } else {
+            panic!("expected paragraph");
+        }
+        // pulldown 的 DisplayMath 事件不产生块级结构：$$…$$ 独立成段时是段落里的
+        // 一个 DisplayMath 行内事件
+        let all: Vec<String> = doc
+            .blocks
+            .iter()
+            .flat_map(|b| match b {
+                Block::Paragraph(inlines) => inlines
+                    .iter()
+                    .filter_map(|i| match i {
+                        Inline::Math(t) => Some(t.s.clone()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>(),
+                _ => Vec::new(),
+            })
+            .collect();
+        assert!(all.iter().any(|t| t == "$a^2$"), "实际：{:?}", all);
+        assert!(all.iter().any(|t| t.starts_with("$$") && t.contains("x = 1")), "实际：{:?}", all);
+    }
+
     #[test]
     fn inline_nodes_carry_source_ranges() {
         let src = "# 标题 **粗** `码`\n\n[链](https://a.b/c) ![图](x.png)\n";
@@ -1533,6 +1655,7 @@ let blocks = parse(&source);
                     Inline::Text(t) | Inline::Code(t) => assert_eq!(&src[t.src.clone().unwrap()], t.s),
                     Inline::Strong(inner) | Inline::Emphasis(inner) | Inline::Strikethrough(inner) => check(src, inner),
                     Inline::Link { children, .. } => check(src, children),
+                    Inline::FootnoteRef(_) | Inline::Math(_) => {}
                     Inline::Image { .. } => {}
                 }
             }
@@ -1713,6 +1836,8 @@ let blocks = parse(&source);
                     }
                     Block::Code { lines, .. } => out.push_str(&lines.join("\n")),
                     Block::Quote(inner) => walk(inner, out),
+                    Block::FootnoteDefinition { blocks: inner, .. } => walk(inner, out),
+                    Block::Math(text) => out.push_str(text),
                     Block::List { items, .. } => items.iter().for_each(|i| walk(i, out)),
                     Block::Table { header, rows, .. } => {
                         header.iter().for_each(|c| out.push_str(&flatten_inlines(c)));

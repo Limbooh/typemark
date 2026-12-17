@@ -69,7 +69,7 @@ pub fn collect_urls(blocks: &[Block], out: &mut Vec<String>) {
                 | Inline::Emphasis(children)
                 | Inline::Strikethrough(children)
                 | Inline::Link { children, .. } => walk_inlines(children, out),
-                Inline::Text(_) | Inline::Code(_) => {}
+                Inline::Text(_) | Inline::Code(_) | Inline::FootnoteRef(_) | Inline::Math(_) => {}
             }
         }
     }
@@ -88,6 +88,9 @@ pub fn collect_urls(blocks: &[Block], out: &mut Vec<String>) {
                 }
             }
             Block::Code { .. } | Block::Rule | Block::RawHtml(_) => {}
+            // 脚注定义体里的图片也算文档图片；块公式没有图片
+            Block::FootnoteDefinition { blocks, .. } => collect_urls(blocks, out),
+            Block::Math(_) => {}
         }
     }
 }

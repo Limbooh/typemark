@@ -371,6 +371,20 @@ fn flatten_inner(
                     out.links.push((range, url.clone()));
                 }
             }
+            Inline::FootnoteRef(label) => {
+                // 上标形态排版做不到，用淡色 mono 区分
+                let mut st = style.clone();
+                st.mono = true;
+                st.color = Some(theme.muted);
+                let marked = format!("[^{label}]");
+                push_text(&marked, None, st, theme, kind, out);
+            }
+            Inline::Math(text) => {
+                let mut st = style.clone();
+                st.mono = true;
+                st.color = Some(theme.inline_code_fg);
+                push_text(text, text.src.clone(), st, theme, SegKind::Code, out);
+            }
             Inline::Image { alt, .. } => {
                 // 图片占位：一段式（不走斜体切分，避免分段），单击可整体选中
                 let text = format!("[图片:{}]", alt);
@@ -1584,7 +1598,7 @@ pub fn render_block_item(
     } else {
         RenderCtx::top(item_ix)
     };
-    render_block(item_ix, block, theme, ctx, opts)
+    render_block(item_ix, blocks, block, theme, ctx, opts)
 }
 
 /// 渲染整棵文档树为一个纵向 flex 列（测试/自检用）。
@@ -1594,7 +1608,7 @@ pub fn render_document(blocks: &[Block], theme: &Theme) -> gpui::Div {
         blocks
             .iter()
             .enumerate()
-            .map(|(ix, block)| render_block(ix, block, theme, RenderCtx::top(ix), &opts)),
+            .map(|(ix, block)| render_block(ix, blocks, block, theme, RenderCtx::top(ix), &opts)),
     )
 }
 
@@ -1611,7 +1625,14 @@ fn render_blocks(
         .iter()
         .enumerate()
         .map(|(ix, block)| {
-            render_block(ctx.nested_id(), block, theme, ctx.child(ix, quote_depth, tight_parent), opts)
+            render_block(
+                ctx.nested_id(),
+                std::slice::from_ref(block),
+                block,
+                theme,
+                ctx.child(ix, quote_depth, tight_parent),
+                opts,
+            )
         })
         .collect()
 }
@@ -1733,7 +1754,7 @@ fn image_placeholder(text: &str, theme: &Theme, opts: &RenderOptions) -> gpui::D
         .child(text_el(text.to_string(), font(theme.body_font.clone()), theme.muted, theme))
 }
 
-fn render_block(ix: usize, block: &Block, theme: &Theme, ctx: RenderCtx, opts: &RenderOptions) -> AnyElement {
+fn render_block(ix: usize, blocks_slice: &[Block], block: &Block, theme: &Theme, ctx: RenderCtx, opts: &RenderOptions) -> AnyElement {
     // 编辑模式下光标所在的顶层块按源码形态显示(排版不变,文字换成源码原文);
     // 表格不走这条:它照常渲染,只把光标所在的格换成行内原文(见 render_table)
     let live = !ctx.in_container && opts.live_block == Some(ix) && !matches!(block, Block::Table { .. });
@@ -1753,6 +1774,15 @@ fn render_block(ix: usize, block: &Block, theme: &Theme, ctx: RenderCtx, opts: &
                     render_code(ix, lang_str, lines, theme, &ctx, opts).into_any_element()
                 }
             }
+            Block::FootnoteDefinition { .. } => {
+                // 连续的脚注定义合并成一个汇总区；只有第一条渲染，后续块跳过
+                if ix > 0 && matches!(blocks_slice.get(ix - 1), Some(Block::FootnoteDefinition { .. })) {
+                    div().into_any_element()
+                } else {
+                    render_footnote_section(ix, blocks_slice, theme, &ctx, opts).into_any_element()
+                }
+            }
+            Block::Math(text) => render_code(ix, "", &[text.clone()], theme, &ctx, opts).into_any_element(),
             Block::Quote(blocks) => render_quote(blocks, theme, &ctx, opts).into_any_element(),
             Block::List { ordered, start, tight, items } => {
                 render_list(*ordered, *start, *tight, items, theme, &ctx, opts).into_any_element()
@@ -1835,6 +1865,54 @@ fn render_paragraph(ix: usize, inlines: &[Inline], theme: &Theme, ctx: &RenderCt
         }
     }
     el
+}
+
+/// 脚注汇总区：小标题 + 分隔线 + 全部脚注（编号 + 内容），淡色小字。
+/// `blocks[ix..]` 里连续的 FootnoteDefinition 合成一节；调用方对后续条目跳过渲染。
+fn render_footnote_section(
+    ix: usize,
+    blocks: &[Block],
+    theme: &Theme,
+    ctx: &RenderCtx,
+    opts: &RenderOptions,
+) -> gpui::Div {
+    let m = opts.metrics;
+    let items: Vec<&Block> = blocks[ix..]
+        .iter()
+        .take_while(|b| matches!(b, Block::FootnoteDefinition { .. }))
+        .collect();
+    let header = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(8.))
+        .child(text_el(
+            "脚注",
+            font(theme.mono_font.clone()),
+            theme.muted,
+            theme,
+        ))
+        .child(div().flex_1().h(px(1.)).bg(theme.border));
+    let mut children = vec![header];
+    for (n, b) in items.iter().enumerate() {
+        let Block::FootnoteDefinition { blocks: body, .. } = b else { continue };
+        let inner = render_blocks(body, theme, &ctx.child(ix, 0, false), 0, false, opts);
+        children.push(
+            div()
+                .flex()
+                .flex_row()
+                .gap(px(6.))
+                .text_color(theme.muted)
+                .child(text_el(
+                    format!("{}. ", n + 1),
+                    font(theme.mono_font.clone()),
+                    theme.muted,
+                    theme,
+                ))
+                .children(inner),
+        );
+    }
+    div().flex().flex_col().mt(px(m.gap())).children(children)
 }
 
 fn render_quote(blocks: &[Block], theme: &Theme, ctx: &RenderCtx, opts: &RenderOptions) -> gpui::Div {
@@ -2595,6 +2673,8 @@ pub fn live_spec(block: &Block, theme: &Theme, m: &Metrics) -> LiveSpec {
         Block::Code { .. } | Block::RawHtml(_) => mono_box,
         Block::Table { .. } => LiveSpec { font_size: m.table_font(), line_h: 1.5, ..text },
         Block::Paragraph(_) | Block::Rule => text,
+        Block::FootnoteDefinition { .. } => text,
+        Block::Math(_) => mono_box,
     }
 }
 
