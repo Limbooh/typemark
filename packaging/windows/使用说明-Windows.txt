@@ -1,0 +1,22 @@
+typemark v@VERSION@（Windows x64）
+
+【安装】
+运行 typemark-v@VERSION@-windows-x64-setup.exe。默认安装到当前用户目录
+%LOCALAPPDATA%\Programs\typemark，不需要管理员权限。
+卸载：“设置 → 应用 → 安装的应用”，或在安装目录运行 uninstall.exe。
+
+【使用须知】
+1. 不要移动或删除安装目录下的 src\platform\windows\（.hlsl 着色器）：typemark.exe
+   启动时要从 exe 旁边的这个目录读取着色器来初始化渲染。
+2. 需要支持 DirectX 11 的显卡/驱动（系统自带组件，无需另装）；建议 Windows 10 / 11 x64。
+3. “打开文件”对话框在 Windows 上暂不可用。打开文档请用：
+   - 把 .md 文件拖到 typemark 的快捷方式或 typemark.exe 上；
+   - 安装时勾选“关联 Markdown 文件”后，右键 .md 文件 →“打开方式”→ typemark；
+   - 命令行：typemark.exe 文档.md（加 --dark 以深色主题启动）。
+4. 中文输入法在 Windows 上的支持未充分测试。
+5. 配置文件在 %USERPROFILE%\.config\typemark\config.toml，卸载时不会删除。
+6. 安装包未做代码签名：从网上下载后首次运行，Windows SmartScreen 可能提示
+   “Windows 已保护你的电脑”，点“更多信息 → 仍要运行”即可。
+
+这是从 Linux 交叉编译的实验包，遇到问题欢迎反馈：
+https://gitee.com/limbooh/typemark/issues

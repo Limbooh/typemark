@@ -10,11 +10,18 @@ built with Zed's [GPUI](https://gpui.rs) framework.*
 
 `type`(排版) + `mark`(down) —— 排好版的 Markdown。
 
+**[English](README.en.md)**
+
+### 下载 v0.1.0
+
+**[Linux 安装程序（.run）](https://gitee.com/limbooh/typemark/releases/download/v0.1.0/typemark-v0.1.0-linux-x64-setup.run)**
+· [Linux 免安装（.tar.gz）](https://gitee.com/limbooh/typemark/releases/download/v0.1.0/typemark-v0.1.0-linux-x64.tar.gz)
+· **[Windows 安装程序（.exe）](https://gitee.com/limbooh/typemark/releases/download/v0.1.0/typemark-v0.1.0-windows-x64-setup.exe)**
+· [全部版本](https://gitee.com/limbooh/typemark/releases)
+
 </div>
 
----
-
-![typemark 浅色阅读模式](docs/screenshots/light.png)
+<img src="docs/screenshots/demo.gif" alt="typemark 演示：点进段落原地编辑、中文输入法组字、列表自动续写、Mermaid 内置渲染" width="100%">
 
 现有的 Markdown 工具大多在两个方向上妥协：双栏编辑器的"源码 + 预览"两张皮，
 改一处跳一处；全功能套件又背着 Electron 和上百 MB 的运行时。
@@ -62,22 +69,55 @@ typemark 选了第三条路——**默认就是排好版的纸**，想改哪里�
 - **GPU 渲染**：Zed 开源的 GPUI 框架，blade 后端走 Vulkan（Wayland / X11）；
 - **大文档流畅**：正文与目录全部虚拟化，只构建可视区域的元素，内存与流畅度不随文档
   大小增长——0.9MB / 12420 块的文档实测约 88MB 内存、滚动全程持平；
+- **轻与快**：冷启动到首帧实测约 0.25 秒（双显卡机器上自动跳过不可用的 NVIDIA Vulkan
+  驱动，可用时可配置关闭）、空闲内存约 35MB、空闲 CPU 接近 0；
 - **零运行时依赖**：单二进制，Mermaid 不需要 Node，图片解码自带，不做语法高亮也
   不嵌 WebView。
 
 <div align="center">
 
-| Live Preview（深色）                         | 深色阅读模式                       |
-| -------------------------------------------- | ---------------------------------- |
-| ![Live Preview](docs/screenshots/live-preview.png) | ![深色主题](docs/screenshots/dark.png) |
+| 浅色阅读模式                         | 深色阅读模式                       | Live Preview（深色）                 |
+| ------------------------------------ | ---------------------------------- | ------------------------------------ |
+| ![浅色主题](docs/screenshots/light.png) | ![深色主题](docs/screenshots/dark.png) | ![Live Preview](docs/screenshots/live-preview.png) |
 
 </div>
 
 ## 安装
 
-系统要求（Linux）：Wayland 或 X11 会话、Vulkan 驱动、fontconfig 字体
-（正文探测 Noto Sans / Adwaita Sans / DejaVu Sans，等宽探测 JetBrains Mono /
-FiraCode / Noto Sans Mono 等）；Rust 1.85+（edition 2024）。
+### Linux（安装程序）
+
+从 [Releases](https://gitee.com/limbooh/typemark/releases) 下载 `typemark-v<版本>-linux-x64-setup.run`：
+
+```bash
+chmod +x typemark-v0.1.0-linux-x64-setup.run
+./typemark-v0.1.0-linux-x64-setup.run          # 装到 ~/.local，不需要 root
+sudo ./typemark-v0.1.0-linux-x64-setup.run     # 或装到 /usr/local，所有用户可用
+```
+
+安装程序会做这些事：把 `typemark` 放进 PATH（`~/.local/bin` 或 `/usr/local/bin`）；安装桌面入口
+（开始菜单里搜 typemark）和多尺寸图标；把 `.md` / `.markdown` 的默认打开程序设为 typemark；
+系统没有 `text/markdown` 类型定义时补上；刷新桌面缓存。
+
+- 不想改默认打开程序：加 `--no-associate`；卸载：同一条命令加 `--uninstall`；`--help` 看全部选项
+- Ubuntu / Debian、Red Hat 系（RHEL、Rocky、AlmaLinux、Fedora）和 Arch 的差别都由安装程序处理：
+  缺 Vulkan / Wayland / xkbcommon 运行库时给出对应发行版的安装命令（apt / dnf / pacman），
+  有 SELinux 的系统自动恢复文件上下文
+- 系统要求：x86_64，glibc ≥ 2.30（Ubuntu 20.04 / Debian 11 / RHEL 9 及更新版本），Wayland 或 X11
+  会话，Vulkan 驱动（没有独显时装 `mesa-vulkan-drivers` 走软件渲染即可），fontconfig 字体
+- 免安装：下载 `typemark-v<版本>-linux-x64.tar.gz`，解压后直接 `./typemark 文档.md`
+
+安装程序和二进制自检已在 Arch、Ubuntu 22.04、AlmaLinux 9 上实测；图形界面目前只在 Arch（KDE Wayland）上实测。
+
+### Windows
+
+下载 `typemark-v<版本>-windows-x64-setup.exe` 双击安装：按当前用户安装到 `%LOCALAPPDATA%\Programs\typemark`，
+不需要管理员权限；安装时可勾选是否把 `.md` 关联到 typemark。卸载用"设置 → 应用"或开始菜单里的卸载项。
+安装包没有代码签名，SmartScreen 提示"已保护你的电脑"时点"更多信息 → 仍要运行"。
+安装目录里的 `src\platform\windows\` 目录不要删（首次启动时编译着色器要用）。需要 Windows 10 / 11 x64。
+
+### 从源码构建
+
+需要 Rust 1.85+（edition 2024）。
 
 ```bash
 git clone <本仓库> typemark && cd typemark
@@ -88,7 +128,12 @@ install -m 755 target/release/typemark ~/.local/bin/typemark
 仓库自带两份 vendored 依赖（`vendor/gpui`、`vendor/xattr`，与 crates.io 同版本、
 只改少量处，见"[构建细节](#构建细节)"），clone 后无需任何额外步骤。
 
-### 安装为桌面应用（Arch + KDE 实测）
+这样构建出的二进制只能在 glibc 不旧于构建机的系统上运行；要发给别人，用安装脚本打包，
+`TYPEMARK_GLIBC=2.31 bash packaging/linux/build-installer.sh` 会改用 `cargo zigbuild`
+（需要 [zig](https://ziglang.org) 和 `cargo install cargo-zigbuild`），产物在
+`target/release/bundle/`，可在 Ubuntu 20.04 / Debian 11 / RHEL 9 及更新版本上运行。
+
+手动装桌面入口（安装程序就是做这些）：
 
 ```bash
 install -m 644 docs/typemark.desktop ~/.local/share/applications/typemark.desktop
@@ -147,6 +192,10 @@ typemark --selfcheck # 不开窗的纯逻辑自检（解析 + 元素树构建）
 # 附件目录：图片在文档同目录找不到时，依次到这些目录（相对当前文档目录）中查找。
 # 例：Obsidian 的默认附件目录就是 attachments。
 attachments = ["attachments"]
+
+# Vulkan 驱动筛选（仅 Linux）。默认在 NVIDIA 内核驱动没有可用的 DRM 卡时跳过它的
+# Vulkan 初始化（没有设备却要几百毫秒）；设 "all" 加载全部驱动。
+vulkan_icd = "auto"
 ```
 
 图片解析顺序：`文档同目录 → attachments 配置的目录（依次）→ 占位框`。
@@ -207,10 +256,33 @@ GPUI 不内置文本输入控件，typemark 自己实现了光标、选区、增
 发布构建默认开 thin LTO + 单 codegen unit（阅读器每帧都跑热路径，实测能再挤出
 两三成帧耗时）。
 
+## Roadmap
+
+想做但尚未实现的功能，先记下来，不排期，逐步实现。括号里标“已有”的是当前版本
+已经支持的部分。
+
+- **GFM + 脚注 + 任务列表 + 数学公式（KaTeX）+ Mermaid 图表缩放弹框全屏查看**：
+  （GFM 表格、任务列表和 Mermaid 内置渲染已有）待做脚注、数学公式、图表缩放 / 全屏查看；
+- **大纲侧栏、文档内搜索、源码模式切换（`Cmd/Ctrl + /`）**：（目录大纲侧栏已有）
+  待做文档内搜索和源码模式；
+- **图片粘贴自动落盘 + 相对路径改写**：粘贴的图片自动存成文档旁边的文件，
+  并在文档里写入相对路径；
+- **主题系统（明 / 暗 + 自定义 CSS）**：（明 / 暗两套主题已有）待做自定义 CSS；
+- **导出 PDF / HTML / Word**；
+- **多端一致的快捷键与菜单**；
+- **国际化**（中文 / 英文界面）；
+- **对不熟悉 Markdown 语法的用户友好的编辑**：右键菜单和"编辑"菜单里直接插入标题级别、
+  列表、代码块、表格、链接、图片；
+- **图片与 Mermaid 图表放大**：点击弹出可缩放的大图窗口；
+- **设置菜单**：主题、语言、默认模式（预览 / 编辑）等常用选项在界面里改，存进配置文件；
+- **代码块语法高亮**（SQL、Python、Rust、JavaScript 等常用语言）；
+- **自定义主题**：用 CSS 文件定义配色与字体。
+
 ## 已知限制
 
-- 主力支持 Linux（Wayland / X11）；Windows 版为交叉编译的实验包（DirectX 渲染，
-  需把 `src/platform/windows/` 目录放在 exe 旁边供首次启动编译着色器），macOS 未适配；
+- 主力支持 Linux（Wayland / X11）；Windows 版是交叉编译的安装程序（NSIS，按当前用户安装，
+  DirectX 渲染），仍属实验性质：安装目录里的 `src\platform\windows\` 存放着色器源码，首次启动时
+  现场编译，不要删除；macOS 未适配；
 - 预览模式的选区不支持跨段落拖拽（逐段命中是自绘文本元素的边界）；编辑模式的拖动
   选择可以跨块，但进不了表格单元格；
 - 编辑以纯文本方式进行：代码块里回车不自动缩进；图片、分隔线这类没有文字的块点击时
