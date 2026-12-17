@@ -923,11 +923,22 @@ impl Viewer {
 
     /// 光标换位置之后的收尾:下一帧把它滚进视野,IME 候选窗跟着走。
     fn after_caret_move(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.after_caret_move_inner(window, cx, true);
+    }
+
+    /// `reveal = false` 用于鼠标点击：点击处必然可见，不必滚动；若滚动，会按高度表
+    /// （渲染态高度）先滚一次，live 块实测几何的 autoscroll 再修一次，两帧各滚一次
+    /// 造成可见抖动。键盘导航不知道光标在不在线上，仍保留 reveal。
+    fn after_caret_move_inner(&mut self, window: &mut Window, cx: &mut Context<Self>, reveal: bool) {
         self.sync_cell();
         self.clamp_code_cursor();
         self.caret_shown = true;
-        self.reveal_caret.set(true);
-        self.reveal_caret_line(window);
+        if reveal {
+            self.reveal_caret.set(true);
+            self.reveal_caret_line(window);
+        } else {
+            self.reveal_caret.set(false);
+        }
         window.invalidate_character_coordinates();
         cx.notify();
     }
@@ -2105,7 +2116,6 @@ impl Viewer {
 
     /// 设置对话框：主题、默认打开模式。Esc / 关闭按钮关闭。
     fn settings_overlay(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let theme = self.theme.clone();
         let (is_dark, edit_default) = (
             self.theme.name == ThemeName::Dark,
             self.config.default_mode.as_deref() == Some("edit"),
@@ -2509,7 +2519,7 @@ impl Viewer {
             }
         }
         self.selecting = clicks == 1;
-        self.after_caret_move(window, cx);
+        self.after_caret_move_inner(window, cx, false);
     }
 
     /// 按住拖动:把选区扩到鼠标下。
