@@ -93,7 +93,8 @@ actions!(
         OpenFile, ReloadSample, Quit, ZoomIn, ZoomOut, ZoomReset, ToggleTheme, ToggleSidebar,
         CopySelection, CopyAllText, CopyMarkdown, ClearSelection, ToggleEditing, SaveFile, Undo,
         Redo, Cut, Paste, SelectAll, Heading1, Heading2, Heading3, Heading4, Heading5, Heading6,
-        ClearHeading, UnorderedList, OrderedList, TaskList, QuoteBlock, CodeBlock, Table, Link, Image
+        ClearHeading, UnorderedList, OrderedList, TaskList, QuoteBlock, CodeBlock, Table, Link, Image,
+        Settings
     ]
 );
 
@@ -186,11 +187,18 @@ fn main() {
     Application::new().with_assets(FsAssetSource).run(move |cx: &mut App| {
         // 配置文件（不存在则写出默认），附件目录供图片兜底解析
         let config = config::load_or_create();
-        let attachments = std::sync::Arc::new(config.attachments);
+        let attachments = std::sync::Arc::new(config.attachments.clone());
+        // 主题：--dark 命令行优先，其次配置里上次选择；默认模式在 Viewer::new 里应用
         // 启动时从系统字体探测正文/等宽族名，避免硬编码族名在别的机器上 panic
         let installed = cx.text_system().all_font_names();
         let theme = Theme::new(
-            if dark { ThemeName::Dark } else { ThemeName::Light },
+            if dark
+                || (!matches!(config.theme.as_deref(), Some("light")) && config.theme.as_deref() == Some("dark"))
+            {
+                ThemeName::Dark
+            } else {
+                ThemeName::Light
+            },
             pick_font_family(&installed, body_font_candidates()),
             pick_font_family(&installed, mono_font_candidates()),
             pick_optional_family(&installed, emoji_font_candidates()),
@@ -210,6 +218,7 @@ fn main() {
             KeyBinding::new("ctrl-4", Heading4, None),
             KeyBinding::new("ctrl-5", Heading5, None),
             KeyBinding::new("ctrl-6", Heading6, None),
+            KeyBinding::new("ctrl-,", Settings, None),
             KeyBinding::new("ctrl-t", ToggleTheme, None),
             KeyBinding::new("ctrl-b", ToggleSidebar, None),
             KeyBinding::new("ctrl-c", CopySelection, None),
@@ -248,7 +257,7 @@ fn main() {
                         &plain_runs(warm, font(theme.body_font.clone()), gpui::black(), &theme),
                         None,
                     );
-                    cx.new(|cx| Viewer::new(source, label, title_name, theme, base_dir, attachments.clone(), file_path, cx))
+                    cx.new(|cx| Viewer::new(source, label, title_name, theme, base_dir, attachments.clone(), config, file_path, cx))
                 },
             )
             .expect("打开窗口失败");
@@ -336,6 +345,10 @@ struct Viewer {
     zoom_queue: Rc<RefCell<Vec<ZoomRequest>>>,
     /// Mermaid 弹框图渲染中/完成的状态。
     zoom_bitmap: Option<Result<Arc<gpui::RenderImage>, String>>,
+    /// 设置对话框是否打开。
+    show_settings: bool,
+    /// 配置的内存副本：设置界面改动后写回磁盘。
+    config: config::Config,
     show_sidebar: bool,
     focus_handle: FocusHandle,
     /// 侧边栏宽度（可拖拽调整，200–480px）
@@ -417,9 +430,11 @@ impl Viewer {
         theme: Theme,
         base_dir: Option<PathBuf>,
         attachments: Arc<Vec<String>>,
+        config: config::Config,
         file_path: Option<PathBuf>,
         cx: &mut Context<Self>,
     ) -> Self {
+        let start_in_edit = config.default_mode.as_deref() == Some("edit");
         let mut viewer = Self {
             buf: EditorBuf::default(),
             blocks: Arc::new(Vec::new()),
@@ -448,7 +463,9 @@ impl Viewer {
             zoom: None,
             zoom_queue: Rc::new(RefCell::new(Vec::new())),
             zoom_bitmap: None,
+            show_settings: false,
             show_sidebar: true,
+            config,
             focus_handle: cx.focus_handle(),
             sidebar_width: Rc::new(Cell::new(SIDEBAR_WIDTH)),
             sidebar_drag: Rc::new(RefCell::new(None)),
@@ -467,7 +484,7 @@ impl Viewer {
             toc_w: 0.0,
             toc_hdrag: Rc::new(Cell::new(None)),
             table_width: 0.0,
-            edit_mode: false,
+            edit_mode: start_in_edit,
             caret_shown: false,
             reveal_caret: Rc::new(Cell::new(false)),
             caret_rect: Rc::new(Cell::new(None)),
@@ -620,6 +637,11 @@ impl Viewer {
     fn clear_selection(&mut self, _action: &ClearSelection, _window: &mut gpui::Window, cx: &mut Context<Self>) {
         if self.zoom.take().is_some() {
             self.zoom_bitmap = None;
+            cx.notify();
+            return;
+        }
+        if self.show_settings {
+            self.show_settings = false;
             cx.notify();
             return;
         }
@@ -2054,6 +2076,175 @@ impl Viewer {
         .map(|el| el.into_any_element())
     }
 
+    // ---- 设置对话框 ----
+
+    fn open_settings(&mut self, _: &Settings, _window: &mut Window, cx: &mut Context<Self>) {
+        self.show_settings = true;
+        cx.notify();
+    }
+
+    /// 设置里改主题：就地换配色并写回配置。
+    fn set_theme(&mut self, name: ThemeName, cx: &mut Context<Self>) {
+        if self.theme.name != name {
+            self.theme = self.theme.toggled_theme();
+        }
+        self.config.theme = Some(match name {
+            ThemeName::Light => "light".into(),
+            ThemeName::Dark => "dark".into(),
+        });
+        self.config.save();
+        cx.notify();
+    }
+
+    /// 设置里改默认模式：写回配置并立即应用。
+    fn set_default_mode(&mut self, edit: bool, cx: &mut Context<Self>) {
+        self.config.default_mode = Some(if edit { "edit".into() } else { "preview".into() });
+        self.config.save();
+        self.set_edit_mode(edit, cx);
+    }
+
+    /// 设置对话框：主题、默认打开模式。Esc / 关闭按钮关闭。
+    fn settings_overlay(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let theme = self.theme.clone();
+        let (is_dark, edit_default) = (
+            self.theme.name == ThemeName::Dark,
+            self.config.default_mode.as_deref() == Some("edit"),
+        );
+        let seg = |cx: &mut Context<Self>,
+                  id: &'static str,
+                  label: &'static str,
+                  active: bool,
+                  pick: fn(&mut Viewer, &mut Context<Self>)| -> gpui::AnyElement {
+            let theme = self.theme.clone();
+            div()
+                .id(id)
+                .px(px(10.))
+                .py(px(3.))
+                .rounded(px(5.))
+                .text_size(px(12.5))
+                .text_color(if active { theme.sidebar_active_fg } else { theme.chrome_fg })
+                .when(active, |el| el.bg(theme.sidebar_active_bg))
+                .hover(move |style| style.bg(theme.chrome_hover_bg).cursor_pointer())
+                .cursor_pointer()
+                .child(label)
+                .on_click(cx.listener(move |viewer, _event, _window, cx| pick(viewer, cx)))
+                .into_any_element()
+        };
+        div()
+            .id("settings-scrim")
+            .occlude()
+            .absolute()
+            .inset_0()
+            .bg(gpui::black().opacity(0.35))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_click(cx.listener(|viewer, event: &gpui::ClickEvent, _window, cx| {
+                // 点击遮罩空白处关闭（事件落在卡片外层才触发）
+                viewer.show_settings = false;
+                cx.notify();
+                let _ = event;
+            }))
+            .child(
+                div()
+                    .w(px(340.))
+                    .occlude()
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.))
+                    .bg(self.theme.bg)
+                    .border_1()
+                    .border_color(self.theme.border)
+                    .rounded(px(10.))
+                    .shadow_lg()
+                    .p(px(18.))
+                    .child(
+                        div()
+                            .text_size(px(14.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(self.theme.text)
+                            .child("设置"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(self.theme.muted)
+                                    .child("主题"),
+                            )
+                            .child(
+                                div()
+                                    .id("theme-seg")
+                                    .flex()
+                                    .flex_row()
+                                    .gap(px(6.))
+                                    .bg(self.theme.chrome_bg)
+                                    .rounded(px(7.))
+                                    .p(px(3.))
+                                    .child(seg(cx, "set-light", "浅色", !is_dark, |viewer, cx| viewer.set_theme(ThemeName::Light, cx)))
+                                    .child(seg(cx, "set-dark", "深色", is_dark, |viewer, cx| viewer.set_theme(ThemeName::Dark, cx))),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(self.theme.muted)
+                                    .child("打开文档时"),
+                            )
+                            .child(
+                                div()
+                                    .id("mode-seg")
+                                    .flex()
+                                    .flex_row()
+                                    .gap(px(6.))
+                                    .bg(self.theme.chrome_bg)
+                                    .rounded(px(7.))
+                                    .p(px(3.))
+                                    .child(seg(cx, "set-preview", "预览模式", !edit_default, |viewer, cx| viewer.set_default_mode(false, cx)))
+                                    .child(seg(cx, "set-edit", "编辑模式", edit_default, |viewer, cx| viewer.set_default_mode(true, cx))),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(self.theme.muted)
+                                    .child("只影响之后打开的文档；当前窗口用顶栏的预览 / 编辑开关切换。"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .child(
+                                div()
+                                    .id("settings-close")
+                                    .px(px(14.))
+                                    .py(px(5.))
+                                    .rounded(px(6.))
+                                    .text_size(px(12.5))
+                                    .text_color(self.theme.chrome_fg)
+                                    .bg(self.theme.chrome_bg)
+                                    .hover(|style| style.bg(self.theme.chrome_hover_bg).cursor_pointer())
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|viewer, _event, _window, cx| {
+                                        viewer.show_settings = false;
+                                        cx.notify();
+                                    }))
+                                    .child("关闭"),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
     /// 在光标所在行的下面加一个空行(沿用这一行的写法),光标落到新行第 `col` 格。
     fn table_new_row(&mut self, col: usize, window: &mut Window, cx: &mut Context<Self>) {
         let ix = self.block_at(self.buf.cursor);
@@ -2924,6 +3115,7 @@ impl Render for Viewer {
             .on_action(cx.listener(Viewer::insert_table_action))
             .on_action(cx.listener(Viewer::insert_link_action))
             .on_action(cx.listener(Viewer::insert_image_action))
+            .on_action(cx.listener(Viewer::open_settings))
             // 编辑模式的按键:方向键/Home/End/翻页/删除/回车/Tab(处理了就不再当成输入字符)
             .on_key_down(cx.listener(|viewer, event: &KeyDownEvent, window, cx| {
                 if viewer.quit_prompt {
@@ -3160,6 +3352,7 @@ impl Render for Viewer {
                     ),
             )
             // 有未保存的修改却要退出:盖在整个窗口上的确认层
+            .children(self.show_settings.then(|| self.settings_overlay(cx)))
             .children(self.zoom_overlay(cx))
             .children(self.quit_prompt.then(|| self.quit_prompt_overlay(cx)))
     }
@@ -3516,6 +3709,8 @@ impl Viewer {
                 self.menu_item_action(2, "重新载入示例", "", Viewer::reload_sample, Box::new(ReloadSample), cx),
                 sep(),
                 self.menu_item_action(3, "退出", "Ctrl+Q", Viewer::quit_app, Box::new(Quit), cx),
+                sep(),
+                self.menu_item_action(4, "设置...", "Ctrl+,", Viewer::open_settings, Box::new(Settings), cx),
             ],
             MenuKind::View => vec![
                 self.menu_item_action(

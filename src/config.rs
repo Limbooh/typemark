@@ -3,17 +3,20 @@
 //! 首次运行时若配置文件不存在，会写入一份带注释的默认配置，方便用户发现可配置项。
 //! 当前配置项：
 //! - `attachments`：附件目录列表。图片按"文档同目录优先、找不到再依次查附件目录"解析，
-//!   附件目录为相对当前文档目录的路径（Obsidian 默认是 `attachments`）。
+//!   附件目录为相对当前文档目录的路径（Obsidian 默认是 `attachments`）；
+//! - `vulkan_icd`：Linux 上 `"all"` 关闭"自动跳过不可用 NVIDIA 驱动"的行为；
+//! - `theme`：`"light"` / `"dark"`，设置界面选择后写回；
+//! - `default_mode`：`"preview"` / `"edit"`，打开文档时的初始模式。
 
 use std::path::{Path, PathBuf};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 pub const CONFIG_DIR_NAME: &str = "typemark";
 pub const DEFAULT_ATTACHMENTS: &str = "attachments";
 
 /// 应用配置。
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct Config {
     /// 附件目录列表（相对当前文档目录）。图片在文档目录找不到时依次到这些目录里找。
     #[serde(default = "default_attachments")]
@@ -21,17 +24,19 @@ pub struct Config {
     /// Vulkan 驱动筛选（仅 Linux）：`"all"` 关闭"自动跳过不可用 NVIDIA 驱动"的行为。
     #[serde(default)]
     pub vulkan_icd: Option<String>,
+    /// 上次选择的主题："light" / "dark"。设置界面写回。
+    #[serde(default)]
+    pub theme: Option<String>,
+    /// 打开文档时的初始模式："preview" / "edit"。
+    #[serde(default)]
+    pub default_mode: Option<String>,
 }
 
 fn default_attachments() -> Vec<String> {
     vec![DEFAULT_ATTACHMENTS.to_string()]
 }
 
-impl Default for Config {
-    fn default() -> Self {
-        Self { attachments: default_attachments(), vulkan_icd: None }
-    }
-}
+
 
 /// 家目录：Windows 没有 HOME 环境变量，改取 USERPROFILE。
 pub fn home_dir() -> PathBuf {
@@ -64,6 +69,14 @@ pub fn default_config_toml() -> String {
          # 跳过它的 Vulkan 初始化（没有设备却要几百毫秒）；设 \"all\" 加载全部驱动。\n\
          vulkan_icd = \"auto\"\n"
     )
+}
+
+/// 写回配置文件（设置界面的修改落到磁盘）。
+impl Config {
+    pub fn save(&self) {
+        let Ok(text) = toml::to_string_pretty(self) else { return };
+        let _ = std::fs::write(config_path(), text);
+    }
 }
 
 /// 读取配置；文件不存在时写出默认配置文件（失败不影响使用默认值）。
