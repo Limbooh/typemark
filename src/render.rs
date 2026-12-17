@@ -1874,7 +1874,7 @@ fn render_raw_html(source: &str, theme: &Theme, ctx: &RenderCtx, opts: &RenderOp
             opts,
             None,
             None,
-        ))
+            None))
 }
 
 fn render_heading(
@@ -1929,6 +1929,8 @@ fn render_code(
     let m = opts.metrics;
     let selected = opts.selected_block_ix == Some(ix);
     let line_h = m.code_line();
+    let hl = crate::highlight::detect(lang)
+        .map(|lang| crate::highlight::highlight(lang, lines));
     let height = 2.0 * m.code_pad_y() + lines.len().max(1) as f32 * line_h;
 
     // 行按内容定宽(不随容器拉伸),超宽的行才会形成可滚动范围
@@ -2064,7 +2066,7 @@ fn render_code(
                 opts,
                 piece_sel,
                 code_reader,
-            ))
+                hl.as_ref().and_then(|per_line| per_line.get(row)).map(|t| t.as_slice())))
             .into_any_element()
         })
         .collect();
@@ -3048,6 +3050,7 @@ fn live_cell(
 /// 阅读态由 `reader` 接管指针(代码行的拖选),并高亮 `inline_selection`(显示文本字节区间);
 /// 编辑态登记几何信息(点击定位、选区高亮)。代码行、HTML 块用它。
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn source_text(
     id: impl Into<ElementId>,
     block_ix: usize,
@@ -3060,6 +3063,7 @@ fn source_text(
     opts: &RenderOptions,
     inline_selection: Option<Range<usize>>,
     reader: Option<Box<Reader>>,
+    tokens: Option<&[(Range<usize>, crate::highlight::Kind)]>,
 ) -> AnyElement {
     let map = TextMap::Source { base };
     let mut selections = match &opts.edit_selection {
@@ -3069,8 +3073,32 @@ fn source_text(
     if let Some(sel) = inline_selection {
         selections.push(sel);
     }
-    let style = SegStyle { mono: true, color: Some(color), ..base_style() };
-    let runs = build_runs(&text, &[(0..text.len(), style)], theme, color, &selections);
+    let mut spans: Vec<(Range<usize>, SegStyle)> = Vec::new();
+    match tokens {
+        Some(tokens) if !tokens.is_empty() => {
+            // token 覆盖不到的部分保持基础样式；token 按起点排序且互不重叠
+            let mut cursor = 0usize;
+            for (range, kind) in tokens.iter() {
+                let (start, end) = (range.start, range.end);
+                if start > cursor {
+                    spans.push((cursor..start, base_style()));
+                }
+                let hl = match kind {
+                    crate::highlight::Kind::Keyword => theme.code_keyword,
+                    crate::highlight::Kind::String => theme.code_string,
+                    crate::highlight::Kind::Comment => theme.code_comment,
+                    crate::highlight::Kind::Number => theme.code_number,
+                };
+                spans.push((start..end, SegStyle { mono: true, color: Some(hl), ..base_style() }));
+                cursor = cursor.max(end);
+            }
+            if cursor < text.len() {
+                spans.push((cursor..text.len(), base_style()));
+            }
+        }
+        _ => spans.push((0..text.len(), base_style())),
+    }
+    let runs = build_runs(&text, &spans, theme, color, &selections);
     div()
         .text_size(px(font_size))
         .line_height(relative(line_h))

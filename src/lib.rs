@@ -2,6 +2,7 @@
 
 pub mod commands;
 pub mod config;
+pub mod highlight;
 pub mod image;
 pub mod markdown;
 pub mod mermaid;
