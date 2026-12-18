@@ -4,7 +4,7 @@
 
 **A GPU-rendered Markdown reader with Live Preview in-place editing.**
 
-*Typemark is a GPU-rendered Markdown reader & editor for Linux — Typora-style
+*Typemark is a GPU-rendered Markdown reader & editor for Linux and Windows— Typora-style
 typography for reading, Obsidian-style in-place editing for writing —
 built with Zed's [GPUI](https://gpui.rs) framework.*
 
@@ -88,7 +88,8 @@ A single binary, a native window, rendered directly on the GPU.
   triple-click a block; incremental undo with consecutive typing merged into one
   step; unsaved documents get an italic file name with an asterisk (and a `*` prefix
   in the title bar); Ctrl+Q / closing the window asks whether to save first
-  (save & quit / discard / cancel; a failed save shows the reason and can be retried).
+  (save & quit / discard / cancel; a failed save shows the reason and can be retried);
+  Open and Save As use the platform's native file dialogs.
 
 **Under the hood**
 
@@ -241,14 +242,16 @@ typemark --selfcheck # headless logic self-check (parsing + element tree)
 - Tables never turn into source as a whole in edit mode — only the cell under the
   caret; a cell missing from a short row can be filled in by clicking into it and
   typing;
-- `Ctrl+S` writes back to the file; on exit (`Ctrl+Q`, the menu, the window close
-  button) unsaved changes are confirmed first.
+- `Ctrl+S` writes back to the file and `Ctrl+Shift+S` saves elsewhere (a document that
+  has no file yet asks where to save on the first save); on exit (`Ctrl+Q`, the menu, the
+  window close button) unsaved changes are confirmed first.
 
 ### Shortcuts
 
 | Shortcut                     | Action                              |
 | ---------------------------- | ----------------------------------- |
 | `Ctrl+O` / `Ctrl+S`          | Open / Save                         |
+| `Ctrl+Shift+S`               | Save As                             |
 | `Ctrl+E`                     | Toggle preview ↔ edit mode          |
 | `Ctrl+Z` / `Ctrl+Shift+Z` / `Ctrl+Y` | Undo / Redo               |
 | `Ctrl+X` / `C` / `V` / `A`   | Cut / Copy / Paste / Select all (edit mode) |
@@ -342,10 +345,9 @@ Checkboxes mark what the current version already supports.
 - [x] **GFM**: tables, task lists, strikethrough;
 - [x] **Built-in Mermaid rendering** (pure Rust, 23 diagram types);
 - [x] **Footnotes**: dimmed inline references, definitions merged into a section at the end;
-- [ ] **Math typesetting** (KaTeX): formulas are currently shown verbatim in monospace;
+- [ ] **LaTeX math typesetting** (typeset by typst): formulas are currently shown verbatim in monospace;
 - [x] **Outline sidebar**;
 - [ ] **In-document search**;
-- [ ] **Source-mode toggle** (`Ctrl + /`);
 - [ ] **Paste images to disk with relative paths**: pasted images are saved next to the
   document and referenced with a relative path;
 - [x] **Light / dark themes**;
@@ -387,8 +389,9 @@ support, …) are listed under [Known limitations](#known-limitations).
   their first frame; remote images are not downloaded and show a notice; code-block
   syntax highlighting covers common languages (SQL / Rust / C / Python / JS / JSON /
   Bash / TOML) and other languages render in a single colour;
-- The file dialogs rely on `kdialog` or `zenity` (KDE ships kdialog by default); with
-  neither installed, "Open…" does nothing;
+- File dialogs use the platform's native dialogs: the system dialog on Windows, and
+  xdg-desktop-portal on Linux (every mainstream desktop ships it), falling back to
+  `kdialog` or `zenity`; with none of them, "Open…" does nothing;
 - `[[note]]` wiki links don't navigate yet (`![[image.png]]` embeds work).
 
 ## Related projects

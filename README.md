@@ -4,7 +4,7 @@
 
 **用 GPU 渲染的 Markdown 编辑器与阅读器，带 Live Preview 原地编辑。**
 
-*Typemark is a GPU-rendered Markdown reader & editor for Linux — Typora-style
+*Typemark is a GPU-rendered Markdown reader & editor for Linux and Windows — Typora-style
 typography for reading, Obsidian-style in-place editing for writing —
 built with Zed's [GPUI](https://gpui.rs) framework.*
 
@@ -68,7 +68,8 @@ typemark 选了第三条路——**默认就是排好版的纸**，想改哪里�
   （Wayland 原生 text-input 协议）；
 - **细节**：拖选跨块、双击选词、三击选块，增量撤销（连打合并为一步）、
   未保存时文件名斜体带星号（标题栏加 `*` 前缀），Ctrl+Q / 关闭窗口先弹
-  保存确认（保存并退出 / 不保存 / 取消，保存失败会显示原因并可重试）。
+  保存确认（保存并退出 / 不保存 / 取消，保存失败会显示原因并可重试）；打开、另存为
+  走系统原生的文件对话框。
 
 **底层**
 
@@ -190,14 +191,15 @@ typemark --selfcheck # 不开窗的纯逻辑自检（解析 + 元素树构建）
   光标，光标所在块显示源码、其余保持渲染；没落光标时打字不生效，先点一下正文；
 - 表格在编辑模式下不整块变源码，只动光标所在格；一行里比表头少写的格子点进去直接
   打字即可补齐；
-- 保存用 `Ctrl+S` 写回原文件；退出（`Ctrl+Q`、菜单、窗口关闭按钮）时有未保存修改会
-  先确认。
+- 保存用 `Ctrl+S` 写回原文件，`Ctrl+Shift+S` 另存为（还没有路径的文档，保存时会先问存在哪）；
+  退出（`Ctrl+Q`、菜单、窗口关闭按钮）时有未保存修改会先确认。
 
 ### 快捷键
 
 | 快捷键                     | 功能                              |
 | -------------------------- | --------------------------------- |
 | `Ctrl+O` / `Ctrl+S`        | 打开 / 保存                       |
+| `Ctrl+Shift+S`             | 另存为                            |
 | `Ctrl+E`                   | 预览 ↔ 编辑模式                   |
 | `Ctrl+Z` / `Ctrl+Shift+Z` / `Ctrl+Y` | 撤销 / 重做             |
 | `Ctrl+X` / `C` / `V` / `A` | 剪切 / 复制 / 粘贴 / 全选（编辑模式） |
@@ -280,10 +282,9 @@ GPUI 不内置文本输入控件，typemark 自己实现了光标、选区、增
 - [x] **GFM**：表格、任务列表、删除线；
 - [x] **Mermaid 内置渲染**（纯 Rust，23 种图）；
 - [x] **脚注**：行内引用淡显，定义合并成文末汇总区；
-- [ ] **数学公式排版**（KaTeX）：目前公式按等宽原样显示；
+- [ ] **LaTeX 公式排版**（typst 排版）：目前公式按等宽原样显示；
 - [x] **目录大纲侧边栏**；
 - [ ] **文档内搜索**；
-- [ ] **源码模式切换**（`Ctrl + /`）；
 - [ ] **图片粘贴自动落盘 + 相对路径改写**：粘贴的图片自动存成文档旁边的文件，
   并在文档里写入相对路径；
 - [x] **明 / 暗两套主题**；
@@ -317,7 +318,8 @@ GPUI 不内置文本输入控件，typemark 自己实现了光标、选区、增
 - 正文里的图片独占一行，不与文字混排；动图只显示第一帧；网络图片不下载，显示说明框；
   代码块语法高亮只覆盖常用语言（SQL / Rust / C / Python / JS / JSON / Bash / TOML），
   其余语言单色显示；
-- 文件对话框依赖 kdialog 或 zenity（KDE 默认带 kdialog），都没有时"打开…"无反应；
+- 文件对话框走系统原生接口：Windows 是系统对话框，Linux 需要 xdg-desktop-portal（主流桌面都带），
+  没有时退回 kdialog 或 zenity；两者都没有的话"打开…"没有反应；
 - `[[笔记]]` 双链暂不支持跳转（`![[图片.png]]` 嵌入已支持）。
 
 ## 相关项目

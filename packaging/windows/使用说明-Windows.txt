@@ -7,7 +7,8 @@ typemark v@VERSION@（Windows x64）
 
 【使用须知】
 2. 需要支持 DirectX 11 的显卡/驱动（系统自带组件，无需另装）；建议 Windows 10 / 11 x64。
-3. “打开文件”对话框在 Windows 上暂不可用。打开文档请用：
+3. “打开文件”“另存为”用的是 Windows 自带的文件对话框（Ctrl+O / Ctrl+S / Ctrl+Shift+S）。
+   也可以用下面这些方式打开文档：
    - 把 .md 文件拖到 typemark 的快捷方式或 typemark.exe 上；
    - 安装时勾选“关联 Markdown 文件”后，右键 .md 文件 →“打开方式”→ typemark；
    - 命令行：typemark.exe 文档.md（加 --dark 以深色主题启动）。

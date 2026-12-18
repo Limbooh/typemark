@@ -12,6 +12,7 @@
 //! - 选区/复制：双击行内代码选中代码段、双击文本选中整段，Ctrl+C 复制（ClipboardItem）；
 //! - 主题：浅色/深色两套配色（theme.rs），视图菜单切换；字号缩放由 theme.font_scale 驱动。
 //! - 运行：`cargo run -- [某个.md]`（无参数用内置示例）；`--selfcheck` 不开窗做纯逻辑自检。
+//! - 打开 / 另存为走平台原生文件对话框（dialog.rs），Linux 没有桌面门户时退回 kdialog / zenity。
 //!
 //! 系统要求（Linux）：Wayland 或 X11 会话 + Vulkan 驱动（blade 渲染）+ fontconfig 字体。
 
@@ -26,6 +27,7 @@ use std::sync::Arc;
 
 use typemark::commands;
 use typemark::config;
+use typemark::dialog::{self, Pick};
 use typemark::editor::{
     byte_at_utf16, fence_pair_to_erase, line_col_at_byte, line_range, line_start, next_char_boundary,
     next_word_boundary, backspace_kind, delete_kind, newline_kind, prev_char_boundary, prev_word_boundary, utf16_len,
@@ -142,7 +144,7 @@ actions!(
     typemark,
     [
         OpenFile, ReloadSample, Quit, ZoomIn, ZoomOut, ZoomReset, ToggleTheme, ToggleSidebar,
-        CopySelection, CopyAllText, CopyMarkdown, ClearSelection, ToggleEditing, SaveFile, Undo,
+        CopySelection, CopyAllText, CopyMarkdown, ClearSelection, ToggleEditing, SaveFile, SaveFileAs, Undo,
         Redo, Cut, Paste, SelectAll, Heading1, Heading2, Heading3, Heading4, Heading5, Heading6,
         ClearHeading, UnorderedList, OrderedList, TaskList, QuoteBlock, CodeBlock, Table, Link, Image,
         Settings
@@ -278,6 +280,7 @@ fn main() {
             KeyBinding::new("escape", ClearSelection, None),
             KeyBinding::new("ctrl-e", ToggleEditing, None),
             KeyBinding::new("ctrl-s", SaveFile, None),
+            KeyBinding::new("ctrl-shift-s", SaveFileAs, None),
             KeyBinding::new("ctrl-z", Undo, None),
             KeyBinding::new("ctrl-shift-z", Redo, None),
             KeyBinding::new("ctrl-y", Redo, None),
@@ -317,6 +320,15 @@ fn main() {
             viewer.update(cx, |viewer, cx| viewer.sync_title(window));
             window.set_app_id("typemark");
             window.focus(&focus_handle, cx);
+            #[cfg(debug_assertions)]
+            if let Some(action) = debug_startup_action() {
+                window
+                    .spawn(cx, async move |cx| {
+                        cx.background_executor().timer(std::time::Duration::from_millis(1500)).await;
+                        let _ = cx.update(|window, cx| window.dispatch_action(action, cx));
+                    })
+                    .detach();
+            }
             let entity = viewer.downgrade();
             window.on_window_should_close(cx, move |_window, cx| {
                 entity.update(cx, |viewer, cx| viewer.confirm_before_close(cx)).unwrap_or(true)
@@ -336,6 +348,17 @@ enum MenuKind {
     Edit,
     /// 右键弹出的插入菜单（在光标位置弹开）。
     Context,
+}
+
+/// 开发自检:调试构建下设 `TYPEMARK_DEBUG_ACTION=open|save-as`,启动一秒半后自动派发一次该动作,
+/// 用来手工检查原生文件对话框。发布构建里没有这段。
+#[cfg(debug_assertions)]
+fn debug_startup_action() -> Option<Box<dyn gpui::Action>> {
+    match std::env::var("TYPEMARK_DEBUG_ACTION").as_deref() {
+        Ok("open") => Some(Box::new(OpenFile)),
+        Ok("save-as") => Some(Box::new(SaveFileAs)),
+        _ => None,
+    }
 }
 
 /// 放大弹框的内容。
@@ -476,6 +499,8 @@ struct Viewer {
     save_error: Option<String>,
     /// 有未保存的修改却要退出:正在窗口里询问(保存并退出 / 不保存 / 取消)。
     quit_prompt: bool,
+    /// "保存并退出"要等另存为对话框回来:保存成功才退,取消或失败就留在确认层里。
+    quit_after_save: bool,
 }
 
 impl Viewer {
@@ -560,6 +585,7 @@ impl Viewer {
             dirty: false,
             save_error: None,
             quit_prompt: false,
+            quit_after_save: false,
         };
         viewer.load_source(source, cx);
         viewer
@@ -801,14 +827,12 @@ impl Viewer {
     }
 
     fn save_and_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.quit_after_save = true;
         self.save_file(&SaveFile, window, cx);
-        // 保存成功(dirty 已清)才退出;失败或另存为被取消时留在确认层里,原因已在层里显示
-        if !self.dirty {
-            cx.quit();
-        } else {
-            self.quit_prompt = true;
-            cx.notify();
-        }
+        // 已有路径时上面已经写盘:成功就退了,失败回到确认层。还挂着说明在等另存为对话框,
+        // 留在确认层里,等对话框回来再定。
+        self.quit_prompt = true;
+        cx.notify();
     }
 
     fn quit_discard(&mut self, _event: &gpui::ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
@@ -829,12 +853,32 @@ impl Viewer {
         cx.notify();
     }
 
+    /// 打开文档:弹平台原生对话框(Windows 系统对话框 / Linux 桌面门户),
+    /// 不可用时退回 kdialog / zenity(阻塞调用,放后台执行器)。
     fn open_file_dialog(&mut self, _action: &OpenFile, _window: &mut gpui::Window, cx: &mut Context<Self>) {
-        // kdialog/zenity 是独立进程窗口，阻塞调用期间本窗口暂不重绘但对话框本身完全可用；
-        // 异步方案需要 gpui 的 AsyncApp 闭包推断，这里选择最简单可靠的做法
-        if let Some(path) = pick_markdown_file() {
-            self.open_path(&path, cx);
-        }
+        let receiver = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: None,
+        });
+        let fallback_dir = self.file_path.as_ref().and_then(|p| p.parent()).map(|p| p.to_path_buf());
+        cx.spawn_in(_window, async move |viewer, cx| {
+            let picked = match dialog::from_open(receiver.await.unwrap_or_else(|_| Err(anyhow::anyhow!("对话框已关闭")))) {
+                Pick::File(path) => Some(path),
+                Pick::Unavailable => {
+                    cx.background_executor()
+                        .spawn(async move { dialog::open_with_desktop_tools(fallback_dir.as_deref()) })
+                        .await
+                }
+                Pick::Cancelled => None,
+            };
+            if let Some(path) = picked {
+                viewer.update(cx, |viewer, cx| viewer.open_path(&path, cx))?;
+            }
+            anyhow::Ok(())
+        })
+        .detach();
     }
 
     fn open_path(&mut self, path: &PathBuf, cx: &mut Context<Self>) {
@@ -1233,18 +1277,58 @@ impl Viewer {
         cx.notify();
     }
 
-    fn save_file(&mut self, _action: &SaveFile, _window: &mut Window, cx: &mut Context<Self>) {
-        let path = match self.file_path.clone() {
-            Some(path) => path,
-            None => {
-                let Some(path) = pick_save_file() else { return };
-                self.file_path = Some(path.clone());
-                path
-            }
-        };
-        match std::fs::write(&path, self.buf.text.as_bytes()) {
+    /// 保存:已有路径直接写盘,还没有路径(或想换个名字)走另存为。
+    fn save_file(&mut self, _action: &SaveFile, window: &mut Window, cx: &mut Context<Self>) {
+        match self.file_path.clone() {
+            Some(path) => self.write_to(&path, cx),
+            None => self.save_as(window, cx),
+        }
+    }
+
+    fn save_file_as(&mut self, _action: &SaveFileAs, window: &mut Window, cx: &mut Context<Self>) {
+        self.save_as(window, cx);
+    }
+
+    /// 另存为:弹平台原生对话框(从当前文档所在目录起,预填当前文件名),
+    /// 不可用时退回 kdialog / zenity(阻塞调用,放后台执行器)。
+    fn save_as(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let directory = dialog::start_directory(self.file_path.as_deref());
+        let name = self.title_name.clone();
+        let receiver = cx.prompt_for_new_path(&directory, Some(&name));
+        cx.spawn_in(window, async move |viewer, cx| {
+            let picked = match dialog::from_save(receiver.await.unwrap_or_else(|_| Err(anyhow::anyhow!("对话框已关闭")))) {
+                Pick::File(path) => Some(path),
+                Pick::Unavailable => {
+                    cx.background_executor()
+                        .spawn(async move { dialog::save_with_desktop_tools(Some(&directory), Some(&name)) })
+                        .await
+                }
+                Pick::Cancelled => None,
+            };
+            viewer.update(cx, |viewer, cx| match picked.map(dialog::with_markdown_ext) {
+                // 路径先记下:写盘失败时"重试保存"直接写同一个文件,不用再选一次
+                Some(path) => {
+                    viewer.file_path = Some(path.clone());
+                    viewer.write_to(&path, cx)
+                }
+                None => viewer.save_cancelled(cx),
+            })?;
+            anyhow::Ok(())
+        })
+        .detach();
+    }
+
+    /// 另存为被取消:"保存并退出"不退了,留在原处(退出确认层还开着)。
+    fn save_cancelled(&mut self, cx: &mut Context<Self>) {
+        self.quit_after_save = false;
+        cx.notify();
+    }
+
+    /// 把当前文本写到 `path`:成功就更新标题 / 目录 / 未保存标记,失败把原因留给退出确认层。
+    fn write_to(&mut self, path: &Path, cx: &mut Context<Self>) {
+        match std::fs::write(path, self.buf.text.as_bytes()) {
             Ok(()) => {
-                self.title_name = file_name_of(&path);
+                self.title_name = file_name_of(path);
                 self.source_label = self.title_name.clone().into();
                 self.base_dir = path.parent().map(|p| p.to_path_buf());
                 self.saved_hash = Some(text_hash(&self.buf.text));
@@ -1260,7 +1344,21 @@ impl Viewer {
                 self.save_error = Some(message);
             }
         }
+        self.after_save_attempt(cx);
         cx.notify();
+    }
+
+    /// "保存并退出"落到的点:保存成功(未保存标记已清)才退,失败留在确认层里重试。
+    fn after_save_attempt(&mut self, cx: &mut Context<Self>) {
+        if !self.quit_after_save {
+            return;
+        }
+        self.quit_after_save = false;
+        if !self.dirty {
+            cx.quit();
+        } else {
+            self.quit_prompt = true;
+        }
     }
 
     /// 窗口标题只在文件名或未保存状态变了的时候才重新设置(每帧都设会让 Wayland 每帧发一次请求)。
@@ -3012,25 +3110,6 @@ impl EntityInputHandler for Viewer {
     }
 }
 
-/// 另存为对话框(kdialog/zenity)。
-fn pick_save_file() -> Option<PathBuf> {
-    for (program, args) in [
-        ("kdialog", vec!["--getsavefilename", ".", "*.md *.markdown *.txt"]),
-        ("zenity", vec!["--save", "--file-selection"]),
-    ] {
-        let Ok(output) = std::process::Command::new(program).args(&args).output() else {
-            continue;
-        };
-        if output.status.success() {
-            let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            if !path.is_empty() {
-                return Some(PathBuf::from(path));
-            }
-        }
-    }
-    None
-}
-
 /// 渲染单条目录条目（虚拟化目录列表的条目构建）。
 fn render_toc_entry(
     item_ix: usize,
@@ -3087,25 +3166,6 @@ fn render_toc_entry(
             theme,
         ))
         .into_any_element()
-}
-
-/// 文件选择对话框：优先 KDE 的 kdialog，退回通用的 zenity；都没有则返回 None。
-fn pick_markdown_file() -> Option<PathBuf> {
-    for (program, args) in [
-        ("kdialog", vec!["--getopenfilename", ".", "*.md *.markdown *.txt"]),
-        ("zenity", vec!["--file-selection"]),
-    ] {
-        let Ok(output) = std::process::Command::new(program).args(&args).output() else {
-            continue;
-        };
-        if output.status.success() {
-            let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            if !path.is_empty() {
-                return Some(PathBuf::from(path));
-            }
-        }
-    }
-    None
 }
 
 impl Render for Viewer {
@@ -3218,6 +3278,7 @@ impl Render for Viewer {
             .on_action(cx.listener(Viewer::zoom_reset))
             .on_action(cx.listener(Viewer::toggle_editing))
             .on_action(cx.listener(Viewer::save_file))
+            .on_action(cx.listener(Viewer::save_file_as))
             .on_action(cx.listener(Viewer::undo))
             .on_action(cx.listener(Viewer::redo))
             .on_action(cx.listener(Viewer::cut))
@@ -3887,11 +3948,12 @@ impl Viewer {
         match menu {
             MenuKind::File => vec![
                 self.menu_item_action(1, "打开...", "Ctrl+O", Viewer::open_file_dialog, Box::new(OpenFile), cx),
-                self.menu_item_action(2, "重新载入示例", "", Viewer::reload_sample, Box::new(ReloadSample), cx),
+                self.menu_item_action(2, "另存为...", "Ctrl+Shift+S", Viewer::save_file_as, Box::new(SaveFileAs), cx),
+                self.menu_item_action(3, "重新载入示例", "", Viewer::reload_sample, Box::new(ReloadSample), cx),
                 sep(),
-                self.menu_item_action(3, "退出", "Ctrl+Q", Viewer::quit_app, Box::new(Quit), cx),
+                self.menu_item_action(4, "退出", "Ctrl+Q", Viewer::quit_app, Box::new(Quit), cx),
                 sep(),
-                self.menu_item_action(4, "设置...", "Ctrl+,", Viewer::open_settings, Box::new(Settings), cx),
+                self.menu_item_action(5, "设置...", "Ctrl+,", Viewer::open_settings, Box::new(Settings), cx),
             ],
             MenuKind::View => vec![
                 self.menu_item_action(
@@ -4418,5 +4480,132 @@ mod tests {
             let (before, pressed) = press_last_block(cx, src, caret).await;
             assert_eq!(pressed, before, "按下鼠标时版面不能变(光标在字节 {caret})");
         }
+    }
+
+    /// 光标落到文首后敲一段字(走真实的输入通路,未保存标记会置上)。
+    fn type_at_caret(viewer: &mut Viewer, window: &mut Window, cx: &mut Context<Viewer>, text: &str) {
+        viewer.buf.set_cursor(0, false);
+        viewer.after_caret_move(window, cx);
+        viewer.replace_text_in_range(None, text, window, cx);
+    }
+
+    fn scratch_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("typemark-test-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn viewer_for_dialog_test<'a>(
+        cx: &'a mut TestAppContext,
+        source: &str,
+        file_path: Option<PathBuf>,
+    ) -> (gpui::Entity<Viewer>, &'a mut VisualTestContext) {
+        let theme = Theme::new(ThemeName::Light, "Noto Sans".into(), "DejaVu Sans Mono".into(), None);
+        let config = config::Config { default_mode: Some("edit".into()), ..Default::default() };
+        let name = file_path.as_ref().map_or_else(|| "t.md".into(), |p| file_name_of(p));
+        let label = name.clone();
+        let base_dir = file_path.as_ref().and_then(|p| p.parent()).map(|p| p.to_path_buf());
+        cx.add_window_view(|_window, cx| {
+            Viewer::new(source.into(), name, label, theme, base_dir, Arc::new(Vec::new()), config, file_path, cx)
+        })
+    }
+
+    /// "打开"走平台原生对话框:应答回来后载入选中的文件。
+    #[gpui::test]
+    async fn opening_goes_through_the_native_dialog(cx: &mut TestAppContext) {
+        let path = scratch_dir("open").join("opened.md");
+        std::fs::write(&path, "# 从对话框打开\n").unwrap();
+        let (viewer, cx) = viewer_for_dialog_test(cx, "示例", None);
+        cx.update(|window, cx| viewer.update(cx, |v, cx| v.open_file_dialog(&OpenFile, window, cx)));
+        assert!(cx.did_prompt_for_paths(), "先弹原生对话框");
+        cx.simulate_path_prompt_response(|_| Some(vec![path.clone()]));
+        cx.run_until_parked();
+        viewer.read_with(cx, |v, _| {
+            assert_eq!(v.buf.text, "# 从对话框打开\n");
+            assert_eq!(v.file_path, Some(path.clone()));
+            assert_eq!(v.title_name, "opened.md");
+            assert_eq!(v.base_dir, path.parent().map(|p| p.to_path_buf()));
+        });
+    }
+
+    /// 取消"打开"对话框:什么都不变。
+    #[gpui::test]
+    async fn cancelling_open_keeps_the_document(cx: &mut TestAppContext) {
+        let (viewer, cx) = viewer_for_dialog_test(cx, "原文", None);
+        cx.update(|window, cx| viewer.update(cx, |v, cx| v.open_file_dialog(&OpenFile, window, cx)));
+        cx.simulate_path_prompt_response(|_| None);
+        cx.run_until_parked();
+        viewer.read_with(cx, |v, _| {
+            assert_eq!(v.buf.text, "原文");
+            assert!(v.file_path.is_none());
+        });
+    }
+
+    /// 还没有路径的文档按保存:弹原生"另存为",选定后写盘并记住新路径;没写扩展名会补上 .md。
+    #[gpui::test]
+    async fn saving_without_a_path_asks_where(cx: &mut TestAppContext) {
+        let dir = scratch_dir("save");
+        let target = dir.join("notes");
+        let (viewer, cx) = viewer_for_dialog_test(cx, "改过的内容", None);
+        cx.update(|window, cx| {
+            viewer.update(cx, |v, cx| {
+                type_at_caret(v, window, cx, "新");
+                v.save_file(&SaveFile, window, cx)
+            })
+        });
+        cx.simulate_new_path_selection(|directory| {
+            assert_eq!(directory, config::home_dir(), "没有路径时从家目录起");
+            Some(target.clone())
+        });
+        cx.run_until_parked();
+        let written = target.with_extension("md");
+        assert_eq!(std::fs::read_to_string(&written).unwrap(), "新改过的内容");
+        viewer.read_with(cx, |v, _| {
+            assert_eq!(v.file_path, Some(written.clone()));
+            assert_eq!(v.title_name, "notes.md");
+            assert!(!v.dirty, "保存成功后不再算未保存");
+        });
+    }
+
+    /// "另存为"换成新名字:旧文件不动,之后 Ctrl+S 写的是新文件。
+    #[gpui::test]
+    async fn save_as_switches_to_the_new_file(cx: &mut TestAppContext) {
+        let dir = scratch_dir("save-as");
+        let first = dir.join("first.md");
+        std::fs::write(&first, "第一版").unwrap();
+        let second = dir.join("second.md");
+        let (viewer, cx) = viewer_for_dialog_test(cx, "第一版", Some(first.clone()));
+        cx.update(|window, cx| viewer.update(cx, |v, cx| v.save_file_as(&SaveFileAs, window, cx)));
+        cx.simulate_new_path_selection(|directory| {
+            assert_eq!(directory, dir, "从当前文档所在目录起");
+            Some(second.clone())
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| viewer.update(cx, |v, cx| type_at_caret(v, window, cx, "二")));
+        cx.update(|window, cx| viewer.update(cx, |v, cx| v.save_file(&SaveFile, window, cx)));
+        cx.run_until_parked();
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "第一版", "旧文件不被改写");
+        assert_eq!(std::fs::read_to_string(&second).unwrap(), "二第一版", "之后的保存写新文件");
+    }
+
+    /// 取消"另存为":不写盘,文档保持未保存。
+    #[gpui::test]
+    async fn cancelling_save_as_writes_nothing(cx: &mut TestAppContext) {
+        let dir = scratch_dir("save-cancel");
+        let (viewer, cx) = viewer_for_dialog_test(cx, "内容", None);
+        cx.update(|window, cx| {
+            viewer.update(cx, |v, cx| {
+                type_at_caret(v, window, cx, "新");
+                v.save_file_as(&SaveFileAs, window, cx)
+            })
+        });
+        cx.simulate_new_path_selection(|_| None);
+        cx.run_until_parked();
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        viewer.read_with(cx, |v, _| {
+            assert!(v.file_path.is_none());
+            assert!(v.dirty);
+        });
     }
 }
