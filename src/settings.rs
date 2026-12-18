@@ -111,6 +111,20 @@ impl Viewer {
             },
         );
 
+        let math_field = SettingField::dropdown(
+            vec![("typeset".into(), "排版效果".into()), ("linear".into(), "线性文本".into())],
+            {
+                let v = viewer.clone();
+                move |cx: &App| if v.read(cx).config.math_linear() { "linear".into() } else { "typeset".into() }
+            },
+            {
+                let v = viewer.clone();
+                move |value: SharedString, cx: &mut App| {
+                    let _ = v.update(cx, |viewer, cx| viewer.set_math_display(value == "linear", cx));
+                }
+            },
+        );
+
         let attachments_field = SettingField::input(
             {
                 let v = viewer.clone();
@@ -182,6 +196,12 @@ impl Viewer {
                         .id("attachments-dir")
                         .keywords(["图片", "附件", "粘贴", "image", "attachment"])
                         .description("粘贴、拖进来的图片存到这里(相对当前文档目录,也可以写绝对路径)。留空则用配置文件里 attachments 的第一项。"),
+                )
+                .item(
+                    SettingItem::new("公式显示", math_field)
+                        .id("math-display")
+                        .keywords(["公式", "数学", "排版", "math", "latex", "formula"])
+                        .description("排版效果：公式按数学排版显示。线性文本：公式显示成一行可读的文字，例如 (a+b)/2、∑_(i=1)^n i。"),
                 ),
             ),
             SettingPage::new("关于").default_open(true).groups([

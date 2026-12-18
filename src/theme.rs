@@ -56,6 +56,8 @@ pub struct Theme {
     pub search_match_bg: Hsla,
     pub search_current_bg: Hsla,
     pub image_fg: Hsla,
+    /// 排版失败的公式下面那行错误提示。
+    pub math_error: Hsla,
     pub quote_fg: Hsla,
     pub quote_border: Hsla,
 
@@ -117,6 +119,7 @@ impl Theme {
             search_match_bg: hsla(0.14, 0.9, 0.55, 0.38),
             search_current_bg: hsla(0.07, 0.95, 0.5, 0.55),
             image_fg: hsla(0.36, 0.10, 0.51, 1.0),
+            math_error: hsla(0.02, 0.72, 0.42, 1.0),
             quote_fg: rgb(0x656D76),
             quote_border: rgb(0xD8DEE4),
             chrome_bg: rgb(0xF6F8FA),
@@ -156,6 +159,7 @@ impl Theme {
             search_match_bg: hsla(0.125, 0.85, 0.55, 0.42),
             search_current_bg: hsla(0.06, 0.95, 0.58, 0.62),
             image_fg: rgb(0x8B949E),
+            math_error: hsla(0.03, 0.8, 0.64, 1.0),
             quote_fg: rgb(0x8B949E),
             quote_border: rgb(0x3D444D),
             chrome_bg: rgb(0x010409),

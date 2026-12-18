@@ -27,6 +27,19 @@ gpui-component = "=1.0.0"
 gpui-kit-assets = "=1.0.0"
 # 附件文件名里的本地时间戳;组件库已经带进了同一个版本,不新增依赖包
 jiff = "0.2"
+
+# 数学公式排版:typst 引擎 + mitex(LaTeX → Typst 的语法转换)。typst 0.15 没有可裁剪的 feature,
+# 整个标准库都会链进来,二进制因此大了约 30 MB
+typst = "0.15.1"
+mitex = "0.2.4"
+# 读字体里的字形轮廓(算公式的实际高度),与 typst 用同一个版本
+ttf-parser = "0.25.1"
+# typst::compile 产出的分页文档类型在这个 crate 里(版本随 typst)
+typst-layout = "0.15.1"
+# LaTeX → MathML:公式复制成线性文本、导出 Word / HTML 时的文字侧中间表示
+latex2mathml = "0.2.3"
+# 读 latex2mathml 给出的 MathML(把公式转成可复制的线性文本)
+roxmltree = "0.21"
 # blade（gpui 的渲染后端）会把 codespan-reporting 的 termcolor 特性 workspace 级统一打开，
 [profile.release]
 lto = "thin"

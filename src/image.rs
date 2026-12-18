@@ -220,7 +220,7 @@ fn probe_bytes(b: &[u8]) -> Option<(u32, u32)> {
         let h = i32::from_le_bytes(b.get(22..26)?.try_into().ok()?);
         return Some((w, h.unsigned_abs()));
     }
-    if b.starts_with(b"RIFF") && b.get(8..12) == Some(b"WEBP") {
+    if b.starts_with(b"RIFF") && b.get(8..12) == Some(&b"WEBP"[..]) {
         // 只认第一种分块：简单格式的 VP8/VP8L，或扩展格式的 VP8X 画布尺寸
         return match b.get(12..16)? {
             b"VP8 " if b.get(23..26)? == [0x9d, 0x01, 0x2a] => {

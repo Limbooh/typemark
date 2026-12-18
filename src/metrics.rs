@@ -91,6 +91,19 @@ impl Metrics {
         self.em(0.375)
     }
 
+    /// 排版失败的公式:源码下面那行错误提示的字号 / 行高,以及它与源码的间距。
+    pub fn math_error_font(&self) -> f32 {
+        self.em(0.8125)
+    }
+
+    pub fn math_error_line(&self) -> f32 {
+        self.em(1.2)
+    }
+
+    pub fn math_error_gap(&self) -> f32 {
+        self.em(0.2)
+    }
+
     /// mermaid 图的槽位高度(固定,图集/高度表一致,渲染完成不改变条目高度)。
     pub fn mermaid_height(&self) -> f32 {
         self.em(26.0)

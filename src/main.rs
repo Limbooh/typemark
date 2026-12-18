@@ -35,13 +35,15 @@ use typemark::editor::{
 };
 use typemark::image::{self, decode_scaled, ImageBox, ImageKind, ImageKey, ImageStore};
 use typemark::markdown::{self, Block, HeightTable, Sizer, TocEntry};
+use typemark::markdown::LineCounter;
+use typemark::math::{self, MathFont, MathRequest, MathState};
 use typemark::mermaid::{self, MermaidState};
 use typemark::metrics::{self, COLUMN_PAD, COLUMN_W};
 use typemark::render::{
     cell_live, cell_spec, cell_wrap_width, follow_link, hscroll_bar, index_at, jump_to_heading, live_content, live_range, live_text_top,
     live_wrap_width, plain_runs, render_block_item, render_document, scroll_x_only, shape_live, shaped_line_counter, status_label_el,
     text_el, toc_content_width, toc_font, toc_indent, update_active_heading, CodeScrolls, DragSelect,
-    Geoms, HScrollDrag, HScrollState, LiveMarks, LiveSpec, RenderOptions, Selection, SelectionState,
+    Geoms, HScrollDrag, HScrollState, InlineMath, LiveMarks, LiveSpec, MathHits, RenderOptions, Selection, SelectionState,
     LiveContent, SearchMarks, ShapedText, TextGeom, TOC_ROW_H,
 };
 use typemark::table::{self, CellPos, TableSpot};
@@ -151,7 +153,7 @@ actions!(
         CopySelection, CopyAllText, CopyMarkdown, ClearSelection, ToggleEditing, SaveFile, SaveFileAs, Undo,
         Redo, Cut, Paste, SelectAll, Heading1, Heading2, Heading3, Heading4, Heading5, Heading6,
         ClearHeading, UnorderedList, OrderedList, TaskList, QuoteBlock, CodeBlock, Table, Link, Image,
-        Settings, InsertTab, Find, FindNext, FindPrev
+        Settings, InsertTab, Find, FindNext, FindPrev, CopyLatex
     ]
 );
 
@@ -289,6 +291,7 @@ fn main() {
         // 组件库(设置页的控件):窗口根节点要用它的 Root 包一层
         gpui_component::init(cx);
         gpui_component::set_locale("zh-CN");
+        register_math_font(cx);
         // 配置文件（不存在则写出默认），附件目录供图片兜底解析
         let config = config::load_or_create();
         let attachments = Arc::new(config.attachment_search_dirs());
@@ -546,6 +549,22 @@ struct Viewer {
     mermaid_queue: Rc<RefCell<Vec<String>>>,
     /// 已派发后台渲染的 mermaid 内容哈希,防重复派发。
     mermaid_inflight: Rc<RefCell<std::collections::HashSet<u64>>>,
+    /// 公式的排版状态(缓存键 → 状态),渲染层共享。
+    math: Rc<RefCell<std::collections::HashMap<u64, MathState>>>,
+    /// 首次进入视野的公式排队在这里:每帧的 scroll-spy 画布取出后派发后台排版。
+    math_queue: Rc<RefCell<Vec<MathRequest>>>,
+    /// 已派发后台排版的公式,防重复派发。
+    math_inflight: Rc<RefCell<std::collections::HashSet<u64>>>,
+    /// 在 gpui 里绘制公式用的字体;数学字体没登记上时为 None(公式按源码显示)。
+    math_font: Option<MathFont>,
+    /// 公式里的中文等字符兜底用的正文字体族名。
+    math_body_family: String,
+    /// 公式排完了,高度表要在下一帧重算。
+    math_dirty: bool,
+    /// 这一帧画出来的公式的位置（右键"复制 LaTeX"用）。
+    math_hits: MathHits,
+    /// 右键点在公式上时记下它的 LaTeX，给右键菜单的"复制 LaTeX"用。
+    context_latex: Option<String>,
     /// 正文拖选手势状态(跨帧持久)
     drag: Rc<DragSelect>,
     /// 指针悬停在链接上的块
@@ -620,6 +639,8 @@ impl Viewer {
         cx: &mut Context<Self>,
     ) -> Self {
         let start_in_edit = config.default_mode.as_deref() == Some("edit");
+        // 公式绘制用的字体:数学字体 + 正文族名(公式里的中文兜底)
+        let (math_font, math_body_family) = (MathFont::resolve(cx, font(theme.body_font.clone())), theme.body_font.to_string());
         // 默认缩放:打开文档时就按它排版
         let mut theme = theme;
         theme.font_scale = config.zoom();
@@ -687,6 +708,14 @@ impl Viewer {
             mermaid: Rc::new(RefCell::new(std::collections::HashMap::new())),
             mermaid_queue: Rc::new(RefCell::new(Vec::new())),
             mermaid_inflight: Rc::new(RefCell::new(std::collections::HashSet::new())),
+            math: Rc::new(RefCell::new(std::collections::HashMap::new())),
+            math_queue: Rc::new(RefCell::new(Vec::new())),
+            math_inflight: Rc::new(RefCell::new(std::collections::HashSet::new())),
+            math_font,
+            math_body_family,
+            math_dirty: false,
+            math_hits: Rc::new(RefCell::new(Vec::new())),
+            context_latex: None,
             drag: Rc::new(DragSelect::default()),
             link_hover: Rc::new(Cell::new(None)),
             code_scrolls: Rc::new(RefCell::new(std::collections::HashMap::new())),
@@ -736,12 +765,15 @@ impl Viewer {
     fn rebuild_height_table(&mut self, width: f32, text_system: Rc<gpui::WindowTextSystem>) {
         let started = std::time::Instant::now();
         let m = self.metrics();
+        let (states, typeset) = (self.math.clone(), self.math_typeset());
         let images = |url: &str| self.image_box(url, &m);
         let table = if self.buf.text.len() <= SHAPE_LIMIT_BYTES {
-            let counter = shaped_line_counter(self.theme.clone(), text_system);
-            HeightTable::build(&self.blocks, &m, width, Sizer { lines: &counter, image: &images })
+            let counter = shaped_line_counter(self.theme.clone(), text_system, self.inline_math(false));
+            let math = math_sizer(&states, &counter, typeset);
+            HeightTable::build(&self.blocks, &m, width, Sizer { lines: &counter, image: &images, math: &math })
         } else {
-            HeightTable::build(&self.blocks, &m, width, Sizer { lines: Sizer::estimated().lines, image: &images })
+            let math = math_sizer(&states, Sizer::estimated().lines, typeset);
+            HeightTable::build(&self.blocks, &m, width, Sizer { lines: Sizer::estimated().lines, image: &images, math: &math })
         };
         if std::env::var_os("GPUI_MD_PROFILE").is_some() {
             eprintln!(
@@ -775,9 +807,11 @@ impl Viewer {
         self.sticky_x = None;
         self.caret_wrap_start = false;
         self.selecting = false;
-        // 换了文档:等着的粘贴图片、还差的滚动拍数都作废
+        // 换了文档:等着的粘贴图片、还差的滚动拍数都作废;排好的公式按内容缓存,留着复用
         self.pending_images = None;
         self.reveal_block = None;
+        self.math_queue.borrow_mut().clear();
+        self.math.borrow_mut().clear();
         self.apply_parsed(doc);
         self.mermaid.borrow_mut().clear();
         self.mermaid_inflight.borrow_mut().clear();
@@ -802,11 +836,13 @@ impl Viewer {
         // 先给估算表立即可用;下一帧按实际文字宽度换成精确表
         let m = self.metrics();
         let images = |url: &str| self.image_box(url, &m);
+        let (states, typeset) = (self.math.clone(), self.math_typeset());
+        let math = math_sizer(&states, Sizer::estimated().lines, typeset);
         self.height_table = Arc::new(HeightTable::build(
             &self.blocks,
             &m,
             COLUMN_W,
-            Sizer { lines: Sizer::estimated().lines, image: &images },
+            Sizer { lines: Sizer::estimated().lines, image: &images, math: &math },
         ));
         self.table_width = 0.0;
         if self.find.is_some() {
@@ -1096,6 +1132,9 @@ impl Viewer {
         let images = self.images.clone();
         let mermaid_queue = self.mermaid_queue.clone();
         let mermaid_inflight = self.mermaid_inflight.clone();
+        let math_queue = self.math_queue.clone();
+        let math_inflight = self.math_inflight.clone();
+        let math_family = self.math_body_family.clone();
         let zoom_queue = self.zoom_queue.clone();
         canvas(
             move |_, _, _| {},
@@ -1112,6 +1151,17 @@ impl Viewer {
                     if inflight.insert(key) {
                         drop(inflight);
                         spawn_mermaid_render(cx, entity.clone(), text);
+                    }
+                }
+                // 首次进入视野的公式在这里派发后台排版,同一帧见到的一起排
+                let math_reqs: Vec<MathRequest> = math_queue.borrow_mut().drain(..).collect();
+                if !math_reqs.is_empty() {
+                    let fresh: Vec<MathRequest> = {
+                        let mut inflight = math_inflight.borrow_mut();
+                        math_reqs.into_iter().filter(|request| inflight.insert(request.key)).collect()
+                    };
+                    if !fresh.is_empty() {
+                        spawn_math_typeset(cx, entity.clone(), fresh, math_family);
                     }
                 }
                 // 放大请求同样在渲染帧里派发（渲染闭包只推队列）
@@ -1349,9 +1399,11 @@ impl Viewer {
         // 高度表只重算变化的那一段:新旧文档逐块比较,没变的块沿用旧高度
         let m = self.metrics();
         let width = if self.table_width > 1.0 { self.table_width } else { COLUMN_W };
-        let counter = shaped_line_counter(self.theme.clone(), window.text_system().clone());
+        let counter = shaped_line_counter(self.theme.clone(), window.text_system().clone(), self.inline_math(false));
         let lines: &dyn Fn(&[markdown::Inline], f32, f32) -> f32 =
             if self.buf.text.len() <= SHAPE_LIMIT_BYTES { &counter } else { Sizer::estimated().lines };
+        let (states, typeset) = (self.math.clone(), self.math_typeset());
+        let math = math_sizer(&states, lines, typeset);
         let images = |url: &str| self.image_box(url, &m);
         self.height_table = Arc::new(HeightTable::rebuild_around(
             &self.height_table,
@@ -1359,7 +1411,7 @@ impl Viewer {
             &self.blocks,
             &m,
             width,
-            Sizer { lines, image: &images },
+            Sizer { lines, image: &images, math: &math },
         ));
         self.refresh_images();
         // 列表全部重新测量(可见条目每帧本来就会重测),滚动位置按源码锚点恢复
@@ -1535,6 +1587,43 @@ impl Viewer {
             window.set_window_title(&title);
             self.last_title = Some(title);
         }
+    }
+
+    /// 公式请求闭包:渲染层首次见到某条公式时把它排队(画布阶段统一派发)。
+    /// 行内公式的来源：已排好的公式按源码取；`queue` 为真时，还没排过的在这里请求后台排版
+    /// （折行计数那条不要排队的版本：测量不该产生副作用）。
+    fn inline_math(&self, queue: bool) -> InlineMath {
+        // 设置里选了"线性文本"：公式不排版，显示成一行文字
+        if self.config.math_linear() {
+            return InlineMath { linear: true, ..Default::default() };
+        }
+        let (states, requester) = (self.math.clone(), self.math_requester());
+        let family = self.math_font.as_ref().map(MathFont::family);
+        let lookup = Rc::new(move |latex: &str| {
+            let source = markdown::inline_math_source(latex);
+            let key = math::key(source, false);
+            match states.borrow().get(&key) {
+                Some(MathState::Ready(formula)) => Some(formula.clone()),
+                Some(_) => None,
+                None => {
+                    if queue {
+                        requester(MathRequest { key, latex: source.into(), display: false });
+                    }
+                    None
+                }
+            }
+        });
+        InlineMath { lookup: Some(lookup), family, linear: false }
+    }
+
+    /// 公式按排版效果显示：有数学字体，且设置里没选"线性文本"。
+    fn math_typeset(&self) -> bool {
+        self.math_font.is_some() && !self.config.math_linear()
+    }
+
+    fn math_requester(&self) -> Rc<dyn Fn(MathRequest)> {
+        let queue = self.math_queue.clone();
+        Rc::new(move |request: MathRequest| queue.borrow_mut().push(request))
     }
 
     /// mermaid 请求闭包:渲染层首次见到某块时把源码排队(画布阶段统一派发)。
@@ -2332,7 +2421,9 @@ impl Viewer {
     }
 
     /// 右键：记录弹出位置并打开插入菜单（预览模式也打开，只含复制类条目）。
+    /// 点在公式上时菜单多一项"复制 LaTeX"。
     fn open_context_menu(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        self.context_latex = self.formula_at(position);
         self.context_menu_point = Some(position);
         self.open_menu = Some(MenuKind::Context);
         cx.notify();
@@ -2535,6 +2626,28 @@ impl Viewer {
     }
 
     /// 设置里改默认模式：写回配置并立即应用。
+    /// 设置里改公式显示：排版效果 / 线性文本。写回配置；文字宽度变了，高度表在下一帧重算。
+    fn set_math_display(&mut self, linear: bool, cx: &mut Context<Self>) {
+        self.config.math_display = Some(if linear { "linear" } else { "typeset" }.into());
+        self.config.save();
+        self.math_dirty = true;
+        cx.notify();
+    }
+
+    /// 右键菜单的"复制 LaTeX"：复制点中的那条公式的 LaTeX（不带定界符）。
+    fn copy_latex(&mut self, _action: &CopyLatex, _window: &mut gpui::Window, cx: &mut Context<Self>) {
+        if let Some(latex) = self.context_latex.take() {
+            self.copy_text(latex, cx);
+        }
+    }
+
+    /// 鼠标位置下方的公式（LaTeX，不带定界符）；不在公式上返回 None。
+    fn formula_at(&self, position: Point<Pixels>) -> Option<String> {
+        let src = self.math_hits.borrow().iter().rev().find(|hit| hit.bounds.contains(&position)).map(|hit| hit.src.clone())?;
+        let source: &str = &self.buf.text;
+        Some(source.get(src)?.trim_matches('$').trim().to_string())
+    }
+
     fn set_default_mode(&mut self, edit: bool, cx: &mut Context<Self>) {
         self.config.default_mode = Some(if edit { "edit".into() } else { "preview".into() });
         self.config.save();
@@ -2940,44 +3053,48 @@ fn nearest_text<'a>(geoms: impl Iterator<Item = &'a TextGeom>, pos: Point<gpui::
 impl Viewer {
     // ──────────────── 编辑:事件接线 ────────────────
 
-    /// 编辑模式下正文区的鼠标监听:铺在文档区最上层(只登记事件,不挡下层),
-    /// 落光标、拖动扩选、双击选词、三击选整块、Ctrl+点击开链接。
-    fn edit_mouse_canvas(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+    /// 正文区的鼠标监听:铺在文档区最上层(只登记事件,不挡下层)。
+    /// 编辑模式在这里落光标、拖动扩选、双击选整块、三击选整块、Ctrl+点击开链接;
+    /// 右键菜单两种模式都从这里打开。
+    fn doc_mouse_layer(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let edit = self.edit_mode;
         let entity = cx.entity().downgrade();
         let list_state = self.list_state.clone();
         canvas(
             |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
             move |_, hitbox, window, _cx: &mut App| {
                 let hitbox = std::rc::Rc::new(hitbox);
-                window.on_mouse_event({
-                    let hitbox = hitbox.clone();
-                    let (entity, list_state) = (entity.clone(), list_state.clone());
-                    move |event: &MouseDownEvent, phase, window, cx: &mut App| {
-                        if phase != DispatchPhase::Bubble
-                            || event.button != MouseButton::Left
-                            || !hitbox.is_hovered(window)
-                        {
-                            return;
+                if edit {
+                    window.on_mouse_event({
+                        let hitbox = hitbox.clone();
+                        let (entity, list_state) = (entity.clone(), list_state.clone());
+                        move |event: &MouseDownEvent, phase, window, cx: &mut App| {
+                            if phase != DispatchPhase::Bubble
+                                || event.button != MouseButton::Left
+                                || !hitbox.is_hovered(window)
+                            {
+                                return;
+                            }
+                            // 右侧滚动条那一窄条是拖滚动条,不算点正文
+                            let right = f32::from(list_state.viewport_bounds().right()) - SCROLLBAR_STRIP;
+                            if f32::from(event.position.x) >= right {
+                                return;
+                            }
+                            let _ = entity.update(cx, |viewer, cx| {
+                                viewer.mouse_down(
+                                    event.position,
+                                    event.click_count,
+                                    event.modifiers.shift,
+                                    event.modifiers.control,
+                                    window,
+                                    cx,
+                                )
+                            });
+                            cx.stop_propagation();
                         }
-                        // 右侧滚动条那一窄条是拖滚动条,不算点正文
-                        let right = f32::from(list_state.viewport_bounds().right()) - SCROLLBAR_STRIP;
-                        if f32::from(event.position.x) >= right {
-                            return;
-                        }
-                        let _ = entity.update(cx, |viewer, cx| {
-                            viewer.mouse_down(
-                                event.position,
-                                event.click_count,
-                                event.modifiers.shift,
-                                event.modifiers.control,
-                                window,
-                                cx,
-                            )
-                        });
-                        cx.stop_propagation();
-                    }
-                });
-                // 右键：打开插入菜单（预览模式的右键菜单走文档列上层的另一块画布，这里只在编辑层）
+                    });
+                }
+                // 右键：打开插入菜单（点在公式上时菜单多一项"复制 LaTeX"）
                 window.on_mouse_event({
                     let (entity, hitbox) = (entity.clone(), hitbox.clone());
                     move |event: &MouseDownEvent, phase, window, cx: &mut App| {
@@ -2987,8 +3104,8 @@ impl Viewer {
                         {
                             return;
                         }
-                        let _ = entity.update(cx, |viewer, cx| viewer.open_context_menu(event.position, cx));
-                        cx.stop_propagation();
+                                        let _ = entity.update(cx, |viewer, cx| viewer.open_context_menu(event.position, cx));
+                                        cx.stop_propagation();
                         let _ = window;
                     }
                 });
@@ -3058,6 +3175,85 @@ fn spawn_mermaid_render(cx: &mut App, entity: gpui::WeakEntity<Viewer>, text: St
         });
     })
     .detach();
+}
+
+/// 后台排版一批公式(阻塞调用放后台线程),完成后写回状态、标记高度表要重算并刷新界面。
+fn spawn_math_typeset(cx: &mut App, entity: gpui::WeakEntity<Viewer>, requests: Vec<MathRequest>, family: String) {
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let results = cx
+            .background_executor()
+            .spawn(async move {
+                requests
+                    .into_iter()
+                    .map(|request| {
+                        // 排版引擎在某条公式上崩了,只让这一条失败,不拖累同批的其它公式
+                        let typeset = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            math::typeset(&request.latex, request.display, Some(&family))
+                        }));
+                        let state = match typeset {
+                            Ok(Ok(formula)) => MathState::Ready(Arc::new(formula)),
+                            Ok(Err(err)) => MathState::Failed(err.to_string()),
+                            Err(panic) => {
+                                let reason = panic
+                                    .downcast_ref::<String>()
+                                    .map(String::as_str)
+                                    .or_else(|| panic.downcast_ref::<&str>().copied())
+                                    .unwrap_or("未知原因");
+                                MathState::Failed(format!("排版引擎内部出错：{reason}"))
+                            }
+                        };
+                        (request.key, state)
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .await;
+        let _ = entity.update(cx, |viewer, cx| {
+            {
+                let mut states = viewer.math.borrow_mut();
+                let mut inflight = viewer.math_inflight.borrow_mut();
+                for (key, state) in results {
+                    states.insert(key, state);
+                    inflight.remove(&key);
+                }
+            }
+            viewer.math_dirty = true;
+            cx.notify();
+        });
+    })
+    .detach();
+}
+
+/// 登记数学字体:typst 排版与 gpui 绘制用同一份字节,字形号只在这份文件内有意义。
+fn register_math_font(cx: &mut gpui::App) {
+    if let Err(err) = cx.text_system().add_fonts(vec![std::borrow::Cow::Borrowed(math::MATH_FONT)]) {
+        eprintln!("登记数学字体失败：{err}");
+    }
+}
+
+/// 块级公式的高度回调(高度表用,渲染层按同一种尺寸画):排出来的按公式高度;排不出来的按源码行数加
+/// 一行错误提示;还没排出来、或不显示排版效果时返回 None,按源码文字折行估算。
+fn math_sizer<'a>(
+    states: &'a Rc<RefCell<std::collections::HashMap<u64, MathState>>>,
+    lines: LineCounter<'a>,
+    typeset: bool,
+) -> impl Fn(&str, f32, &metrics::Metrics) -> Option<f32> + use<'a> {
+    move |text, width, m| {
+        let Some(state) = states.borrow().get(&math::key(markdown::math_source(text), true)).cloned() else {
+            return None;
+        };
+        match state {
+            MathState::Ready(formula) if typeset => {
+                let scale = math::display_scale(formula.width, m.em(1.0), width.min(COLUMN_W));
+                Some((formula.ascent + formula.descent) * m.em(1.0) * scale)
+            }
+            MathState::Failed(_) if typeset => Some(
+                lines(&[markdown::Inline::Math(markdown::Text::new(text, None))], m.em(1.0), width).max(1.0) * m.line()
+                    + m.math_error_gap()
+                    + m.math_error_line(),
+            ),
+            _ => None,
+        }
+    }
 }
 
 /// 后台按弹框分辨率光栅化 Mermaid 图,完成后写进放大弹框状态。
@@ -3277,6 +3473,15 @@ impl Render for Viewer {
         if self.reveal_block.is_some() {
             self.reveal_block_top(window, cx);
         }
+        // 公式排完了:块的高度变了,重算高度表并让列表重新测量(排版完成前后滚动位置不跳)
+        if self.math_dirty {
+            self.math_dirty = false;
+            if self.table_width > 1.0 {
+                let width = self.table_width;
+                self.rebuild_height_table(width, window.text_system().clone());
+                self.remeasure_items();
+            }
+        }
         // 上一次拖放已经结束(松手、拖出窗口、被取消):撤掉拖放提示框
         if self.drag_hover.get() && !cx.has_active_drag() {
             self.drag_hover.set(false);
@@ -3286,6 +3491,7 @@ impl Render for Viewer {
         // 本帧显示中的图片记为"最近使用",缓存淘汰时保留它们;文本几何登记表每帧重建
         self.images.borrow_mut().begin_frame();
         self.geoms.borrow_mut().clear();
+        self.math_hits.borrow_mut().clear();
         let selected_block_ix = match self.selection.borrow().as_ref() {
             Some(Selection::CodeBlock { block_ix, .. }) => Some(*block_ix),
             _ => None,
@@ -3350,12 +3556,19 @@ impl Render for Viewer {
             tail_pad,
             code_scrolls: self.code_scrolls.clone(),
             search: self.find_marks(),
+            math_states: self.math.clone(),
+            queue_math: Some(self.math_requester()),
+            inline_math: self.inline_math(true),
+            math_hits: self.math_hits.clone(),
+            math_font: self.math_font.clone(),
+            math_typeset: self.math_typeset(),
+            text_width: self.text_width,
         };
         let dirty = self.dirty;
         let drag_hover = self.drag_hover.clone();
 
         // 编辑模式的鼠标监听(铺在文档区最上层)
-        let mouse_layer = self.edit_mode.then(|| self.edit_mouse_canvas(cx));
+        let mouse_layer = Some(self.doc_mouse_layer(cx));
         // 右键插入菜单(挂在鼠标位置上,延迟绘制保证盖在最上层)
         let context_popup = (self.open_menu == Some(MenuKind::Context)).then(|| {
             let point = self.context_menu_point.unwrap_or_default();
@@ -4164,7 +4377,7 @@ impl Viewer {
                 self.menu_item_action(31, "图片", "", Viewer::insert_image_action, Box::new(Image), cx),
             ],
             MenuKind::Context => {
-                if self.edit_mode {
+                let mut items = if self.edit_mode {
                     vec![
                         self.menu_item_action(40, "标题 1", "Ctrl+1", Viewer::heading_1, Box::new(Heading1), cx),
                         self.menu_item_action(41, "标题 2", "Ctrl+2", Viewer::heading_2, Box::new(Heading2), cx),
@@ -4187,7 +4400,13 @@ impl Viewer {
                         self.menu_item_action(53, "复制全文（纯文本）", "Ctrl+Shift+C", Viewer::copy_all_text, Box::new(CopyAllText), cx),
                         self.menu_item_action(54, "复制 Markdown 源码", "Ctrl+Alt+C", Viewer::copy_markdown, Box::new(CopyMarkdown), cx),
                     ]
+                };
+                // 点在公式上：多一项复制这条公式的 LaTeX
+                if self.context_latex.is_some() {
+                    items.push(sep());
+                    items.push(self.menu_item_action(55, "复制 LaTeX", "", Viewer::copy_latex, Box::new(CopyLatex), cx));
                 }
+                items
             }
         }
     }
@@ -5076,6 +5295,126 @@ mod tests {
     }
 
     // ──────────────── 图片粘贴与拖放 ────────────────
+
+    // ──────────────── 公式 ────────────────
+
+    /// 测试平台的文本系统里没有真字体：用一个假族名把数学字体"登记"上，
+    /// 公式直接写成"已排好"（1em 宽、没有字形的空壳，够验证占位与点击）。
+    fn arm_math(viewer: &gpui::Entity<Viewer>, cx: &mut VisualTestContext, formulas: &[(&str, bool)]) {
+        let sized: Vec<(&str, bool, f32)> = formulas.iter().map(|(latex, display)| (*latex, *display, 1.0)).collect();
+        arm_math_sized(viewer, cx, &sized);
+    }
+
+    /// 同上，但每条公式可以指定宽度（em）。
+    fn arm_math_sized(viewer: &gpui::Entity<Viewer>, cx: &mut VisualTestContext, formulas: &[(&str, bool, f32)]) {
+        viewer.update(cx, |viewer, cx| {
+            viewer.math_font = Some(MathFont::fake(cx, "TypemarkTestMath"));
+            for (latex, display, width) in formulas {
+                let formula = typemark::math::Formula { width: *width, ascent: 0.5, descent: 0.2, fonts: Vec::new(), items: Vec::new() };
+                viewer.math.borrow_mut().insert(math::key(latex, *display), MathState::Ready(Arc::new(formula)));
+            }
+        });
+    }
+
+    fn selection_text(viewer: &gpui::Entity<Viewer>, cx: &mut VisualTestContext) -> Option<String> {
+        viewer.read_with(cx, |v, _| {
+            match v.selection.borrow().as_ref() {
+                Some(Selection::Inline { text, .. } | Selection::CodeBlock { text, .. }) => Some(text.clone()),
+                None => None,
+            }
+        })
+    }
+
+    fn clipboard_text(cx: &mut VisualTestContext) -> Option<String> {
+        cx.update(|_, cx| cx.read_from_clipboard()).and_then(|item| item.text())
+    }
+
+    /// 这一帧登记的公式位置：(矩形, 全文源码区间)。
+    fn math_hits(viewer: &gpui::Entity<Viewer>, cx: &mut VisualTestContext) -> Vec<(Bounds<Pixels>, Range<usize>)> {
+        viewer.read_with(cx, |v, _| v.math_hits.borrow().iter().map(|hit| (hit.bounds, hit.src.clone())).collect())
+    }
+
+    /// 预览模式：单击行内公式整条选中、复制出来是线性文本；右键落在公式上记下 LaTeX，"复制 LaTeX"复制它。
+    #[gpui::test]
+    async fn inline_formula_selects_as_linear_text_and_offers_copy_latex(cx: &mut TestAppContext) {
+        let src = "设 $x^2 + y_1$ 为任意实数。\n\n$$\\frac{a}{b}$$\n";
+        let (viewer, cx) = viewer_under_component_root(cx, src, config::Config::default());
+        arm_math(&viewer, cx, &[("x^2 + y_1", false), ("\\frac{a}{b}", true)]);
+        draw_frames(cx, 3);
+        let hits = math_hits(&viewer, cx);
+        assert_eq!(hits.len(), 2, "行内、块级各登记一处");
+        assert_eq!(&src[hits[0].1.clone()], "$x^2 + y_1$");
+        assert_eq!(&src[hits[1].1.clone()], "$$\\frac{a}{b}$$");
+        // 没排过的公式照旧显示源码：这一条不该登记
+        cx.simulate_mouse_down(hits[0].0.center(), MouseButton::Left, Default::default());
+        cx.simulate_mouse_up(hits[0].0.center(), MouseButton::Left, Default::default());
+        assert_eq!(selection_text(&viewer, cx).as_deref(), Some("x^2 + y_1"));
+        // 右键落在块级公式上
+        cx.simulate_mouse_down(hits[1].0.center(), MouseButton::Right, Default::default());
+        cx.simulate_mouse_up(hits[1].0.center(), MouseButton::Right, Default::default());
+        cx.run_until_parked();
+        assert_eq!(viewer.read_with(cx, |v, _| v.context_latex.clone()).as_deref(), Some("\\frac{a}{b}"));
+        cx.update(|window, cx| viewer.update(cx, |v, cx| v.copy_latex(&CopyLatex, window, cx)));
+        assert_eq!(clipboard_text(cx).as_deref(), Some("\\frac{a}{b}"));
+        assert!(viewer.read_with(cx, |v, _| v.context_latex.is_none()), "复制过就清掉");
+    }
+
+    /// 编辑模式点排好的行内公式：点在前半光标落到公式开头，点在后半落到公式结尾。
+    #[gpui::test]
+    async fn clicking_an_inline_formula_in_edit_mode_snaps_the_caret(cx: &mut TestAppContext) {
+        let src = "甲 $x^2$ 乙\n\n丙 $y_1$ 丁\n";
+        let (viewer, cx) = viewer_under_component_root(cx, src, config::Config::default());
+        arm_math(&viewer, cx, &[("x^2", false), ("y_1", false)]);
+        cx.update(|_, cx| viewer.update(cx, |v, cx| v.set_edit_mode(true, cx)));
+        draw_frames(cx, 3);
+        let hits = math_hits(&viewer, cx);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(&src[hits[0].1.clone()], "$x^2$");
+        assert_eq!(&src[hits[1].1.clone()], "$y_1$");
+        // 两段各点一次：点过的那一块会变成源码形态，同一块里点不了第二下
+        let cases = [(hits[0].clone(), 0.2, hits[0].1.start), (hits[1].clone(), 0.8, hits[1].1.end)];
+        for ((bounds, _), fraction, want) in cases {
+            let at = point(bounds.origin.x + bounds.size.width * fraction, bounds.origin.y + bounds.size.height / 2.0);
+            cx.simulate_mouse_down(at, MouseButton::Left, Default::default());
+            cx.simulate_mouse_up(at, MouseButton::Left, Default::default());
+            cx.run_until_parked();
+            assert_eq!(viewer.read_with(cx, |v, _| v.buf.cursor), want, "点在 {:.0}% 处", fraction * 100.0);
+        }
+    }
+
+    /// 行内公式放不进所在行的剩余宽度时整个挪到下一行：登记的位置是下一行的行首，不是上一行的行尾；
+    /// 比一整行还宽时占位被硬折成两段，两段各登记一处。
+    #[gpui::test]
+    async fn wide_inline_formula_starts_a_new_line(cx: &mut TestAppContext) {
+        let src = format!("$a$ {} $b$\n\n$c$ {}\n", "字".repeat(46), "字".repeat(90));
+        let (viewer, cx) = viewer_under_component_root(cx, &src, config::Config::default());
+        arm_math_sized(&viewer, cx, &[("a", false, 1.0), ("b", false, 25.0), ("c", false, 60.0)]);
+        draw_frames(cx, 3);
+        let hits = math_hits(&viewer, cx);
+        let named: Vec<(String, Bounds<Pixels>)> = hits.iter().map(|(bounds, range)| (src[range.clone()].to_string(), *bounds)).collect();
+        let find = |latex: &str| -> Vec<Bounds<Pixels>> { named.iter().filter(|(text, _)| text == latex).map(|(_, bounds)| *bounds).collect() };
+        let (first, moved) = (find("$a$"), find("$b$"));
+        assert_eq!(first.len(), 1, "{named:?}");
+        assert_eq!(moved.len(), 1, "放不下的公式整条挪到下一行：{named:?}");
+        assert!(moved[0].origin.y > first[0].origin.y, "{first:?} {moved:?}");
+        assert!((moved[0].origin.x - first[0].origin.x).abs() < px(1.), "公式从新行行首画起：{first:?} {moved:?}");
+        let split = find("$c$");
+        assert_eq!(split.len(), 2, "比一整行还宽的公式被折成两段：{named:?}");
+        assert!(split[1].origin.y > split[0].origin.y, "后一段在下一行：{split:?}");
+        assert!(split[0].size.width > split[1].size.width, "前一段占满一行：{split:?}");
+    }
+
+    /// 设置里把公式显示改成线性文本：不排版，显示成一行文字，并写回配置。
+    #[gpui::test]
+    async fn math_display_setting_switches_to_linear_text(cx: &mut TestAppContext) {
+        let (viewer, cx) = viewer_under_component_root(cx, "设 $x^2$ 为实数。\n", config::Config::default());
+        assert!(viewer.read_with(cx, |v, _| v.math_typeset() == v.math_font.is_some()));
+        cx.update(|_, cx| viewer.update(cx, |v, cx| v.set_math_display(true, cx)));
+        assert!(viewer.read_with(cx, |v, _| v.config.math_linear() && !v.math_typeset() && v.inline_math(false).linear));
+        draw_frames(cx, 2);
+        assert!(math_hits(&viewer, cx).is_empty(), "线性文本不排版，没有公式位置");
+        assert!(viewer.read_with(cx, |v, _| v.toc.is_empty() || v.blocks.len() == 1));
+    }
 
     /// 3×2 像素的 PNG(74 字节)。
     fn tiny_png() -> Vec<u8> {

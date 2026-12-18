@@ -11,7 +11,8 @@
 //! - `default_mode`：`"preview"` / `"edit"`，打开文档时的初始模式；
 //! - `zoom`：默认缩放，0.7–2.0；
 //! - `fence_autoclose`：敲 ``` 时自动补上闭合围栏；
-//! - `caret_blink`：编辑时光标闪烁。
+//! - `caret_blink`：编辑时光标闪烁；
+//! - `math_display`：公式显示成 `"typeset"` 排版效果，还是 `"linear"` 线性文本。
 
 use std::path::{Path, PathBuf};
 
@@ -51,6 +52,9 @@ pub struct Config {
     /// 编辑时光标闪烁。
     #[serde(default = "default_true")]
     pub caret_blink: bool,
+    /// 公式怎么显示：`"typeset"` 排版效果（默认），`"linear"` 线性文本。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub math_display: Option<String>,
 }
 
 impl Default for Config {
@@ -64,6 +68,7 @@ impl Default for Config {
             zoom: None,
             fence_autoclose: true,
             caret_blink: true,
+            math_display: None,
         }
     }
 }
@@ -91,6 +96,11 @@ impl Config {
         std::iter::once(first.clone())
             .chain(self.attachments.iter().filter(|dir| dir.as_str() != first).cloned())
             .collect()
+    }
+
+    /// 公式是否显示成线性文本（不排版）。
+    pub fn math_linear(&self) -> bool {
+        self.math_display.as_deref() == Some("linear")
     }
 
     /// 默认缩放，夹在可调范围内。
@@ -149,7 +159,8 @@ pub fn default_config_toml() -> String {
          # attachments_dir：粘贴的图片存到哪（相对当前文档目录），默认同 attachments 的第一个\n\
          # theme / default_mode：\"light\" 或 \"dark\" / \"preview\" 或 \"edit\"\n\
          # zoom：默认缩放 0.7–2.0\n\
-         # fence_autoclose / caret_blink：围栏自动闭合、光标闪烁，默认 true\n"
+         # fence_autoclose / caret_blink：围栏自动闭合、光标闪烁，默认 true\n\
+         # math_display：公式显示成 \"typeset\" 排版效果，还是 \"linear\" 线性文本\n"
     )
 }
 
@@ -222,6 +233,13 @@ mod tests {
         assert_eq!(config.theme.as_deref(), Some("dark"));
         assert_eq!(config.attachment_search_dirs(), vec!["assets"]);
         assert!(config.caret_blink, "老配置没有这一项时按默认开");
+        assert!(!config.math_linear(), "公式默认显示排版效果");
+    }
+
+    #[test]
+    fn math_display_selects_linear_text() {
+        let config: Config = toml::from_str(r#"math_display = "linear""#).unwrap();
+        assert!(config.math_linear());
     }
 
     #[test]

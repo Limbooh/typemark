@@ -29,6 +29,9 @@ use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use crate::editor::line_range;
 use crate::image::{is_svg, ImageKey, ImageKind, ImageState, ImageStore};
 use crate::markdown::{self, Block, Inline, TableCells};
+use std::sync::Arc;
+
+use crate::math::{self, MathFont, MathRequest, MathSlot, MathState};
 use crate::mermaid::{self, MermaidState};
 use crate::metrics::{heading_spec, Metrics, COLUMN_W, LINE_H};
 use crate::table::{self, CellPos};
@@ -133,7 +136,12 @@ pub enum TextMap {
     Source { base: usize },
     /// 渲染后的文字：`base` 是所在块在全文里的起点，逐片段记录（显示区间, 源码区间），
     /// 都是各自文本里的字节区间。
-    Mapped { base: usize, entries: std::sync::Arc<Vec<(Range<usize>, Range<usize>)>> },
+    Mapped {
+        base: usize,
+        entries: std::sync::Arc<Vec<(Range<usize>, Range<usize>)>>,
+        /// 行内公式的占位区间：点在左半边对到公式开头，右半边对到公式结尾。
+        snap: std::sync::Arc<Vec<Range<usize>>>,
+    },
 }
 
 impl TextMap {
@@ -142,11 +150,16 @@ impl TextMap {
         let snap = |byte: usize| crate::editor::clamp_char_boundary(source, byte);
         match self {
             TextMap::Source { base } => snap(*base + disp),
-            TextMap::Mapped { base, entries } => {
+            TextMap::Mapped { base, entries, snap: halves } => {
                 // 落在所有片段之后:停在最后一个片段的末尾;一个片段都没有:块的起点
                 let Some((d, s)) = entries.iter().rev().find(|(d, _)| d.start <= disp) else {
                     return snap(*base);
                 };
+                // 占位文字本身没有文字意义:按点击位置在公式的前半还是后半,落到公式源码的头或尾
+                if let Some(half) = halves.iter().find(|half| half.start <= disp && disp <= half.end) {
+                    let at_start = disp - half.start < half.len() / 2;
+                    return snap(if at_start { s.start } else { s.end });
+                }
                 snap(s.start + disp.saturating_sub(d.start).min(s.len()))
             }
         }
@@ -275,6 +288,8 @@ struct SegStyle {
     underline: bool,
     color: Option<Hsla>,
     bg: Option<Hsla>,
+    /// 行内公式的占位空格：用这个族名（数学字体）排，不上色，公式另外画在它上面。
+    spacer: Option<SharedString>,
 }
 
 /// 压平后的行内片段：文本里的一个连续字节区间及其种类（用于双击选中的粒度）。
@@ -288,6 +303,8 @@ struct Segment {
 enum SegKind {
     Text,
     Code,
+    /// 排好版的行内公式（占位文字）：单击整体选中。
+    Math,
     Image,
     Bold,
     Italic,
@@ -297,7 +314,7 @@ enum SegKind {
 impl SegKind {
     /// 是否"单击即可整体选中"的富文本片段（代码/图片/粗体/斜体/删除线）。
     fn selectable_on_click(self) -> bool {
-        matches!(self, SegKind::Code | SegKind::Image | SegKind::Bold | SegKind::Italic | SegKind::Strike)
+        matches!(self, SegKind::Code | SegKind::Math | SegKind::Image | SegKind::Bold | SegKind::Italic | SegKind::Strike)
     }
 }
 
@@ -308,10 +325,30 @@ struct Flattened {
     runs: Vec<(std::ops::Range<usize>, SegStyle)>,
     segments: Vec<Segment>,
     links: Vec<(std::ops::Range<usize>, String)>,
-    map: Vec<(std::ops::Range<usize>, Range<usize>)>,
+    map: Vec<(std::ops::Range<usize>, std::ops::Range<usize>)>,
+    /// 行内公式的占位区间（鼠标落到公式头尾用）。
+    snap: Vec<Range<usize>>,
+    /// 排好版的行内公式，按显示文本里的先后排。
+    math: Vec<MathSlot>,
 }
 
 impl Flattened {
+    /// 显示文本里一段的文字（复制用）：选到的行内公式换成它的线性文本。
+    fn selected_text(&self, start: usize, end: usize) -> String {
+        let mut out = String::new();
+        let mut cursor = start;
+        for slot in &self.math {
+            if slot.range.end <= start || slot.range.start >= end {
+                continue;
+            }
+            out.push_str(&self.text[cursor..slot.range.start.max(cursor).min(end)]);
+            out.push_str(&slot.linear);
+            cursor = slot.range.end.max(cursor);
+        }
+        out.push_str(&self.text[cursor.min(end)..end]);
+        out
+    }
+
     /// 记一段刚追加到 `start` 处的显示文本对应的源码区间。
     fn note_map(&mut self, start: usize, src: Option<Range<usize>>) {
         let Some(src) = src.filter(|s| !s.is_empty()) else { return };
@@ -331,17 +368,40 @@ fn base_style() -> SegStyle {
         underline: false,
         color: None,
         bg: None,
+        spacer: None,
     }
 }
 
-fn flatten(inlines: &[Inline], style: SegStyle, theme: &Theme, out: &mut Flattened) {
-    flatten_inner(inlines, style, theme, SegKind::Text, out);
+/// 行内公式怎么显示。没有来源（编辑态、没有数学字体）时一律按源码显示。
+#[derive(Clone, Default)]
+pub struct InlineMath {
+    /// LaTeX 源码（带 `$`）→ 已排好的公式；第一次见到的公式由它请求后台排版。
+    pub lookup: Option<Rc<dyn Fn(&str) -> Option<Arc<math::Formula>>>>,
+    /// 数学字体在 gpui 里的族名：占位空格用它排。
+    pub family: Option<SharedString>,
+    /// 设置里选了"线性文本"：公式不排版，直接显示线性文本。
+    pub linear: bool,
+}
+
+/// 这一帧画出来的公式在窗口里的位置：右键"复制 LaTeX"要知道点在哪条公式上。
+#[derive(Clone)]
+pub struct MathHit {
+    pub bounds: Bounds<Pixels>,
+    /// 公式（带定界符）在全文源码里的字节区间。
+    pub src: Range<usize>,
+}
+
+pub type MathHits = Rc<RefCell<Vec<MathHit>>>;
+
+fn flatten(inlines: &[Inline], style: SegStyle, theme: &Theme, math: &InlineMath, out: &mut Flattened) {
+    flatten_inner(inlines, style, theme, math, SegKind::Text, out);
 }
 
 fn flatten_inner(
     inlines: &[Inline],
     style: SegStyle,
     theme: &Theme,
+    math: &InlineMath,
     kind: SegKind,
     out: &mut Flattened,
 ) {
@@ -374,6 +434,7 @@ fn flatten_inner(
                     children,
                     SegStyle { bold: true, ..style.clone() },
                     theme,
+                    math,
                     SegKind::Bold,
                     out,
                 );
@@ -383,6 +444,7 @@ fn flatten_inner(
                     children,
                     SegStyle { italic: true, ..style.clone() },
                     theme,
+                    math,
                     SegKind::Italic,
                     out,
                 );
@@ -392,13 +454,14 @@ fn flatten_inner(
                     children,
                     SegStyle { strike: true, ..style.clone() },
                     theme,
+                    math,
                     SegKind::Strike,
                     out,
                 );
             }
             Inline::Link { url, children } => {
                 let start = out.text.len();
-                flatten(children, SegStyle { color: None, ..style.clone() }, theme, out);
+                flatten(children, SegStyle { color: None, ..style.clone() }, theme, math, out);
                 let range = start..out.text.len();
                 // 空链接文本（如 `[](/x)`）也保留可点击区间
                 if !out.links.iter().any(|(r, _)| *r == range) {
@@ -413,11 +476,36 @@ fn flatten_inner(
                 let marked = format!("[^{label}]");
                 push_text(&marked, None, st, theme, kind, out);
             }
+            Inline::Math(text) if math.linear => {
+                push_text(&math::linear(crate::markdown::inline_math_source(&text.s)), text.src.clone(), style.clone(), theme, SegKind::Math, out);
+            }
             Inline::Math(text) => {
-                let mut st = style.clone();
-                st.mono = true;
-                st.color = Some(theme.inline_code_fg);
-                push_text(text, text.src.clone(), st, theme, SegKind::Code, out);
+                // 排好版、且放得进一行（或缩小后放得进）的公式：显示文本里放一段等宽的占位空格，
+                // 公式在绘制时画在占位上；其余情况按源码显示
+                let typeset = math.lookup.as_ref().and_then(|lookup| lookup(&text.s)).and_then(|formula| {
+                    math::inline_scale(&formula).map(|scale| (formula, scale))
+                });
+                if let Some((formula, scale)) = typeset.filter(|_| math.family.is_some()) {
+                    let start = out.text.len();
+                    out.text.push_str(&math::placeholder(formula.width * scale));
+                    let range = start..out.text.len();
+                    out.runs.push((range.clone(), SegStyle { spacer: math.family.clone(), ..style.clone() }));
+                    out.segments.push(Segment { range: range.clone(), kind: SegKind::Math });
+                    out.snap.push(range.clone());
+                    out.note_map(start, text.src.clone());
+                    out.math.push(MathSlot {
+                        range,
+                        formula,
+                        scale,
+                        linear: math::linear(crate::markdown::inline_math_source(&text.s)),
+                        src: text.src.clone(),
+                    });
+                } else {
+                    let mut st = style.clone();
+                    st.mono = true;
+                    st.color = Some(theme.inline_code_fg);
+                    push_text(text, text.src.clone(), st, theme, SegKind::Code, out);
+                }
             }
             Inline::Image { alt, .. } => {
                 // 图片占位：一段式（不走斜体切分，避免分段），单击可整体选中
@@ -528,15 +616,24 @@ fn paint_links(flattened: &mut Flattened, theme: &Theme) {
     }
 }
 
+/// 不排公式的压平（测试用）。
+#[cfg(test)]
 fn flatten_inlines_styled(inlines: &[Inline], theme: &Theme) -> Flattened {
+    flatten_inlines_with_math(inlines, theme, &InlineMath::default())
+}
+
+/// 把一段行内内容压平成显示文本与样式；行内公式能排版的排成占位（见 `InlineMath`）。
+fn flatten_inlines_with_math(inlines: &[Inline], theme: &Theme, math: &InlineMath) -> Flattened {
     let mut out = Flattened {
         text: String::new(),
         runs: Vec::new(),
         segments: Vec::new(),
         links: Vec::new(),
         map: Vec::new(),
+        snap: Vec::new(),
+        math: Vec::new(),
     };
-    flatten(inlines, base_style(), theme, &mut out);
+    flatten(inlines, base_style(), theme, math, &mut out);
     paint_links(&mut out, theme);
     if out.runs.is_empty() {
         out.runs.push((0..out.text.len(), base_style()));
@@ -619,6 +716,23 @@ fn build_runs_marked(
                 seg.bg
             };
             let piece = &text[piece_start..piece_end];
+            if let Some(family) = &seg.spacer {
+                push_text_run(
+                    &mut runs,
+                    piece,
+                    TextRun {
+                        len: 0,
+                        font: Font { family: family.clone(), ..font("") },
+                        // 占位空格本身没有笔画；透明是再保险一道。选中/查找的底色照常给
+                        color: Hsla::transparent_black(),
+                        background_color,
+                        underline: None,
+                        strikethrough: None,
+                    },
+                    None,
+                );
+                continue;
+            }
             let family = if seg.mono { theme.mono_font.clone() } else { theme.body_font.clone() };
             let font = Font {
                 family,
@@ -987,6 +1101,97 @@ struct DocText {
     geoms: Option<Geoms>,
     /// 顶层表格的单元格位置（行, 列）。
     cell: Option<CellPos>,
+    /// 排好版的行内公式：画在各自占位所在的那一行上。
+    math: MathOverlay,
+}
+
+/// 文本元素里的行内公式覆盖层。
+#[derive(Default)]
+struct MathOverlay {
+    slots: Vec<MathSlot>,
+    font: Option<MathFont>,
+    /// 这段文字的字号（px）：公式按它缩放。
+    size: f32,
+    color: Hsla,
+    /// 登记每条公式在这一帧的屏幕位置（右键"复制 LaTeX"用）。
+    hits: Option<MathHits>,
+}
+
+/// 占位在版面上占的一段：矩形、公式里与这段左边缘对齐的横坐标（px）、
+/// 取这一行的行高与升降部用的行内下标。
+struct SlotPiece {
+    rect: Bounds<Pixels>,
+    offset: Pixels,
+    index: usize,
+}
+
+/// 占位在版面上占的各段。放不进一行的剩余宽度时整个挪到下一行；比一整行还宽时被硬折，每行一段。
+/// gpui 把折行点上的下标算在上一行行尾，所以逐个下标看它实际落在哪一行，折行点上的那一个字归下一行。
+fn slot_pieces(layout: &TextLayout, range: &Range<usize>) -> Option<Vec<SlotPiece>> {
+    let line_height = layout.line_height();
+    let line_origin_x = layout.bounds().origin.x;
+    let first = layout.position_for_index(range.start)?;
+    let mut pieces = Vec::new();
+    let (mut x0, mut y, mut x1) = (first.x, first.y, first.x);
+    let (mut offset, mut index) = (px(0.), range.start);
+    for i in range.start + 1..=range.end {
+        let at = layout.position_for_index(i)?;
+        if at.y != y {
+            if x1 > x0 {
+                pieces.push(SlotPiece {
+                    rect: Bounds::new(point(x0, y), size(x1 - x0, line_height)),
+                    offset,
+                    index,
+                });
+                offset += x1 - x0;
+            }
+            (y, x0, index) = (at.y, line_origin_x, i);
+        }
+        x1 = at.x;
+    }
+    if x1 > x0 {
+        pieces.push(SlotPiece { rect: Bounds::new(point(x0, y), size(x1 - x0, line_height)), offset, index });
+    }
+    (!pieces.is_empty()).then_some(pieces)
+}
+
+impl MathOverlay {
+    /// 把公式画在占位上。占位的起点给出所在行的行首与行顶，基线按 gpui 的规则从行框里算：
+    /// 行内空隙上下均分，基线在上半段之下。占位被折成几段时每段画公式里对应的那一段。
+    fn paint(&self, layout: &TextLayout, window: &mut Window, cx: &mut App) {
+        let Some(font) = &self.font else { return };
+        let line_height = layout.line_height();
+        for slot in &self.slots {
+            let Some(pieces) = slot_pieces(layout, &slot.range) else { continue };
+            let paint_size = self.size * slot.scale;
+            // 被折成几段时，跨在折行点上的字形整个留在前一段，允许它伸出折行点这么多
+            let overhang = px(paint_size * 1.5);
+            let split = pieces.len() > 1;
+            for piece in &pieces {
+                let Some(line) = layout.line_layout_for_index(piece.index) else {
+                    continue;
+                };
+                let baseline = piece.rect.origin.y + (line_height - line.ascent() - line.descent()) / 2.0 + line.ascent();
+                let origin = point(piece.rect.origin.x - piece.offset, baseline);
+                let from = f32::from(piece.offset) / paint_size;
+                let to = if split { (f32::from(piece.offset) + f32::from(piece.rect.size.width)) / paint_size } else { f32::INFINITY };
+                let mut paint = |window: &mut Window| {
+                    math::paint_part(&slot.formula, origin, paint_size, self.color, font, from..to, window, cx)
+                };
+                if split {
+                    // 只按左右裁：行内公式可能比行框略深，上下不裁
+                    let block = layout.bounds();
+                    let mask = Bounds::new(
+                        point(piece.rect.origin.x, block.top() - line_height),
+                        size(piece.rect.size.width + overhang, block.size.height + 2.0 * line_height),
+                    );
+                    window.with_content_mask(Some(gpui::ContentMask { bounds: mask }), paint);
+                } else {
+                    paint(window);
+                }
+            }
+        }
+    }
 }
 
 impl DocText {
@@ -1032,6 +1237,15 @@ impl Element for DocText {
         Element::prepaint(&mut self.text, None, None, bounds, state, window, cx);
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
         let layout = self.text.layout().clone();
+
+        if let Some(hits) = &self.math.hits {
+            for slot in &self.math.slots {
+                let src = slot.src.clone().unwrap_or(0..0);
+                if let Some(pieces) = slot_pieces(&layout, &slot.range) {
+                    hits.borrow_mut().extend(pieces.iter().map(|piece| MathHit { bounds: piece.rect, src: src.clone() }));
+                }
+            }
+        }
 
         if let Some(geoms) = &self.geoms {
             let mut geoms = geoms.borrow_mut();
@@ -1140,6 +1354,9 @@ impl Element for DocText {
         }
 
         Element::paint(&mut self.text, None, None, bounds, state, &mut (), window, cx);
+        if !self.math.slots.is_empty() {
+            self.math.paint(&layout, window, cx);
+        }
 
         // 光标画在文字之上;窗口失焦时不显示
         if let (Some(color), Some(rect)) = (self.caret_color, self.caret.as_ref().and_then(|c| c.rect.get()))
@@ -1150,13 +1367,9 @@ impl Element for DocText {
     }
 }
 
-fn set_selection(selection: &SelectionState, block_ix: usize, text: &str, start: usize, end: usize) {
-    *selection.borrow_mut() = Some(Selection::Inline {
-        block_ix,
-        start,
-        end,
-        text: text[start..end].to_string(),
-    });
+/// `text` 是选中的显示文字（行内公式已经换成线性文本）。
+fn set_selection(selection: &SelectionState, block_ix: usize, start: usize, end: usize, text: String) {
+    *selection.borrow_mut() = Some(Selection::Inline { block_ix, start, end, text });
 }
 
 fn copy_to_clipboard(text: &str, cx: &mut App) {
@@ -1166,6 +1379,7 @@ fn copy_to_clipboard(text: &str, cx: &mut App) {
 /// 渲染一段可选中的富文本(段落/标题/单元格)。`block_ix` 是阅读态选区的身份标识,
 /// `top_ix` 是所在顶层块的下标(编辑态的鼠标命中与选区按它归组),
 /// `cell` 是顶层表格单元格的位置(编辑态按格落光标)。
+/// 排好版的行内公式在显示文本里是一段透明占位，绘制时把公式画在占位所在的那一行上。
 #[allow(clippy::too_many_arguments)]
 fn selectable_block(
     id: impl Into<ElementId>,
@@ -1179,10 +1393,11 @@ fn selectable_block(
     line_h: f32,
     opts: &RenderOptions,
 ) -> AnyElement {
-    let flattened = flatten_inlines_styled(inlines, theme);
+    let flattened = Arc::new(flatten_inlines_with_math(inlines, theme, &opts.inline_math));
     let map = TextMap::Mapped {
         base: opts.ranges.get(top_ix).map_or(0, |r| r.start),
         entries: std::sync::Arc::new(flattened.map.clone()),
+        snap: std::sync::Arc::new(flattened.snap.clone()),
     };
     // 编辑态:编辑器选区(源码范围)落在这一段里的部分;阅读态:阅读选区(显示范围)
     let mut selections: Vec<Range<usize>> = Vec::new();
@@ -1206,7 +1421,7 @@ fn selectable_block(
     let styled = StyledText::new(flattened.text.clone()).with_runs(runs);
 
     let reader = (!opts.editing).then(|| {
-        let full_text = flattened.text.clone();
+        let flattened = flattened.clone();
         let segments = flattened.segments.clone();
         let links = flattened.links.clone();
         let link_ranges: Vec<Range<usize>> = links.iter().map(|(r, _)| r.clone()).collect();
@@ -1235,7 +1450,7 @@ fn selectable_block(
                     let byte = index_at(layout, position);
                     let (start, end) = if anchor_byte <= byte { (anchor_byte, byte) } else { (byte, anchor_byte) };
                     if start != end {
-                        set_selection(&selection, block_ix, &full_text, start, end);
+                        set_selection(&selection, block_ix, start, end, flattened.selected_text(start, end));
                         drag.dragged.set(true);
                         cx.notify(view_id);
                     }
@@ -1261,7 +1476,8 @@ fn selectable_block(
                     // 抬起位置与锚点不同(中间没有移动事件):按拖选处理
                     let byte = index_at(layout, position);
                     if byte != anchor_byte {
-                        set_selection(&selection, block_ix, &full_text, anchor_byte.min(byte), anchor_byte.max(byte));
+                        let (start, end) = (anchor_byte.min(byte), anchor_byte.max(byte));
+                        set_selection(&selection, block_ix, start, end, flattened.selected_text(start, end));
                         if let Some(Selection::Inline { text, .. }) = selection.borrow().as_ref() {
                             copy_to_clipboard(text, cx);
                         }
@@ -1269,13 +1485,13 @@ fn selectable_block(
                         return;
                     }
                     // 短行右侧空白处的位置会钳制到文本末尾:按最后一个字符处理
-                    let byte = byte.min(full_text.len().saturating_sub(1));
+                    let byte = byte.min(flattened.text.len().saturating_sub(1));
                     handle_click(
                         byte,
                         block_ix,
                         &segments,
                         &links,
-                        &full_text,
+                        &flattened,
                         &last_click,
                         &selection,
                         &toc,
@@ -1312,6 +1528,13 @@ fn selectable_block(
             caret_color: None,
             geoms: Some(opts.geoms.clone()),
             cell,
+            math: MathOverlay {
+                slots: flattened.math.clone(),
+                font: opts.math_font.clone(),
+                size: font_size,
+                color: base_color,
+                hits: Some(opts.math_hits.clone()),
+            },
         })
         .into_any_element()
 }
@@ -1324,7 +1547,7 @@ fn handle_click(
     block_ix: usize,
     segments: &[Segment],
     links: &[(Range<usize>, String)],
-    full_text: &str,
+    flattened: &Flattened,
     last_click: &LastClick,
     selection: &SelectionState,
     toc: &[crate::markdown::TocEntry],
@@ -1350,8 +1573,9 @@ fn handle_click(
         None => false,
     };
     if is_double {
-        if !full_text.is_empty() {
-            set_selection(selection, block_ix, full_text, 0, full_text.len());
+        let end = flattened.text.len();
+        if end > 0 {
+            set_selection(selection, block_ix, 0, end, flattened.selected_text(0, end));
             if let Some(Selection::Inline { text, .. }) = selection.borrow().as_ref() {
                 copy_to_clipboard(text, cx);
             }
@@ -1361,7 +1585,8 @@ fn handle_click(
     if let Some(segment) = seg_ix.and_then(|ix| segments.get(ix))
         && segment.kind.selectable_on_click()
     {
-        set_selection(selection, block_ix, full_text, segment.range.start, segment.range.end);
+        let (start, end) = (segment.range.start, segment.range.end);
+        set_selection(selection, block_ix, start, end, flattened.selected_text(start, end));
         return;
     }
     let link = links.iter().find(|(range, _)| range.contains(&byte)).map(|(_, url)| url.clone());
@@ -1406,9 +1631,10 @@ pub fn open_url(url: &str) {
 pub fn shaped_line_counter(
     theme: Theme,
     text_system: std::rc::Rc<gpui::WindowTextSystem>,
+    math: InlineMath,
 ) -> impl Fn(&[Inline], f32, f32) -> f32 {
     move |inlines, font_px, width| {
-        let flattened = flatten_inlines_styled(inlines, &theme);
+        let flattened = flatten_inlines_with_math(inlines, &theme, &math);
         if flattened.text.is_empty() {
             return 1.0;
         }
@@ -1610,6 +1836,20 @@ pub struct RenderOptions {
     pub on_zoom_mermaid: Option<Rc<dyn Fn(String)>>,
     /// 文档内查找的高亮;查找栏没开或没有匹配时为空。
     pub search: SearchMarks,
+    /// 公式的排版状态(缓存键 → 状态),渲染层与视图共享。
+    pub math_states: Rc<RefCell<std::collections::HashMap<u64, MathState>>>,
+    /// 请求后台排版一条公式(视图派发到后台线程);None 时公式一律按源码显示。
+    pub queue_math: Option<Rc<dyn Fn(MathRequest)>>,
+    /// 行内公式的来源（与折行计数用的是同一个，两边的占位才一致）。
+    pub inline_math: InlineMath,
+    /// 这一帧画出来的公式的位置（右键"复制 LaTeX"用）。
+    pub math_hits: MathHits,
+    /// 在 gpui 里绘制公式用的字体;没登记数学字体时为 None。
+    pub math_font: Option<MathFont>,
+    /// 公式显示成排版效果;false 时只显示源码。
+    pub math_typeset: bool,
+    /// 阅读区域的宽度(px):块级公式比它还宽时等比缩小。
+    pub text_width: f32,
 }
 
 impl RenderOptions {
@@ -1650,6 +1890,13 @@ impl RenderOptions {
             on_zoom_image: None,
             on_zoom_mermaid: None,
             search: SearchMarks::default(),
+            math_states: Rc::new(RefCell::new(std::collections::HashMap::new())),
+            queue_math: None,
+            inline_math: InlineMath::default(),
+            math_hits: Rc::new(RefCell::new(Vec::new())),
+            math_font: None,
+            math_typeset: false,
+            text_width: 0.0,
         }
     }
 }
@@ -1836,6 +2083,9 @@ fn render_block(ix: usize, blocks_slice: &[Block], block: &Block, theme: &Theme,
             Block::Heading { level, inlines } => {
                 render_heading(ix, *level, inlines, theme, &ctx, opts).into_any_element()
             }
+            Block::Paragraph(inlines) if crate::markdown::display_math(inlines).is_some() => {
+                render_math_block(ix, inlines, theme, &ctx, opts)
+            }
             Block::Paragraph(inlines) => render_paragraph(ix, inlines, theme, &ctx, opts).into_any_element(),
             Block::Code { lang, lines } => {
                 let lang_str = lang.as_deref().unwrap_or("");
@@ -1881,6 +2131,83 @@ enum Part {
 }
 
 /// 段落:纯文本直接渲染;含图片时图片独占固定槽位,其余内容按连续文本段,段间距 gap。
+/// 块级公式:排出来的逐字形绘制,居中,高度 = 基线以上 + 基线以下;还没排出来时先按源码显示;
+/// 排不出来时源码下面加一行原因。高度与高度表是同一种算法(见 `paragraph_height`)。
+fn render_math_block(ix: usize, inlines: &[Inline], theme: &Theme, ctx: &RenderCtx, opts: &RenderOptions) -> AnyElement {
+    let m = opts.metrics;
+    let Some(text) = crate::markdown::display_math(inlines) else {
+        return render_paragraph(ix, inlines, theme, ctx, opts).into_any_element();
+    };
+    // 设置里选了"线性文本"：整条公式显示成一行居中的文字
+    if opts.inline_math.linear {
+        let color = if ctx.quote_depth > 0 { theme.quote_fg } else { theme.text };
+        return div()
+            .flex()
+            .justify_center()
+            .w_full()
+            .child(selectable_block(("md-math", ix), ix, None, ctx.top_ix, inlines, theme, color, m.em(1.0), LINE_H, opts))
+            .into_any_element();
+    }
+    let source = crate::markdown::math_source(&text.s);
+    let request = MathRequest { key: math::key(source, true), latex: source.into(), display: true };
+    // 第一次见到这条公式:登记并请求后台排版
+    let state = opts
+        .math_font
+        .as_ref()
+        .filter(|_| opts.math_typeset)
+        .map(|_| {
+            opts.math_states.borrow_mut().entry(request.key).or_insert_with(|| {
+                if let Some(queue) = &opts.queue_math {
+                    queue(request.clone());
+                }
+                MathState::Queued
+            })
+            .clone()
+        });
+    match state {
+        Some(MathState::Ready(formula)) => {
+            let available = if opts.text_width > 1.0 { opts.text_width.min(COLUMN_W) } else { COLUMN_W };
+            let font_px = m.em(1.0) * math::display_scale(formula.width, m.em(1.0), available);
+            let font = opts.math_font.clone().expect("排出来的公式一定有数学字体");
+            let color = if ctx.quote_depth > 0 { theme.quote_fg } else { theme.text };
+            let ascent = formula.ascent * font_px;
+            let (hits, hit_src) = (opts.math_hits.clone(), text.src.clone().unwrap_or(0..0));
+            let row_h = px((formula.ascent + formula.descent) * font_px);
+            div()
+                .flex()
+                .justify_center()
+                .w_full()
+                .h(row_h)
+                .child(div().flex_none().w(px(formula.width * font_px)).h(row_h).child(canvas(
+                    move |bounds, _, _| {
+                        hits.borrow_mut().push(MathHit {
+                            bounds: Bounds::new(bounds.origin, size(bounds.size.width, row_h)),
+                            src: hit_src.clone(),
+                        })
+                    },
+                    move |bounds, _, window, cx| {
+                        math::paint(&formula, bounds.origin + point(px(0.), px(ascent)), font_px, color, &font, window, cx)
+                    },
+                )))
+                .into_any_element()
+        }
+        Some(MathState::Failed(reason)) => div()
+            .flex()
+            .flex_col()
+            .child(render_paragraph(ix, inlines, theme, ctx, opts))
+            .child(
+                div()
+                    .pt(px(m.math_error_gap()))
+                    .text_size(px(m.math_error_font()))
+                    .line_height(px(m.math_error_line()))
+                    .text_color(theme.math_error)
+                    .child(format!("公式排不出来：{reason}")),
+            )
+            .into_any_element(),
+        _ => render_paragraph(ix, inlines, theme, ctx, opts).into_any_element(),
+    }
+}
+
 fn render_paragraph(ix: usize, inlines: &[Inline], theme: &Theme, ctx: &RenderCtx, opts: &RenderOptions) -> gpui::Div {
     let m = opts.metrics;
     let color = if ctx.quote_depth > 0 { theme.quote_fg } else { theme.text };
@@ -2694,6 +3021,7 @@ fn caret_line(ix: usize, theme: &Theme, opts: &RenderOptions) -> AnyElement {
             caret_color: opts.caret_on.then_some(theme.text),
             geoms: Some(opts.geoms.clone()),
             cell: None,
+            math: MathOverlay::default(),
         })
         .into_any_element()
 }
@@ -3142,6 +3470,7 @@ fn render_live_block(block: &Block, theme: &Theme, opts: &RenderOptions) -> gpui
         caret_color: opts.caret_on.then_some(theme.text),
         geoms: Some(opts.geoms.clone()),
         cell: None,
+        math: MathOverlay::default(),
     };
 
     let mut el = if spec.mono_box {
@@ -3247,6 +3576,7 @@ fn live_cell(
             caret_color: opts.caret_on.then_some(theme.text),
             geoms: Some(opts.geoms.clone()),
             cell: Some(pos),
+            math: MathOverlay::default(),
         })
         .into_any_element()
 }
@@ -3315,6 +3645,7 @@ fn source_text(
             caret_color: None,
             geoms: Some(opts.geoms.clone()),
             cell: None,
+            math: MathOverlay::default(),
         })
         .into_any_element()
 }
@@ -3907,7 +4238,7 @@ mod tests {
             (8..11, source.find("链").unwrap()..source.find("链").unwrap() + "链".len()),
         ];
         assert_eq!(entries, vec![(0..3, 2..5), (3..8, 7..12), (8..11, 13..16)]);
-        let mapped = TextMap::Mapped { base: 100, entries: std::sync::Arc::new(entries.clone()) };
+        let mapped = TextMap::Mapped { base: 100, entries: std::sync::Arc::new(entries.clone()), snap: Default::default() };
         let display = "粗 和 链";
         assert_eq!(display.len(), 11);
         // 显示字节落在两个片段之间时归到前一个片段
@@ -3924,8 +4255,17 @@ mod tests {
         assert_eq!(mapped.display_ranges(&(0..1), display).len(), 0, "选区在语法符号上:没有可高亮的显示文字");
         // 落在所有片段之后停在最后一个片段末尾;没有片段时是块的起点
         assert_eq!(mapped.to_source(source, 50), 16);
-        let bare = TextMap::Mapped { base: 7, entries: std::sync::Arc::new(Vec::new()) };
-        assert_eq!(bare.to_source(source, 3), 7);
+        let bare = TextMap::Mapped { base: 7, entries: std::sync::Arc::new(Vec::new()), snap: Default::default() };
+        // 行内公式的占位：点在前半对到公式开头，点在后半对到公式结尾
+        let entries = vec![(3..9, 40..48)];
+        let snapped = TextMap::Mapped { base: 0, entries: std::sync::Arc::new(entries), snap: std::sync::Arc::new(vec![3..9]) };
+        let source = "x".repeat(48);
+        assert_eq!(snapped.to_source(&source, 3), 40);
+        assert_eq!(snapped.to_source(&source, 5), 40);
+        assert_eq!(snapped.to_source(&source, 6), 48);
+        assert_eq!(snapped.to_source(&source, 9), 48);
+        assert_eq!(snapped.to_source(&source, 10), 47, "占位之后的字节照常按比例对应");
+        assert_eq!(bare.to_source(&source, 3), 7);
         // 源码形态:显示文本就是源码
         let live = TextMap::Source { base: 10 };
         assert_eq!(live.to_source("0123456789abc", 2), 12);

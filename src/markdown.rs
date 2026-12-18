@@ -745,7 +745,8 @@ pub fn flatten_inlines(inlines: &[Inline]) -> String {
                     out.push_str(label);
                     out.push(']');
                 }
-                Inline::Math(text) => out.push_str(text),
+                // 公式给线性文本：目录标题、纯文本复制里读得懂
+                Inline::Math(text) => out.push_str(&crate::math::linear(inline_math_source(&text.s))),
             }
         }
     }
@@ -772,17 +773,22 @@ pub type LineCounter<'a> = &'a dyn Fn(&[Inline], f32, f32) -> f32;
 /// 图片尺寸回调:文档里的图片地址 → 版面区域(渲染层用同一个回调,两边高度一致)。
 pub type ImageSizer<'a> = &'a dyn Fn(&str) -> ImageBox;
 
-/// 估算块高度需要的两个外部输入:折行计数与图片尺寸。
+/// 公式尺寸回调:带定界符的原文 + 可用宽度 → 整块的内容高度(px)。
+/// 还没排出来返回 None(调用方按源码文字折行估算);排出来的是公式高度,排不出来的是源码行数加错误提示。
+pub type MathSizer<'a> = &'a dyn Fn(&str, f32, &Metrics) -> Option<f32>;
+
+/// 估算块高度需要的三个外部输入:折行计数、图片尺寸、公式尺寸。
 #[derive(Clone, Copy)]
 pub struct Sizer<'a> {
     pub lines: LineCounter<'a>,
     pub image: ImageSizer<'a>,
+    pub math: MathSizer<'a>,
 }
 
 impl<'a> Sizer<'a> {
-    /// 只提供折行计数,图片一律按说明框算(手头没有图片信息的场合)。
+    /// 只提供折行计数,图片一律按说明框算、公式一律按源码算(手头没有这些信息的场合)。
     pub fn with_lines(lines: LineCounter<'a>) -> Self {
-        Self { lines, image: &|_| ImageBox::Note }
+        Self { lines, image: &|_| ImageBox::Note, math: &|_, _, _| None }
     }
 
     /// 按字符宽度估算折行。
@@ -820,9 +826,33 @@ pub fn marker_digits(ordered: bool, start: u64, item_count: usize) -> usize {
     }
 }
 
+/// 段落里只有一个 `$$…$$`:整段是一条独立成块的公式(解析器把它给成行内事件)。
+/// 返回带定界符的原文。
+pub fn display_math(inlines: &[Inline]) -> Option<&Text> {
+    match inlines {
+        [Inline::Math(text)] if text.s.starts_with("$$") => Some(text),
+        _ => None,
+    }
+}
+
+/// `$…$`、`$$…$$` 里的 LaTeX 源码(去掉定界符)。
+pub fn inline_math_source(text: &str) -> &str {
+    text.trim_matches('$').trim()
+}
+
+/// `$$…$$` 里的 LaTeX 源码(去掉定界符)。
+pub fn math_source(text: &str) -> &str {
+    let inner = text.strip_prefix("$$").unwrap_or(text);
+    inner.strip_suffix("$$").unwrap_or(inner).trim()
+}
+
 /// 含图片的段落高度:每张图片独占一块,其余内容按连续文本段折行,段间隔 gap。
+/// 块级公式按 `math` 回调给的高度算(没排出来时也按源码折行)。
 pub fn paragraph_height(inlines: &[Inline], m: &Metrics, width: f32, sizer: Sizer) -> f32 {
-    let Sizer { lines: count, image } = sizer;
+    let Sizer { lines: count, image, math } = sizer;
+    if let Some(height) = display_math(inlines).and_then(|text| math(&text.s, width, m)) {
+        return height;
+    }
     let mut total = 0.0f32;
     let mut parts = 0usize;
     let mut text: Vec<Inline> = Vec::new();
@@ -885,7 +915,7 @@ fn table_height(
 }
 
 fn est_block_height(block: &Block, m: &Metrics, width: f32, ctx: EstCtx, sizer: Sizer) -> f32 {
-    let count = sizer.lines;
+    let (count, math) = (sizer.lines, sizer.math);
     match block {
         Block::Heading { level, inlines } => {
             let (mt, mb) = est_margins(ctx, m, m.heading_space_above(*level));
@@ -934,7 +964,12 @@ fn est_block_height(block: &Block, m: &Metrics, width: f32, ctx: EstCtx, sizer: 
             let _ = blocks;
             m.gap()
         }
-        Block::Math(text) => count(&[Inline::Text(text.clone().into())], m.code_font(), width).max(1.0),
+        Block::Math(text) => {
+            let (mt, mb) = est_margins(ctx, m, m.gap());
+            let content = math(text, width, m)
+                .unwrap_or_else(|| count(&[Inline::Text(text.clone().into())], m.code_font(), width).max(1.0) * m.line());
+            mt + content + mb
+        }
         Block::Rule => {
             let (mt, _) = est_margins(ctx, m, m.rule_space());
             mt + 2.0 + if ctx.in_container { 0.0 } else { m.rule_space() }
@@ -1777,6 +1812,7 @@ let blocks = parse(&source);
                 "b.png" => ImageBox::Note,
                 _ => panic!("unexpected url {url}"),
             },
+            math: &|_, _, _| None,
         };
         let inlines = vec![
             Inline::Image { alt: "a".into(), url: "a.png".into() },

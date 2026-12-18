@@ -1,6 +1,7 @@
 //! typemark 库入口：markdown 解析 + GPUI 渲染，供集成测试与二进制复用。
 
 pub mod attachments;
+pub mod math;
 pub mod commands;
 pub mod config;
 pub mod dialog;

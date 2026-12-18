@@ -55,6 +55,13 @@ A single binary, a native window, rendered directly on the GPU.
   current one emphasized, an `n/m` counter and a case-sensitive toggle; Enter /
   Shift+Enter and F3 / Shift+F3 step through matches and scroll them into view, in both
   preview and edit mode;
+- **LaTeX math typesetting**: inline `$…$` and display `$$…$$` formulas are typeset in the
+  background by a built-in engine (typst + mitex) and drawn glyph by glyph — real text, no
+  SVG and no bitmaps, recoloured by the theme and crisp at any zoom; Chinese inside a formula
+  falls back to the system fonts. Click a formula to select it as a whole; copying gives readable
+  linear text (`(−b ± √(b^2 − 4ac))/(2a)`), and the context menu offers "复制 LaTeX" (copy LaTeX).
+  A formula that cannot be typeset stays as its source (a display formula also prints the reason
+  underneath), and a setting switches all formulas to linear text;
 - **Built-in Mermaid rendering**: pure Rust (23 diagram types), no Node, browser or
   mmdc required;
 - **YAML frontmatter** is skipped automatically — open Obsidian notes directly;
@@ -111,8 +118,9 @@ A single binary, a native window, rendered directly on the GPU.
 - **Light and fast**: about 0.25 s cold start to first frame (on hybrid-GPU machines the
   unusable NVIDIA Vulkan driver is skipped automatically; set `vulkan_icd = "all"` to
   disable), ~35 MB idle memory, near-zero idle CPU;
-- **Zero runtime dependencies**: a single binary, Mermaid without Node, built-in
-  image decoding; syntax highlighting is a built-in lightweight lexer — no
+- **Zero runtime dependencies**: a single binary, Mermaid without Node, the math typesetting
+  engine (typst, the mitex spec and the math font) compiled in — no TeX distribution, no
+  browser; built-in image decoding; syntax highlighting is a built-in lightweight lexer — no
   third-party parser, no WebView.
 
 <div align="center">
@@ -155,6 +163,12 @@ integrated graphics, typemark 0.1.1 (the build measured) vs Typora 1.14.9 (Elect
   document".
 - **Reproduce**: the scripts, sample documents and full instructions live in
   [benchmarks/](benchmarks/); one command re-runs the whole comparison.
+- **What changed in the 0.1.5 development build** (2026-12-19, same machine and documents,
+  typemark only): with the settings page (gpui-component) and math typesetting (typst) added,
+  the binary grew from 42 MB to 96 MB (79 MB after `strip`, 22 MB after `xz`); launch to window
+  shown is 0.18 s / 0.25 s, no slower; memory (PSS) is about 113 MB / 125 MB — the extra 15 MB
+  is pages mapped from the executable (code and read-only data), shared between windows. The whole
+  table, Typora included, will be re-measured for the 0.1.5 release.
 
 ## Install
 
@@ -258,6 +272,10 @@ typemark --selfcheck # headless logic self-check (parsing + element tree)
   view, in edit mode it goes after the block holding the caret; one undo reverts it.
   Screenshots are stored as `image-YYYYMMDD-HHMMSS.ext`, copied or dropped files keep
   their name, and existing files are never overwritten; text is still pasted as text.
+- Math: `$…$` is an inline formula; `$$…$$` on a line of its own becomes a centred display
+  formula. In preview mode click a formula to select it as a whole, `Ctrl+C` copies it as
+  linear text, and the context menu's "复制 LaTeX" copies the source; in edit mode the block
+  under the caret shows the formula source.
 
 ### Shortcuts
 
@@ -315,6 +333,8 @@ zoom = 1.0
 fence_autoclose = true
 # Blink the caret while editing.
 caret_blink = true
+# Show formulas "typeset" (default) or as "linear" text.
+math_display = "typeset"
 ```
 
 Image lookup order: `document directory → the configured attachment directories (in order) → placeholder`.
@@ -337,6 +357,9 @@ render.rs ──▶ GPUI element tree (nested divs + StyledText rich text)
                 │  text: DocText custom element (pointer shape / drag selection / caret / geometry registry)
                 │  block under the caret: the same source shown with that block's typography (Live Preview)
                 │  tables: stay rendered, only the cell under the caret shows its inline source
+                │  math: the math/ module typesets with typst + mitex in the background and hands the
+                │        glyph list to the text engine; an inline formula is a transparent placeholder
+                │        in the text flow with its glyphs painted on top, on the baseline
                 ▼
            GPU paint (gpui 0.3 + wgpu → Vulkan; Wayland / X11 window)
 ```
@@ -378,7 +401,7 @@ Checkboxes mark what the current version already supports.
 - [x] **GFM**: tables, task lists, strikethrough;
 - [x] **Built-in Mermaid rendering** (pure Rust, 23 diagram types);
 - [x] **Footnotes**: dimmed inline references, definitions merged into a section at the end;
-- [ ] **LaTeX math typesetting** (typeset by typst): formulas are currently shown verbatim in monospace;
+- [x] **LaTeX math typesetting** (typst + mitex locally, painted glyph by glyph, copied as linear text);
 - [x] **Outline sidebar**;
 - [x] **In-document search** (find bar, no replace);
 - [x] **Paste images to disk with relative paths**: pasted images are saved next to the
@@ -428,7 +451,14 @@ support, …) are listed under [Known limitations](#known-limitations).
   `kdialog` or `zenity`; with none of them, "Open…" does nothing;
 - `[[note]]` wiki links don't navigate yet (`![[image.png]]` embeds work);
 - pasting and dropping accept png / jpg / gif / webp / bmp / svg images only; formats the
-  viewer cannot show, such as TIFF, are reported and not inserted.
+  viewer cannot show, such as TIFF, are reported and not inserted;
+- a formula is one unit in the layout: an inline formula that doesn't fit the rest of its line
+  moves to the next line as a whole, and one wider than a full line continues on the next line,
+  cut between glyphs; tall inline formulas (`\dfrac`, small inline matrices) shrink a little, and
+  one that would have to shrink below 70% (an underbrace) shows as source; a display formula
+  wider than the reading column is scaled down to fit; labelled arrows such as `\xrightarrow`
+  don't stretch with the label; unsupported commands (like `\begin{Vmatrix}`) show as source
+  with a note.
 
 ## Related projects
 
@@ -443,6 +473,11 @@ support, …) are listed under [Known limitations](#known-limitations).
 ## License
 
 [MIT](LICENSE) © 2026 fuqiangnian
+
+The math feature brings in third-party resources of their own — the mitex spec files
+(Apache-2.0) and the New Computer Modern Math font (GUST Font License 1.0); their licenses
+and the changes made to upstream are listed in
+[`src/math/spec/NOTICE.md`](src/math/spec/NOTICE.md).
 
 Keywords: Markdown editor, Markdown reader, Live Preview, WYSIWYG, Typora,
 Obsidian, GPU-rendered, GPUI, Linux desktop app, open source.

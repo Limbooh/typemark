@@ -34,8 +34,9 @@ pub fn content_key(source: &str) -> u64 {
     h
 }
 
-/// 系统字体库(只加载一次,后续渲染复用):mermaid 文字标签排版用。
-fn system_fontdb() -> usvg::fontdb::Database {
+/// 系统字体库(只加载一次,后续复用):mermaid 文字标签排版用,公式里的中文也从这里找正文字体。
+/// 第一次调用要扫一遍系统字体(几百毫秒),只能放在后台线程。
+pub(crate) fn system_fontdb() -> usvg::fontdb::Database {
     static DB: std::sync::OnceLock<usvg::fontdb::Database> = std::sync::OnceLock::new();
     DB.get_or_init(|| {
         let mut db = usvg::fontdb::Database::new();
