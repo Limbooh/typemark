@@ -3679,43 +3679,28 @@ impl Viewer {
             .child(self.mode_switch(cx))
     }
 
-    /// 菜单栏右侧的模式切换:两个图标按钮(预览=眼睛,编辑=铅笔),当前模式高亮,
-    /// 悬停给出提示。Ctrl+E 与视图菜单是同一个动作。
+    /// 菜单栏右上角的模式切换:一个图标表示当前状态(预览=眼睛,编辑=铅笔),点击切到
+    /// 另一个模式。Ctrl+E 与视图菜单是同一个动作。
     fn mode_switch(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let t = &self.theme;
-        let segment = |id: &'static str,
-                       icon: &'static [u8],
-                       tip_text: &'static str,
-                       edit: bool,
-                       cx: &mut Context<Self>| {
-            let active = self.edit_mode == edit;
-            let (hover_bg, fg, active_bg, active_fg) =
-                (t.chrome_hover_bg, t.chrome_fg, t.sidebar_active_bg, t.sidebar_active_fg);
-            let theme = t.clone();
-            div()
-                .id(id)
-                .p(px(4.))
-                .rounded(px(5.))
-                .cursor_pointer()
-                .when(active, move |el| el.bg(active_bg))
-                .when(!active, move |el| el.hover(move |style| style.bg(hover_bg)))
-                .on_click(cx.listener(move |viewer, _event, _window, cx| viewer.set_edit_mode(edit, cx)))
-                .tooltip(tip(tip_text, theme))
-                .child(gpui::svg().data(icon).size(px(14.)).text_color(if active { active_fg } else { fg }))
-                .into_any_element()
+        let (hover_bg, fg, border) = (t.chrome_hover_bg, t.chrome_fg, t.border);
+        let (icon, tip_text) = if self.edit_mode {
+            (ICON_PENCIL, "编辑模式（点击切换到预览）")
+        } else {
+            (ICON_EYE, "预览模式（点击切换到编辑）")
         };
+        let theme = t.clone();
         div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(2.))
-            .mr(px(6.))
-            .p(px(2.))
-            .rounded(px(7.))
+            .id("mode-toggle")
+            .p(px(4.))
+            .rounded(px(6.))
             .border_1()
-            .border_color(t.border)
-            .child(segment("mode-preview", ICON_EYE, "预览模式（只读）", false, cx))
-            .child(segment("mode-edit", ICON_PENCIL, "编辑模式", true, cx))
+            .border_color(border)
+            .cursor_pointer()
+            .hover(move |style| style.bg(hover_bg))
+            .on_click(cx.listener(|viewer, _event, _window, cx| viewer.set_edit_mode(!viewer.edit_mode, cx)))
+            .tooltip(tip(tip_text, theme))
+            .child(gpui::svg().data(icon).size(px(14.)).text_color(fg))
             .into_any_element()
     }
 

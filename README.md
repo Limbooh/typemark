@@ -2,7 +2,7 @@
 
 # typemark
 
-**用 GPU 渲染的 Markdown 阅读器，带 Live Preview 原地编辑。**
+**用 GPU 渲染的 Markdown 编辑器与阅读器，带 Live Preview 原地编辑。**
 
 *Typemark is a GPU-rendered Markdown reader & editor for Linux — Typora-style
 typography for reading, Obsidian-style in-place editing for writing —
@@ -48,7 +48,8 @@ typemark 选了第三条路——**默认就是排好版的纸**，想改哪里�
 
 **编辑**
 
-- **Live Preview 原地编辑**：默认是只读的预览模式；Ctrl+E 或右上角的图标切换后，光标所在的块按
+- **Live Preview 原地编辑**：默认是只读的预览模式；Ctrl+E 或右上角的状态图标
+  （眼睛 = 预览、铅笔 = 编辑，点一下换到另一边）后，光标所在的块按
   Markdown 源码形态显示（语法符号淡显、行内样式保留、代码块与阅读态一样按词法上色，
   排版规格不变），其余块照常渲染；光标移走，该块立刻回到渲染效果；
 - **按块结构工作的按键**：段落/标题回车另起一块；列表、引用回车自动续写标记
@@ -331,3 +332,6 @@ GPUI 不内置文本输入控件，typemark 自己实现了光标、选区、增
 ## 许可证
 
 [MIT](LICENSE) © 2026 fuqiangnian
+
+关键词：Markdown 编辑器、Markdown 阅读器、Live Preview、所见即所得、Typora、Obsidian、
+GPU 渲染、GPUI、Linux 桌面应用、开源。

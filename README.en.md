@@ -58,7 +58,8 @@ A single binary, a native window, rendered directly on the GPU.
 **Editing**
 
 - **Live Preview in-place editing**: read-only preview by default. Press Ctrl+E or
-  click the icon toggle in the top-right corner, and the block under the caret is
+  click the status icon in the top-right corner (eye = preview, pencil = edit — one
+  click switches to the other), and the block under the caret is
   shown as Markdown source (syntax characters dimmed, inline styles kept, code blocks
   lexically highlighted just like in reading mode) while every other block stays
   rendered; move the caret away and the block snaps back to its rendered form;
@@ -403,3 +404,6 @@ support, …) are listed under [Known limitations](#known-limitations).
 ## License
 
 [MIT](LICENSE) © 2026 fuqiangnian
+
+Keywords: Markdown editor, Markdown reader, Live Preview, WYSIWYG, Typora,
+Obsidian, GPU-rendered, GPUI, Linux desktop app, open source.
