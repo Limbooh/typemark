@@ -141,6 +141,18 @@ mod tests {
         assert_eq!(find("straße", "straße", false), vec![(0, 7)]);
     }
 
+    /// 大文档上的匹配耗时。平时不跑：`cargo test --release --lib large_document -- --ignored --nocapture`。
+    #[test]
+    #[ignore = "性能基准，手动运行"]
+    fn large_document_search_timing() {
+        let Ok(text) = std::fs::read_to_string("benchmarks/large/large.md") else { return };
+        for (query, case_sensitive) in [("the", true), ("the", false), ("Markdown", false), ("的", true), ("zz", false)] {
+            let started = std::time::Instant::now();
+            let matches = Matches::find(&text, query, case_sensitive);
+            eprintln!("{:?} case_sensitive={case_sensitive}: {} 处, {:?}", query, matches.len(), started.elapsed());
+        }
+    }
+
     #[test]
     fn navigation_wraps_around() {
         let m = Matches::find("a b a b a", "a", true);
