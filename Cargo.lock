@@ -6889,6 +6889,7 @@ dependencies = [
  "gpui-kit-assets",
  "gpui_platform",
  "image",
+ "jiff 0.2.46",
  "libc",
  "mermaid-rs-renderer",
  "pulldown-cmark",

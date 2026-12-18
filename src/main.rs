@@ -52,6 +52,7 @@ use typemark::theme::{
 };
 
 mod find;
+mod paste;
 mod settings;
 
 use gpui::{
@@ -345,10 +346,18 @@ fn main() {
             if let Some(action) = debug_startup_action() {
                 let debug_viewer = viewer.clone();
                 let debug_query = std::env::var("TYPEMARK_DEBUG_FIND").ok().filter(|q| !q.is_empty());
+                let debug_image = std::env::var("TYPEMARK_DEBUG_PASTE_IMAGE")
+                    .ok()
+                    .filter(|path| !path.is_empty())
+                    .map(PathBuf::from);
                 window
                     .spawn(cx, async move |cx| {
                         cx.background_executor().timer(std::time::Duration::from_millis(1500)).await;
                         let _ = cx.update(|window, cx| {
+                            if let Some(path) = debug_image {
+                                debug_viewer.update(cx, |viewer, cx| viewer.debug_paste_image(&path, window, cx));
+                                return;
+                            }
                             window.dispatch_action(action, cx);
                             if let Some(query) = debug_query {
                                 debug_viewer.update(cx, |viewer, cx| viewer.debug_find_query(&query, window, cx));
@@ -378,8 +387,9 @@ enum MenuKind {
     Context,
 }
 
-/// 开发自检:调试构建下设 `TYPEMARK_DEBUG_ACTION=open|save-as|settings|find`,启动一秒半后自动派发一次
-/// 该动作,用来手工检查原生文件对话框、设置页和查找栏(配合 `TYPEMARK_DEBUG_FIND=词` 预填查找词)。
+/// 开发自检:调试构建下设 `TYPEMARK_DEBUG_ACTION=open|save-as|settings|find|paste`,启动一秒半后自动派发一次
+/// 该动作,用来手工检查原生文件对话框、设置页、查找栏和粘贴(`paste` 读的是系统剪贴板;
+/// 配合 `TYPEMARK_DEBUG_FIND=词` 预填查找词、`TYPEMARK_DEBUG_PASTE_IMAGE=路径` 指定一张图片而不碰剪贴板)。
 /// 发布构建里没有这段。
 #[cfg(debug_assertions)]
 fn debug_startup_action() -> Option<Box<dyn gpui::Action>> {
@@ -388,6 +398,7 @@ fn debug_startup_action() -> Option<Box<dyn gpui::Action>> {
         Ok("save-as") => Some(Box::new(SaveFileAs)),
         Ok("settings") => Some(Box::new(Settings)),
         Ok("find") => Some(Box::new(Find)),
+        Ok("paste") => Some(Box::new(Paste)),
         _ => None,
     }
 }
@@ -505,6 +516,12 @@ struct Viewer {
     /// 当前项还差几拍才滚到位(预览模式要先滚到块、下一帧才对得到行)。
     find_reveal: u8,
     _find_subscriptions: Vec<gpui::Subscription>,
+    /// 粘贴图片时文档还没有保存路径:等"另存为"存好了再存这些图片。
+    pending_images: Option<Vec<paste::PendingImage>>,
+    /// 有文件正拖过窗口:沿窗口内缘画一圈虚线框,提示松手就能打开 / 插入。
+    drag_hover: Rc<Cell<bool>>,
+    /// 预览模式下刚接到文末的内容(粘贴的图片)还要滚到视口顶部,差几拍。
+    reveal_block: Option<paste::RevealBlock>,
     /// 配置的内存副本：设置界面改动后写回磁盘。
     config: config::Config,
     show_sidebar: bool,
@@ -654,6 +671,9 @@ impl Viewer {
             find_case_sensitive: false,
             find_reveal: 0,
             _find_subscriptions: Vec::new(),
+            pending_images: None,
+            drag_hover: Rc::new(Cell::new(false)),
+            reveal_block: None,
             show_sidebar: true,
             config,
             focus_handle: cx.focus_handle(),
@@ -755,6 +775,9 @@ impl Viewer {
         self.sticky_x = None;
         self.caret_wrap_start = false;
         self.selecting = false;
+        // 换了文档:等着的粘贴图片、还差的滚动拍数都作废
+        self.pending_images = None;
+        self.reveal_block = None;
         self.apply_parsed(doc);
         self.mermaid.borrow_mut().clear();
         self.mermaid_inflight.borrow_mut().clear();
@@ -1408,21 +1431,6 @@ impl Viewer {
         self.edit(|buf| buf.delete_selection(), window, cx);
     }
 
-    fn paste(&mut self, _action: &Paste, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.editing() {
-            return;
-        }
-        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-            // 单元格里:竖线转义、换行并成空格;行尾少写的格先补到行上
-            let text = if self.active_cell().is_some() {
-                self.materialize_cell(window, cx);
-                table::escape(&text)
-            } else {
-                text
-            };
-            self.edit(|buf| buf.type_text(&text), window, cx);
-        }
-    }
 
     fn select_all(&mut self, _action: &SelectAll, _window: &mut Window, cx: &mut Context<Self>) {
         if !self.editing() {
@@ -1460,22 +1468,26 @@ impl Viewer {
                 }
                 Pick::Cancelled => None,
             };
-            viewer.update(cx, |viewer, cx| match picked.map(dialog::with_markdown_ext) {
-                // 路径先记下:写盘失败时"重试保存"直接写同一个文件,不用再选一次
-                Some(path) => {
-                    viewer.file_path = Some(path.clone());
-                    viewer.write_to(&path, cx)
-                }
-                None => viewer.save_cancelled(cx),
-            })?;
+            cx.update(|window, cx| {
+                viewer.update(cx, |viewer, cx| match picked.map(dialog::with_markdown_ext) {
+                    // 路径先记下:写盘失败时"重试保存"直接写同一个文件,不用再选一次
+                    Some(path) => {
+                        viewer.file_path = Some(path.clone());
+                        viewer.write_to(&path, cx);
+                        viewer.resume_pending_images(window, cx);
+                    }
+                    None => viewer.save_cancelled(window, cx),
+                })
+            })??;
             anyhow::Ok(())
         })
         .detach();
     }
 
-    /// 另存为被取消:"保存并退出"不退了,留在原处(退出确认层还开着)。
-    fn save_cancelled(&mut self, cx: &mut Context<Self>) {
+    /// 另存为被取消:"保存并退出"不退了,留在原处(退出确认层还开着);等着的粘贴图片不要了。
+    fn save_cancelled(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.quit_after_save = false;
+        self.drop_pending_images(window, cx);
         cx.notify();
     }
 
@@ -3262,6 +3274,13 @@ impl Render for Viewer {
         if self.find_reveal > 0 {
             self.reveal_find_match(window, cx);
         }
+        if self.reveal_block.is_some() {
+            self.reveal_block_top(window, cx);
+        }
+        // 上一次拖放已经结束(松手、拖出窗口、被取消):撤掉拖放提示框
+        if self.drag_hover.get() && !cx.has_active_drag() {
+            self.drag_hover.set(false);
+        }
         // 标题:当前文件名 - Typemark(变了才重新设置)
         self.sync_title(window);
         // 本帧显示中的图片记为"最近使用",缓存淘汰时保留它们;文本几何登记表每帧重建
@@ -3333,6 +3352,7 @@ impl Render for Viewer {
             search: self.find_marks(),
         };
         let dirty = self.dirty;
+        let drag_hover = self.drag_hover.clone();
 
         // 编辑模式的鼠标监听(铺在文档区最上层)
         let mouse_layer = self.edit_mode.then(|| self.edit_mouse_canvas(cx));
@@ -3364,6 +3384,17 @@ impl Render for Viewer {
             .flex_col()
             .bg(self.theme.bg)
             .text_color(self.theme.text)
+            // 拖文件进来:整个窗口都是放置区。拖动经过时记下状态并请求重绘,虚线框在帧末画(不占布局)
+            .relative()
+            .on_drag_move::<gpui::ExternalPaths>(move |_, _, cx| {
+                if !drag_hover.get() {
+                    drag_hover.set(true);
+                    cx.notify(view_id);
+                }
+            })
+            .on_drop(cx.listener(|viewer, paths: &gpui::ExternalPaths, window, cx| {
+                viewer.drop_paths(paths, window, cx)
+            }))
             // 快捷键动作（焦点在根节点上，菜单项点击也派发到这里，逻辑只有一份）
             .on_action(cx.listener(Viewer::insert_tab))
             .on_action(cx.listener(Viewer::open_file_dialog))
@@ -3629,6 +3660,10 @@ impl Render for Viewer {
                             ),
                     ),
             )
+            // 有文件拖过窗口:沿窗口内缘描一圈虚线框
+            .children(self.drag_hover.get().then(|| {
+                div().absolute().inset_0().border_2().border_dashed().border_color(self.theme.link)
+            }))
             // 有未保存的修改却要退出:盖在整个窗口上的确认层
             .children(self.show_settings.then(|| self.settings_overlay(cx)))
             .children(self.zoom_overlay(cx))
@@ -5038,5 +5073,300 @@ mod tests {
         cx.update(|window, cx| handle.focus(window, cx));
         cx.simulate_keystrokes("f3");
         assert_eq!(find_state(&viewer, cx).0, "needle", "F3 带着上次的查找词重新打开");
+    }
+
+    // ──────────────── 图片粘贴与拖放 ────────────────
+
+    /// 3×2 像素的 PNG(74 字节)。
+    fn tiny_png() -> Vec<u8> {
+        const HEX: &str = "89504e470d0a1a0a0000000d49484452000000030000000208060000009d74661a000000114944415478da63f81fc0f01f8619903900b4ce0dd5f684f2720000000049454e44ae426082";
+        (0..HEX.len()).step_by(2).map(|i| u8::from_str_radix(&HEX[i..i + 2], 16).unwrap()).collect()
+    }
+
+    fn png_clipboard() -> ClipboardItem {
+        ClipboardItem::new_image(&gpui::Image { format: gpui::ImageFormat::Png, bytes: tiny_png(), id: 0 })
+    }
+
+    /// 把一组文件按"拖进窗口"交给窗口:先进到窗口中间,再在那里松手。
+    fn drop_files(cx: &mut VisualTestContext, paths: Vec<PathBuf>) {
+        use gpui::{ExternalPaths, FileDropEvent, InputEvent as _, point};
+        cx.update(|window, cx| {
+            let position = point(px(300.), px(300.));
+            window.dispatch_event(
+                FileDropEvent::Entered { position, paths: ExternalPaths(paths.into_iter().collect()) }.to_platform_input(),
+                cx,
+            );
+            window.dispatch_event(FileDropEvent::Submit { position }.to_platform_input(), cx);
+        });
+    }
+
+    fn notification_count(cx: &mut VisualTestContext) -> usize {
+        cx.update(|window, cx| gpui_component::WindowExt::notifications(window, cx).len())
+    }
+
+    /// 目录下的文件名(排序后);目录不存在就是空。
+    fn files_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .map(|entries| entries.map(|entry| entry.unwrap().file_name().to_string_lossy().to_string()).collect())
+            .unwrap_or_default();
+        names.sort();
+        names
+    }
+
+    /// 与正式窗口同构(组件库 Root 包着 Viewer,右上角能弹提示),文档已经存在 `path`。
+    fn viewer_with_file_under_component_root<'a>(
+        cx: &'a mut TestAppContext,
+        path: &Path,
+        config: config::Config,
+    ) -> (gpui::Entity<Viewer>, &'a mut VisualTestContext) {
+        let theme = Theme::new(ThemeName::Light, "Noto Sans".into(), "DejaVu Sans Mono".into(), None);
+        cx.update(|cx| {
+            bind_keys(cx);
+            gpui_component::init(cx);
+            sync_component_theme(&theme, cx);
+        });
+        let source = std::fs::read_to_string(path).unwrap();
+        let name = file_name_of(path);
+        let base_dir = path.parent().map(|p| p.to_path_buf());
+        let (root, cx) = cx.add_window_view(|window, cx| {
+            let viewer = cx.new(|cx| {
+                Viewer::new(source, name.clone(), name, theme, base_dir, Arc::new(Vec::new()), config, Some(path.to_path_buf()), cx)
+            });
+            gpui_component::Root::new(viewer, window, cx)
+        });
+        let viewer = root.read_with(cx, |root, _| root.view().clone().downcast::<Viewer>().unwrap());
+        (viewer, cx)
+    }
+
+    /// 编辑模式下粘贴位图:存进文档旁边的附件目录,在光标所在那一块后面插入相对链接,
+    /// 链接能解析到存下来的文件;撤销一步只退链接。
+    #[gpui::test]
+    async fn pasting_an_image_stores_it_beside_the_document(cx: &mut TestAppContext) {
+        let dir = scratch_dir("paste");
+        let doc = dir.join("doc.md");
+        std::fs::write(&doc, "第一段。\n\n第二段。\n").unwrap();
+        let (viewer, cx) =
+            viewer_with_file_under_component_root(cx, &doc, config::Config { default_mode: Some("edit".into()), ..Default::default() });
+        assert!(!viewer.read_with(cx, |v, _| v.dirty), "刚打开的文档不算未保存");
+        // 光标落在第一段里
+        cx.update(|window, cx| viewer.update(cx, |v, cx| {
+            v.buf.set_cursor(6, false);
+            v.after_caret_move(window, cx);
+            v.paste_clipboard(png_clipboard(), window, cx);
+        }));
+        cx.run_until_parked();
+
+        let attachments = dir.join("attachments");
+        let files = files_in(&attachments);
+        assert_eq!(files.len(), 1, "附件目录里只有这一张图: {files:?}");
+        let name = &files[0];
+        assert!(name.starts_with("image-") && name.ends_with(".png"), "{name}");
+        assert_eq!(std::fs::read(attachments.join(name)).unwrap(), tiny_png(), "原样落盘,不重新编码");
+
+        let link = format!("![图片](attachments/{name})");
+        let (text, cursor, kind, dirty) = viewer.read_with(cx, |v, _| {
+            (v.buf.text.clone(), v.buf.cursor, v.image_kinds.get(&format!("attachments/{name}")).cloned(), v.dirty)
+        });
+        assert_eq!(text, format!("第一段。\n\n{link}\n\n第二段。\n"));
+        assert_eq!(cursor, text[..cursor].trim_end().len() + "\n".len(), "光标落在插入的内容后面");
+        assert!(text[..cursor].ends_with(&format!("{link}\n")), "{:?}", &text[..cursor]);
+        assert!(dirty);
+        assert_eq!(notification_count(cx), 0, "成功不弹提示");
+        // 相对链接按文档目录解析,正是刚存下来的那个文件
+        assert_eq!(kind, Some(ImageKind::Local { path: attachments.join(name), size: Some((3, 2)) }));
+
+        cx.update(|window, cx| viewer.update(cx, |v, cx| v.undo(&Undo, window, cx)));
+        viewer.read_with(cx, |v, _| {
+            assert_eq!(v.buf.text, "第一段。\n\n第二段。\n");
+            assert!(!v.dirty, "退回到保存时的内容");
+        });
+        assert!(attachments.join(name).exists(), "撤销不删附件文件");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// 预览模式下粘贴:接到文末(文件末尾的换行还留在最后),并滚到新图片;文档没有光标。
+    #[gpui::test]
+    async fn pasting_an_image_in_preview_mode_appends_to_the_end(cx: &mut TestAppContext) {
+        let dir = scratch_dir("paste-preview");
+        let doc = dir.join("doc.md");
+        let mut source = String::new();
+        for i in 0..120 {
+            source.push_str(&format!("第 {i} 段,占住版面好让文末落在视口外面。\n\n"));
+        }
+        std::fs::write(&doc, &source).unwrap();
+        let (viewer, cx) = viewer_with_file_under_component_root(cx, &doc, config::Config::default());
+        cx.update(|window, cx| viewer.update(cx, |v, cx| v.paste_clipboard(png_clipboard(), window, cx)));
+        cx.run_until_parked();
+        draw_frames(cx, 3);
+
+        let name = files_in(&dir.join("attachments"))[0].clone();
+        viewer.read_with(cx, |v, _| {
+            assert_eq!(v.buf.text, format!("{source}![图片](attachments/{name})\n\n"));
+            assert!(!v.edit_mode && !v.caret_shown, "预览模式粘贴完不落光标");
+            assert!(v.reveal_block.is_none(), "滚到位后不再空转");
+            // 新图片那一块落在视口里(文末留白只有视口的四分之三,最后一块到不了最顶上,在下限处停住)
+            let vp = v.list_state.viewport_bounds();
+            let top = v.list_state.logical_scroll_top();
+            let view_top = v.height_table.item_top(top.item_ix) + f32::from(top.offset_in_item);
+            let block = v.block_at(source.len() + 2);
+            assert_eq!(block, v.blocks.len() - 1, "图片是最后一块");
+            let rel = v.height_table.item_top(block) - view_top;
+            assert!(rel >= 0.0 && rel < f32::from(vp.size.height), "图片块在视口里: {rel} / {}", f32::from(vp.size.height));
+            assert!(top.item_ix >= 100, "确实从文首滚下去了: {}", top.item_ix);
+        });
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// 文档还没有保存路径:先弹"另存为";选定后图片落进新目录的附件目录、链接插进正文,并再存一次
+    /// (存下来的文件里已经有链接)。
+    #[gpui::test]
+    async fn pasting_into_an_unsaved_document_asks_where_to_save_first(cx: &mut TestAppContext) {
+        let dir = scratch_dir("paste-save");
+        let (viewer, cx) = viewer_under_component_root(cx, "还没有保存的文档", config::Config::default());
+        cx.update(|window, cx| viewer.update(cx, |v, cx| v.paste_clipboard(png_clipboard(), window, cx)));
+        cx.simulate_new_path_selection(|_| Some(dir.join("notes.md")));
+        cx.run_until_parked();
+
+        let name = files_in(&dir.join("attachments"))[0].clone();
+        assert_eq!(std::fs::read_to_string(dir.join("notes.md")).unwrap(), format!("还没有保存的文档\n\n![图片](attachments/{name})"));
+        viewer.read_with(cx, |v, _| {
+            assert_eq!(v.file_path, Some(dir.join("notes.md")));
+            assert!(!v.dirty, "链接插完又存了一次");
+            assert!(v.pending_images.is_none());
+        });
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// "另存为"被取消:什么都不写,等着的图片丢掉,并提示原因。
+    #[gpui::test]
+    async fn cancelling_the_save_prompt_drops_the_pasted_image(cx: &mut TestAppContext) {
+        let dir = scratch_dir("paste-cancel");
+        let (viewer, cx) = viewer_under_component_root(cx, "还没有保存的文档", config::Config::default());
+        cx.update(|window, cx| viewer.update(cx, |v, cx| v.paste_clipboard(png_clipboard(), window, cx)));
+        cx.simulate_new_path_selection(|_| None);
+        cx.run_until_parked();
+        assert!(files_in(&dir).is_empty());
+        viewer.read_with(cx, |v, _| {
+            assert_eq!(v.buf.text, "还没有保存的文档");
+            assert!(v.file_path.is_none());
+            assert!(v.pending_images.is_none());
+        });
+        assert_eq!(notification_count(cx), 1, "提示图片为什么没插入");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// 附件目录写不进去（那里放着一个同名文件）:不插链接,文档保持干净,提示原因。
+    #[gpui::test]
+    async fn a_failed_attachment_write_changes_nothing_and_explains(cx: &mut TestAppContext) {
+        let dir = scratch_dir("paste-fail");
+        let doc = dir.join("doc.md");
+        std::fs::write(&doc, "原文\n").unwrap();
+        std::fs::write(dir.join("attachments"), "不是一个目录").unwrap();
+        let (viewer, cx) = viewer_with_file_under_component_root(cx, &doc, config::Config::default());
+        cx.update(|window, cx| viewer.update(cx, |v, cx| v.paste_clipboard(png_clipboard(), window, cx)));
+        cx.run_until_parked();
+        assert_eq!(text_of(&viewer, cx), "原文\n", "写盘失败不插链接");
+        assert!(!viewer.read_with(cx, |v, _| v.dirty));
+        assert_eq!(notification_count(cx), 1, "提示写盘失败的原因");
+        assert_eq!(std::fs::read_to_string(dir.join("attachments")).unwrap(), "不是一个目录");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// 剪贴板里是文字:还是按文字粘贴,不建附件目录。
+    #[gpui::test]
+    async fn pasting_text_types_it_and_creates_no_attachments(cx: &mut TestAppContext) {
+        let dir = scratch_dir("paste-text");
+        let doc = dir.join("doc.md");
+        std::fs::write(&doc, "原文\n").unwrap();
+        let (viewer, cx) =
+            viewer_with_file_under_component_root(cx, &doc, config::Config { default_mode: Some("edit".into()), ..Default::default() });
+        cx.update(|window, cx| viewer.update(cx, |v, cx| {
+            v.buf.set_cursor(0, false);
+            v.after_caret_move(window, cx);
+            v.paste_clipboard(ClipboardItem::new_string("贴上的字".into()), window, cx);
+        }));
+        cx.run_until_parked();
+        assert_eq!(text_of(&viewer, cx), "贴上的字原文\n");
+        assert!(files_in(&dir) == ["doc.md"], "没有建附件目录: {:?}", files_in(&dir));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// 剪贴板里是复制出来的图片文件:复制一份进附件目录(保留文件名),插相对链接;
+    /// 复制的是别的文件:路径当文字粘贴(原行为)。
+    #[gpui::test]
+    async fn pasting_a_copied_image_file_copies_it_into_the_attachments(cx: &mut TestAppContext) {
+        let dir = scratch_dir("paste-file");
+        let doc = dir.join("doc.md");
+        std::fs::write(&doc, "原文\n").unwrap();
+        let shot = dir.join("shot.png");
+        std::fs::write(&shot, tiny_png()).unwrap();
+        let config = config::Config { default_mode: Some("edit".into()), ..Default::default() };
+        let (viewer, cx) = viewer_with_file_under_component_root(cx, &doc, config.clone());
+        let copied = |path: &Path| ClipboardItem {
+            entries: vec![gpui::ClipboardEntry::ExternalPaths(gpui::ExternalPaths([path.to_path_buf()].into_iter().collect()))],
+        };
+        cx.update(|window, cx| viewer.update(cx, |v, cx| {
+            v.buf.set_cursor(0, false);
+            v.after_caret_move(window, cx);
+            v.paste_clipboard(copied(&shot), window, cx);
+        }));
+        cx.run_until_parked();
+        assert_eq!(std::fs::read(dir.join("attachments").join("shot.png")).unwrap(), tiny_png());
+        assert_eq!(text_of(&viewer, cx), "原文\n\n![图片](attachments/shot.png)\n", "文末的换行还留在最后");
+        assert!(shot.exists(), "源文件不动");
+
+        let notes = dir.join("notes.txt");
+        std::fs::write(&notes, "x").unwrap();
+        let (viewer, cx) = viewer_with_file_under_component_root(cx, &doc, config);
+        cx.update(|window, cx| viewer.update(cx, |v, cx| {
+            v.buf.set_cursor(0, false);
+            v.after_caret_move(window, cx);
+            v.paste_clipboard(copied(&notes), window, cx);
+        }));
+        assert_eq!(text_of(&viewer, cx), format!("{}原文\n", notes.display()));
+        assert!(!dir.join("attachments").join("notes.txt").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// 拖文件进窗口:图片复制进附件目录并插链接,Markdown 文件直接打开,别的文件提示不支持、文档不变;
+    /// 设置页开着时不收。
+    #[gpui::test]
+    async fn dropping_files_opens_markdown_and_copies_images(cx: &mut TestAppContext) {
+        let dir = scratch_dir("drop");
+        let doc = dir.join("doc.md");
+        std::fs::write(&doc, "原文\n").unwrap();
+        let shot = dir.join("shot.png");
+        std::fs::write(&shot, tiny_png()).unwrap();
+        let other = dir.join("other.md");
+        std::fs::write(&other, "# 另一篇\n").unwrap();
+        let notes = dir.join("notes.txt");
+        std::fs::write(&notes, "x").unwrap();
+        let (viewer, cx) = viewer_with_file_under_component_root(cx, &doc, config::Config::default());
+        draw_frames(cx, 2);
+
+        drop_files(cx, vec![shot.clone()]);
+        cx.run_until_parked();
+        assert_eq!(std::fs::read(dir.join("attachments").join("shot.png")).unwrap(), tiny_png());
+        assert_eq!(text_of(&viewer, cx), "原文\n\n![图片](attachments/shot.png)\n");
+        assert!(!viewer.read_with(cx, |v, _| v.drag_hover.get()), "松手后拖放提示框撤掉");
+
+        drop_files(cx, vec![other.clone()]);
+        cx.run_until_parked();
+        viewer.read_with(cx, |v, _| {
+            assert_eq!(v.buf.text, "# 另一篇\n");
+            assert_eq!(v.file_path, Some(other.clone()));
+        });
+
+        drop_files(cx, vec![notes.clone()]);
+        cx.run_until_parked();
+        assert_eq!(text_of(&viewer, cx), "# 另一篇\n", "不支持的文件不改文档");
+        assert_eq!(notification_count(cx), 1, "提示只支持哪些文件");
+
+        cx.update(|window, cx| viewer.update(cx, |v, cx| v.open_settings(&Settings, window, cx)));
+        draw_frames(cx, 2);
+        drop_files(cx, vec![shot.clone()]);
+        cx.run_until_parked();
+        assert_eq!(text_of(&viewer, cx), "# 另一篇\n", "设置页开着时不收");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

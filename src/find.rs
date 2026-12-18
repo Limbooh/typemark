@@ -210,7 +210,7 @@ impl Viewer {
     }
 
     /// 绘制过程中 notify 不生效：排到这一帧画完之后再让视图重绘一次。
-    fn redraw_after_frame(&self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn redraw_after_frame(&self, window: &mut Window, cx: &mut Context<Self>) {
         let view = cx.entity().downgrade();
         window.defer(cx, move |_, cx| {
             let _ = view.update(cx, |_, cx| cx.notify());

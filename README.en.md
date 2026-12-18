@@ -46,6 +46,11 @@ A single binary, a native window, rendered directly on the GPU.
   decoded in the background at "display size × device pixel ratio", 24 MB LRU bitmap
   cache; SVG vector rendering; Obsidian's `![[image.png]]` embeds with an
   attachment-directory fallback;
+- **Paste images**: Ctrl+V stores the image on the clipboard (a screenshot, a bitmap, or
+  copied image files) as-is in the attachment directory next to the document
+  (default `attachments/`, configurable in settings) and writes a relative link into the
+  text; dropping image files onto the window does the same, and dropping a Markdown file
+  opens it; a document that has never been saved asks where to save first;
 - **Find in document**: Ctrl+F opens a find bar with every match highlighted and the
   current one emphasized, an `n/m` counter and a case-sensitive toggle; Enter /
   Shift+Enter and F3 / Shift+F3 step through matches and scroll them into view, in both
@@ -249,6 +254,10 @@ typemark --selfcheck # headless logic self-check (parsing + element tree)
 - `Ctrl+S` writes back to the file and `Ctrl+Shift+S` saves elsewhere (a document that
   has no file yet asks where to save on the first save); on exit (`Ctrl+Q`, the menu, the
   window close button) unsaved changes are confirmed first.
+- Pasting images: in preview mode the image is appended at the end and scrolled into
+  view, in edit mode it goes after the block holding the caret; one undo reverts it.
+  Screenshots are stored as `image-YYYYMMDD-HHMMSS.ext`, copied or dropped files keep
+  their name, and existing files are never overwritten; text is still pasted as text.
 
 ### Shortcuts
 
@@ -258,7 +267,7 @@ typemark --selfcheck # headless logic self-check (parsing + element tree)
 | `Ctrl+Shift+S`               | Save As                             |
 | `Ctrl+E`                     | Toggle preview ↔ edit mode          |
 | `Ctrl+Z` / `Ctrl+Shift+Z` / `Ctrl+Y` | Undo / Redo               |
-| `Ctrl+X` / `C` / `V` / `A`   | Cut / Copy / Paste / Select all (edit mode) |
+| `Ctrl+X` / `C` / `V` / `A`   | Cut / Copy / Paste / Select all (edit mode; in preview mode `Ctrl+V` only pastes images) |
 | `Ctrl+C`                     | Copy selection (preview mode)       |
 | `Ctrl+Shift+C` / `Ctrl+Alt+C` | Copy whole document as plain text / as Markdown |
 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Zoom in / out / reset             |
@@ -372,7 +381,7 @@ Checkboxes mark what the current version already supports.
 - [ ] **LaTeX math typesetting** (typeset by typst): formulas are currently shown verbatim in monospace;
 - [x] **Outline sidebar**;
 - [x] **In-document search** (find bar, no replace);
-- [ ] **Paste images to disk with relative paths**: pasted images are saved next to the
+- [x] **Paste images to disk with relative paths**: pasted images are saved next to the
   document and referenced with a relative path;
 - [x] **Light / dark themes**;
 - [ ] **Custom themes** defined with a CSS file;
@@ -417,7 +426,9 @@ support, …) are listed under [Known limitations](#known-limitations).
 - File dialogs use the platform's native dialogs: the system dialog on Windows, and
   xdg-desktop-portal on Linux (every mainstream desktop ships it), falling back to
   `kdialog` or `zenity`; with none of them, "Open…" does nothing;
-- `[[note]]` wiki links don't navigate yet (`![[image.png]]` embeds work).
+- `[[note]]` wiki links don't navigate yet (`![[image.png]]` embeds work);
+- pasting and dropping accept png / jpg / gif / webp / bmp / svg images only; formats the
+  viewer cannot show, such as TIFF, are reported and not inserted.
 
 ## Related projects
 
