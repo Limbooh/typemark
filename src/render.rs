@@ -226,6 +226,39 @@ pub enum Selection {
 
 pub type SelectionState = Rc<RefCell<Option<Selection>>>;
 
+/// 文档内查找的高亮：全文源码里的全部匹配（有序、互不重叠）+ 当前项下标。
+#[derive(Clone, Default)]
+pub struct SearchMarks {
+    pub matches: std::sync::Arc<Vec<Range<usize>>>,
+    pub current: Option<usize>,
+}
+
+/// 落在 `src`（全文源码区间）里的匹配，连同它是不是当前项。
+fn search_in(search: &SearchMarks, src: &Range<usize>) -> Vec<(Range<usize>, bool)> {
+    let first = search.matches.partition_point(|m| m.end <= src.start);
+    search.matches[first..]
+        .iter()
+        .take_while(|m| m.start < src.end)
+        .enumerate()
+        .map(|(i, m)| (m.clone(), Some(first + i) == search.current))
+        .collect()
+}
+
+/// 一段文字里的查找高亮（显示文本字节区间）：(全部匹配, 当前项)。
+fn display_search(
+    search: &SearchMarks,
+    map: &TextMap,
+    display: &str,
+    src: Range<usize>,
+) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
+    let (mut matches, mut current) = (Vec::new(), Vec::new());
+    for (range, is_current) in search_in(search, &src) {
+        let target = if is_current { &mut current } else { &mut matches };
+        target.extend(map.display_ranges(&range, display));
+    }
+    (matches, current)
+}
+
 /// 双击检测：记录上一次点击的时间与位置标识。
 pub type LastClick = Rc<RefCell<Option<(std::time::Instant, usize, usize)>>>;
 
@@ -520,30 +553,51 @@ fn build_runs(
     base_color: Hsla,
     selections: &[Range<usize>],
 ) -> Vec<TextRun> {
-    // 选区边界吸附到字符边界;空选区(折叠的光标)不产生高亮
-    let selections: Vec<(usize, usize)> = selections
-        .iter()
-        .filter_map(|sel| {
-            let start = snap_down(text, sel.start.min(text.len()));
-            let end = snap_up(text, sel.end.min(text.len()), text.len());
-            (start < end).then_some((start, end))
-        })
-        .collect();
+    build_runs_marked(text, styles, theme, base_color, selections, &[], &[])
+}
+
+/// [`build_runs`] 的完整版：选区之外再给查找匹配上底色。底色优先级：当前项 > 其它匹配 > 选区 > 片段自带的底色。
+#[allow(clippy::too_many_arguments)]
+fn build_runs_marked(
+    text: &str,
+    styles: &[(std::ops::Range<usize>, SegStyle)],
+    theme: &Theme,
+    base_color: Hsla,
+    selections: &[Range<usize>],
+    matches: &[Range<usize>],
+    current: &[Range<usize>],
+) -> Vec<TextRun> {
+    // 区间边界吸附到字符边界;空区间(折叠的光标)不产生高亮
+    let snap = |ranges: &[Range<usize>]| -> Vec<(usize, usize)> {
+        ranges
+            .iter()
+            .filter_map(|sel| {
+                let start = snap_down(text, sel.start.min(text.len()));
+                let end = snap_up(text, sel.end.min(text.len()), text.len());
+                (start < end).then_some((start, end))
+            })
+            .collect()
+    };
+    let selections = snap(selections);
+    let matches = snap(matches);
+    let current = snap(current);
     let mut runs: Vec<TextRun> = Vec::new();
     for (range, seg) in styles {
-        // 切点 = run 两端 + 落在 run 内的选区边界，排序去重后相邻切点成段；
-        // 任何位于 run 之外的选区边界都会被钳制掉，不会产生越界切片。
+        // 切点 = run 两端 + 落在 run 内的各类区间边界，排序去重后相邻切点成段；
+        // 任何位于 run 之外的边界都会被钳制掉，不会产生越界切片。
         let (start, end) = (range.start, range.end.min(text.len()));
         if start >= end {
             continue;
         }
         let mut cuts: Vec<usize> = vec![start];
-        for &(sel_s, sel_e) in &selections {
-            if start < sel_s && sel_s < end {
-                cuts.push(sel_s);
-            }
-            if start < sel_e && sel_e < end {
-                cuts.push(sel_e);
+        for list in [&selections, &matches, &current] {
+            for &(a, b) in list {
+                if start < a && a < end {
+                    cuts.push(a);
+                }
+                if start < b && b < end {
+                    cuts.push(b);
+                }
             }
         }
         cuts.push(end);
@@ -552,7 +606,18 @@ fn build_runs(
 
         for piece_bounds in cuts.windows(2) {
             let (piece_start, piece_end) = (piece_bounds[0], piece_bounds[1]);
-            let selected = selections.iter().any(|&(sel_s, sel_e)| piece_start >= sel_s && piece_end <= sel_e);
+            let inside = |list: &[(usize, usize)]| {
+                list.iter().any(|&(a, b)| piece_start >= a && piece_end <= b)
+            };
+            let background_color = if inside(&current) {
+                Some(theme.search_current_bg)
+            } else if inside(&matches) {
+                Some(theme.search_match_bg)
+            } else if inside(&selections) {
+                Some(theme.selection_bg)
+            } else {
+                seg.bg
+            };
             let piece = &text[piece_start..piece_end];
             let family = if seg.mono { theme.mono_font.clone() } else { theme.body_font.clone() };
             let font = Font {
@@ -569,7 +634,7 @@ fn build_runs(
                     len: 0,
                     font,
                     color,
-                    background_color: if selected { Some(theme.selection_bg) } else { seg.bg },
+                    background_color,
                     underline: seg.underline.then(|| UnderlineStyle {
                         thickness: px(1.),
                         color: Some(color),
@@ -1131,7 +1196,13 @@ fn selectable_block(
     }) {
         selections.push(range);
     }
-    let runs = build_runs(&flattened.text, &flattened.runs, theme, base_color, &selections);
+    let (matches, current) = display_search(
+        &opts.search,
+        &map,
+        &flattened.text,
+        opts.ranges.get(top_ix).cloned().unwrap_or(0..0),
+    );
+    let runs = build_runs_marked(&flattened.text, &flattened.runs, theme, base_color, &selections, &matches, &current);
     let styled = StyledText::new(flattened.text.clone()).with_runs(runs);
 
     let reader = (!opts.editing).then(|| {
@@ -1537,6 +1608,8 @@ pub struct RenderOptions {
     pub on_zoom_image: Option<Rc<dyn Fn(String)>>,
     /// 预览模式点击 Mermaid 图 → 请求放大（值是图表源码）。
     pub on_zoom_mermaid: Option<Rc<dyn Fn(String)>>,
+    /// 文档内查找的高亮;查找栏没开或没有匹配时为空。
+    pub search: SearchMarks,
 }
 
 impl RenderOptions {
@@ -1576,6 +1649,7 @@ impl RenderOptions {
             code_scrolls: Rc::new(RefCell::new(std::collections::HashMap::new())),
             on_zoom_image: None,
             on_zoom_mermaid: None,
+            search: SearchMarks::default(),
         }
     }
 }
@@ -2990,15 +3064,25 @@ fn styled_live(
     }
     let selections: Vec<Range<usize>> =
         marks.selection.iter().map(to_display).filter(|sel| !sel.is_empty()).collect();
-    let runs = build_runs(&text, &styles, theme, spec.color, &selections);
+    let (mut matches, mut current) = (Vec::new(), Vec::new());
+    for (range, is_current) in &marks.search {
+        if *is_current {
+            current.push(to_display(range));
+        } else {
+            matches.push(to_display(range));
+        }
+    }
+    let runs = build_runs_marked(&text, &styles, theme, spec.color, &selections, &matches, &current);
     LiveContent { range, text, runs, links, spec }
 }
 
-/// 激活块上要标出来的全文区间:选区(底色)与输入法预编辑(下划线,表示还没上屏)。
+/// 激活块上要标出来的全文区间:选区(底色)、输入法预编辑(下划线,表示还没上屏)、查找匹配(底色)。
 #[derive(Clone, Default)]
 pub struct LiveMarks {
     pub selection: Option<Range<usize>>,
     pub marked: Option<Range<usize>>,
+    /// 落在这段文字里的查找匹配,布尔值标出当前项。
+    pub search: Vec<(Range<usize>, bool)>,
 }
 
 /// 给一段文本里的某个区间加下划线:在区间边界处切开样式段。
@@ -3030,7 +3114,11 @@ fn render_live_block(block: &Block, theme: &Theme, opts: &RenderOptions) -> gpui
         block,
         range.clone(),
         &opts.source,
-        LiveMarks { selection: opts.edit_selection.clone(), marked: opts.marked.clone() },
+        LiveMarks {
+            selection: opts.edit_selection.clone(),
+            marked: opts.marked.clone(),
+            search: search_in(&opts.search, &range),
+        },
         theme,
         &m,
     );
@@ -3128,7 +3216,11 @@ fn live_cell(
 ) -> AnyElement {
     let m = opts.metrics;
     let range = table::display(cells, &opts.source, pos, opts.cursor).unwrap_or(opts.cursor..opts.cursor);
-    let marks = LiveMarks { selection: opts.edit_selection.clone(), marked: opts.marked.clone() };
+    let marks = LiveMarks {
+        selection: opts.edit_selection.clone(),
+        marked: opts.marked.clone(),
+        search: search_in(&opts.search, &range),
+    };
     let Some(content) = cell_live(range.clone(), &opts.source, &marks, theme, &m) else {
         return div().into_any_element();
     };
@@ -3205,7 +3297,8 @@ fn source_text(
         }
         _ => spans.push((0..text.len(), base_style())),
     }
-    let runs = build_runs(&text, &spans, theme, color, &selections);
+    let (matches, current) = display_search(&opts.search, &map, &text, base..base + text.len());
+    let runs = build_runs_marked(&text, &spans, theme, color, &selections, &matches, &current);
     div()
         .text_size(px(font_size))
         .line_height(relative(line_h))
@@ -3440,6 +3533,44 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// 查找高亮：当前项的底色压过其它匹配和选区；匹配跨样式段时每一段都上色；区间外保持原底色。
+    #[test]
+    fn search_marks_take_precedence_and_follow_the_text() {
+        let theme = theme();
+        let text = "abc def ghi jkl";
+        let styles = vec![(0..8, base_style()), (8..15, SegStyle { bold: true, ..base_style() })];
+        let runs = build_runs_marked(
+            &text,
+            &styles,
+            &theme,
+            theme.text,
+            &[1..4],
+            &[4..10],
+            &[12..15],
+        );
+        let mut at = 0;
+        let pieces: Vec<(usize, usize, Option<Hsla>)> = runs
+            .iter()
+            .map(|run| {
+                let piece = (at, run.len, run.background_color);
+                at += run.len;
+                piece
+            })
+            .collect();
+        assert_eq!(at, text.len());
+        assert_eq!(
+            pieces,
+            vec![
+                (0, 1, None),
+                (1, 3, Some(theme.selection_bg)),
+                (4, 4, Some(theme.search_match_bg)),
+                (8, 2, Some(theme.search_match_bg)),
+                (10, 2, None),
+                (12, 3, Some(theme.search_current_bg)),
+            ]
+        );
     }
 
     #[test]
@@ -3883,7 +4014,7 @@ mod tests {
                     block,
                     live_range(block, &doc.ranges, ix, src.len(), src),
                     src,
-                    LiveMarks { selection: Some(0..src.len()), marked: Some(src.len()..src.len()) },
+                    LiveMarks { selection: Some(0..src.len()), marked: Some(src.len()..src.len()), search: Vec::new() },
                     &t,
                     &m,
                 );

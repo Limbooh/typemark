@@ -26,6 +26,7 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("Ctrl + Shift + S", "另存为"),
     ("Ctrl + E", "切换预览 / 编辑模式"),
     ("Ctrl + B", "显示 / 隐藏目录"),
+    ("Ctrl + F", "文档内查找;F3 / Shift + F3 跳到下一处 / 上一处"),
     ("Ctrl + T", "切换浅色 / 深色主题"),
     ("Ctrl + =  /  Ctrl + -", "放大 / 缩小(Ctrl + 0 复位)"),
     ("Ctrl + ,", "打开设置页"),

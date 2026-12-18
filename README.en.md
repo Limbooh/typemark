@@ -46,6 +46,10 @@ A single binary, a native window, rendered directly on the GPU.
   decoded in the background at "display size × device pixel ratio", 24 MB LRU bitmap
   cache; SVG vector rendering; Obsidian's `![[image.png]]` embeds with an
   attachment-directory fallback;
+- **Find in document**: Ctrl+F opens a find bar with every match highlighted and the
+  current one emphasized, an `n/m` counter and a case-sensitive toggle; Enter /
+  Shift+Enter and F3 / Shift+F3 step through matches and scroll them into view, in both
+  preview and edit mode;
 - **Built-in Mermaid rendering**: pure Rust (23 diagram types), no Node, browser or
   mmdc required;
 - **YAML frontmatter** is skipped automatically — open Obsidian notes directly;
@@ -261,8 +265,10 @@ typemark --selfcheck # headless logic self-check (parsing + element tree)
 | `Ctrl+1` .. `Ctrl+6`       | Heading 1–6 (paragraph via context / Edit menu) |
 | `Ctrl+T`                     | Toggle light / dark theme           |
 | `Ctrl+B`                     | Show / hide the outline sidebar     |
+| `Ctrl+F`                     | Find in document (the selection becomes the search term) |
+| `F3` / `Shift+F3`            | Next / previous match (also while the find bar is closed) |
 | `Ctrl+,`                     | Settings page (searchable)          |
-| `Esc`                        | Cancel quit prompt / close settings / clear selection / close menu |
+| `Esc`                        | Cancel quit prompt / close settings / close find bar / clear selection / close menu |
 | `Ctrl+Q`                     | Quit (asks first if there are unsaved changes) |
 
 Mouse in edit mode: click places the caret (the left margin of a line works too),
@@ -365,7 +371,7 @@ Checkboxes mark what the current version already supports.
 - [x] **Footnotes**: dimmed inline references, definitions merged into a section at the end;
 - [ ] **LaTeX math typesetting** (typeset by typst): formulas are currently shown verbatim in monospace;
 - [x] **Outline sidebar**;
-- [ ] **In-document search**;
+- [x] **In-document search** (find bar, no replace);
 - [ ] **Paste images to disk with relative paths**: pasted images are saved next to the
   document and referenced with a relative path;
 - [x] **Light / dark themes**;

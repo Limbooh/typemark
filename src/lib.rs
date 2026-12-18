@@ -3,6 +3,7 @@
 pub mod commands;
 pub mod config;
 pub mod dialog;
+pub mod search;
 pub mod highlight;
 pub mod image;
 pub mod markdown;

@@ -42,7 +42,7 @@ use typemark::render::{
     live_wrap_width, plain_runs, render_block_item, render_document, scroll_x_only, shape_live, shaped_line_counter, status_label_el,
     text_el, toc_content_width, toc_font, toc_indent, update_active_heading, CodeScrolls, DragSelect,
     Geoms, HScrollDrag, HScrollState, LiveMarks, LiveSpec, RenderOptions, Selection, SelectionState,
-    LiveContent, ShapedText, TextGeom, TOC_ROW_H,
+    LiveContent, SearchMarks, ShapedText, TextGeom, TOC_ROW_H,
 };
 use typemark::table::{self, CellPos, TableSpot};
 
@@ -51,6 +51,7 @@ use typemark::theme::{
     pick_optional_family, Theme, ThemeName,
 };
 
+mod find;
 mod settings;
 
 use gpui::{
@@ -149,7 +150,7 @@ actions!(
         CopySelection, CopyAllText, CopyMarkdown, ClearSelection, ToggleEditing, SaveFile, SaveFileAs, Undo,
         Redo, Cut, Paste, SelectAll, Heading1, Heading2, Heading3, Heading4, Heading5, Heading6,
         ClearHeading, UnorderedList, OrderedList, TaskList, QuoteBlock, CodeBlock, Table, Link, Image,
-        Settings, InsertTab
+        Settings, InsertTab, Find, FindNext, FindPrev
     ]
 );
 
@@ -172,6 +173,9 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-5", Heading5, None),
         KeyBinding::new("ctrl-6", Heading6, None),
         KeyBinding::new("ctrl-,", Settings, None),
+        KeyBinding::new("ctrl-f", Find, None),
+        KeyBinding::new("f3", FindNext, None),
+        KeyBinding::new("shift-f3", FindPrev, None),
         KeyBinding::new("ctrl-t", ToggleTheme, None),
         KeyBinding::new("ctrl-b", ToggleSidebar, None),
         KeyBinding::new("ctrl-c", CopySelection, None),
@@ -339,10 +343,17 @@ fn main() {
             window.focus(&focus_handle, cx);
             #[cfg(debug_assertions)]
             if let Some(action) = debug_startup_action() {
+                let debug_viewer = viewer.clone();
+                let debug_query = std::env::var("TYPEMARK_DEBUG_FIND").ok().filter(|q| !q.is_empty());
                 window
                     .spawn(cx, async move |cx| {
                         cx.background_executor().timer(std::time::Duration::from_millis(1500)).await;
-                        let _ = cx.update(|window, cx| window.dispatch_action(action, cx));
+                        let _ = cx.update(|window, cx| {
+                            window.dispatch_action(action, cx);
+                            if let Some(query) = debug_query {
+                                debug_viewer.update(cx, |viewer, cx| viewer.debug_find_query(&query, window, cx));
+                            }
+                        });
                     })
                     .detach();
             }
@@ -367,14 +378,16 @@ enum MenuKind {
     Context,
 }
 
-/// 开发自检:调试构建下设 `TYPEMARK_DEBUG_ACTION=open|save-as|settings`,启动一秒半后自动派发一次
-/// 该动作,用来手工检查原生文件对话框和设置页。发布构建里没有这段。
+/// 开发自检:调试构建下设 `TYPEMARK_DEBUG_ACTION=open|save-as|settings|find`,启动一秒半后自动派发一次
+/// 该动作,用来手工检查原生文件对话框、设置页和查找栏(配合 `TYPEMARK_DEBUG_FIND=词` 预填查找词)。
+/// 发布构建里没有这段。
 #[cfg(debug_assertions)]
 fn debug_startup_action() -> Option<Box<dyn gpui::Action>> {
     match std::env::var("TYPEMARK_DEBUG_ACTION").as_deref() {
         Ok("open") => Some(Box::new(OpenFile)),
         Ok("save-as") => Some(Box::new(SaveFileAs)),
         Ok("settings") => Some(Box::new(Settings)),
+        Ok("find") => Some(Box::new(Find)),
         _ => None,
     }
 }
@@ -483,6 +496,15 @@ struct Viewer {
     /// 设置页"默认缩放"的滑块。
     zoom_slider: gpui::Entity<settings::SliderState>,
     _subscriptions: Vec<gpui::Subscription>,
+    /// 文档内查找:查找栏开着时的状态(输入框、匹配、当前项)。
+    find: Option<find::FindState>,
+    /// 上次的查找词:F3 在查找栏关着时也能接着找,重新打开时沿用。
+    last_query: String,
+    /// 上次选的"区分大小写",重新打开查找栏时沿用。
+    find_case_sensitive: bool,
+    /// 当前项还差几拍才滚到位(预览模式要先滚到块、下一帧才对得到行)。
+    find_reveal: u8,
+    _find_subscriptions: Vec<gpui::Subscription>,
     /// 配置的内存副本：设置界面改动后写回磁盘。
     config: config::Config,
     show_sidebar: bool,
@@ -627,6 +649,11 @@ impl Viewer {
             settings_state: None,
             zoom_slider,
             _subscriptions: subscriptions,
+            find: None,
+            last_query: String::new(),
+            find_case_sensitive: false,
+            find_reveal: 0,
+            _find_subscriptions: Vec::new(),
             show_sidebar: true,
             config,
             focus_handle: cx.focus_handle(),
@@ -759,6 +786,9 @@ impl Viewer {
             Sizer { lines: Sizer::estimated().lines, image: &images },
         ));
         self.table_width = 0.0;
+        if self.find.is_some() {
+            self.run_find(None, cx);
+        }
     }
 
     /// 采纳一次解析结果:块、块区间、frontmatter 位置、目录。
@@ -801,6 +831,16 @@ impl Viewer {
         }
     }
 
+    /// 交给渲染层的查找高亮;查找栏没开或没有匹配时为空。
+    fn find_marks(&self) -> SearchMarks {
+        match &self.find {
+            Some(find) if !find.matches.is_empty() => {
+                SearchMarks { matches: Arc::new(find.matches.ranges().to_vec()), current: find.current }
+            }
+            _ => SearchMarks::default(),
+        }
+    }
+
     fn copy_text(&mut self, text: String, cx: &mut Context<Self>) {
         cx.write_to_clipboard(ClipboardItem::new_string(text));
         cx.notify();
@@ -830,10 +870,14 @@ impl Viewer {
             self.close_settings(window, cx);
             return;
         }
-        // Esc 的优先级:先取消退出确认,再关菜单,都没开才清选区
+        // Esc 的优先级:先取消退出确认,再关查找栏和菜单,都没开才清选区
         if self.quit_prompt {
             self.quit_prompt = false;
             cx.notify();
+            return;
+        }
+        if self.find.is_some() {
+            self.close_find(window, cx);
             return;
         }
         if self.open_menu.take().is_some() {
@@ -1308,6 +1352,8 @@ impl Viewer {
         }
         self.caret_wrap_start = false;
         self.after_caret_move(window, cx);
+        // 查找栏开着:正文变了,匹配跟着重算(当前项按这次编辑平移,不滚动)
+        self.refresh_find(Some(&op), cx);
     }
 
     // ──────────────── 编辑:动作 ────────────────
@@ -1863,7 +1909,7 @@ impl Viewer {
     fn shape_cell(&self, ix: usize, pos: CellPos, window: &Window) -> Option<(Range<usize>, ShapedText, LiveSpec)> {
         let cells = self.table_cells(ix)?;
         let range = table::display(cells, &self.buf.text, pos, self.buf.cursor)?;
-        let marks = LiveMarks { selection: self.buf.selection().map(|(a, b)| a..b), marked: self.buf.marked_range() };
+        let marks = LiveMarks { selection: self.buf.selection().map(|(a, b)| a..b), marked: self.buf.marked_range(), search: Vec::new() };
         let m = self.metrics();
         let mut content = cell_live(range, &self.buf.text, &marks, &self.theme, &m)?;
         content.spec = cell_spec(self.text_width, &self.theme, &m, table::cols(cells), pos.col);
@@ -3212,6 +3258,10 @@ fn render_toc_entry(
 
 impl Render for Viewer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // 查找的当前项还差拍数没滚到位:要先于下面清空几何登记表,用的是上一帧的几何
+        if self.find_reveal > 0 {
+            self.reveal_find_match(window, cx);
+        }
         // 标题:当前文件名 - Typemark(变了才重新设置)
         self.sync_title(window);
         // 本帧显示中的图片记为"最近使用",缓存淘汰时保留它们;文本几何登记表每帧重建
@@ -3280,6 +3330,7 @@ impl Render for Viewer {
             link_hover: self.link_hover.clone(),
             tail_pad,
             code_scrolls: self.code_scrolls.clone(),
+            search: self.find_marks(),
         };
         let dirty = self.dirty;
 
@@ -3331,6 +3382,9 @@ impl Render for Viewer {
             .on_action(cx.listener(Viewer::toggle_theme))
             .on_action(cx.listener(Viewer::toggle_sidebar))
             .on_action(cx.listener(Self::editor_only(Viewer::copy_selection)))
+            .on_action(cx.listener(Self::editor_only(Viewer::open_find)))
+            .on_action(cx.listener(Viewer::find_next))
+            .on_action(cx.listener(Viewer::find_prev))
             .on_action(cx.listener(Viewer::copy_all_text))
             .on_action(cx.listener(Viewer::copy_markdown))
             .on_action(cx.listener(Viewer::clear_selection))
@@ -3780,7 +3834,18 @@ impl Viewer {
             .child(self.menu_button("文件", MenuKind::File, cx))
             .child(self.menu_button("视图", MenuKind::View, cx))
             .child(self.menu_button("编辑", MenuKind::Edit, cx))
-            .child(div().flex_1())
+            // 查找栏开在菜单栏右侧的空位上,不盖正文
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_end()
+                    .pr(px(8.))
+                    .children(self.find_bar(cx)),
+            )
             .child(self.mode_switch(cx))
     }
 
@@ -4040,6 +4105,10 @@ impl Viewer {
                 self.menu_item_action(6, "复制所选", "Ctrl+C", Viewer::copy_selection, Box::new(CopySelection), cx),
                 self.menu_item_action(7, "粘贴", "Ctrl+V", Viewer::paste, Box::new(Paste), cx),
                 self.menu_item_action(9, "全选", "Ctrl+A", Viewer::select_all, Box::new(SelectAll), cx),
+                sep(),
+                self.menu_item_action(32, "查找...", "Ctrl+F", Viewer::open_find, Box::new(Find), cx),
+                self.menu_item_action(33, "查找下一处", "F3", Viewer::find_next, Box::new(FindNext), cx),
+                self.menu_item_action(34, "查找上一处", "Shift+F3", Viewer::find_prev, Box::new(FindPrev), cx),
                 sep(),
                 self.menu_item_action(10, "复制全文（纯文本）", "Ctrl+Shift+C", Viewer::copy_all_text, Box::new(CopyAllText), cx),
                 self.menu_item_action(11, "复制 Markdown 源码", "Ctrl+Alt+C", Viewer::copy_markdown, Box::new(CopyMarkdown), cx),
@@ -4834,5 +4903,140 @@ mod tests {
         cx.simulate_mouse_down(at, MouseButton::Left, Default::default());
         assert!(viewer.read_with(cx, |v, _| v.selecting), "按下被文档区接到");
         cx.simulate_mouse_up(at, MouseButton::Left, Default::default());
+    }
+
+    fn find_state(viewer: &gpui::Entity<Viewer>, cx: &mut VisualTestContext) -> (String, Vec<Range<usize>>, Option<usize>) {
+        viewer.read_with(cx, |v, cx| {
+            let find = v.find.as_ref().expect("查找栏开着");
+            (find.input.read(cx).value().to_string(), find.matches.ranges().to_vec(), find.current)
+        })
+    }
+
+    /// 编辑模式下的查找:选中的文字预填查找词;不区分大小写时全部匹配都列出来,当前项的选区落在匹配上;
+    /// 回车跳到下一处;边输入边找;正文改了匹配跟着更新;Esc 关闭后高亮消失、焦点回到编辑器。
+    #[gpui::test]
+    async fn find_bar_navigates_matches_in_edit_mode(cx: &mut TestAppContext) {
+        let src = "第一段 alpha。\n\n第二段 beta。\n\n第三段 ALPHA。\n";
+        let (viewer, cx) = viewer_under_component_root(
+            cx,
+            src,
+            config::Config { default_mode: Some("edit".into()), ..Default::default() },
+        );
+        cx.update(|window, cx| {
+            viewer.update(cx, |v, cx| {
+                v.focus_handle.focus(window, cx);
+                v.buf.select(10, 15);
+                v.after_caret_move(window, cx);
+            })
+        });
+        cx.run_until_parked();
+        cx.dispatch_action(Find);
+        cx.run_until_parked();
+        // 不区分大小写:两处都在;当前项是从选区起点往后的第一处
+        assert_eq!(find_state(&viewer, cx), ("alpha".into(), vec![10..15, 49..54], Some(0)));
+        assert_eq!(viewer.read_with(cx, |v, _| v.buf.selection()), Some((10, 15)), "选区落在当前项上");
+
+        // 回车:下一处
+        cx.simulate_keystrokes("enter");
+        assert_eq!(find_state(&viewer, cx).2, Some(1));
+        assert_eq!(viewer.read_with(cx, |v, _| v.buf.selection()), Some((49, 54)));
+        // Shift+回车:回到上一处
+        cx.simulate_keystrokes("shift-enter");
+        assert_eq!(find_state(&viewer, cx).2, Some(0));
+
+        // 边输入边找:输入框里原先全选着,新词替换旧词
+        cx.simulate_input("b");
+        assert_eq!(find_state(&viewer, cx), ("b".into(), vec![30..31], Some(0)));
+        assert_eq!(viewer.read_with(cx, |v, _| v.buf.selection()), Some((30, 31)));
+
+        // 区分大小写:"B" 没有匹配
+        cx.update(|_, cx| viewer.update(cx, |v, cx| v.find_toggle_case(cx)));
+        assert_eq!(find_state(&viewer, cx), ("b".into(), vec![30..31], Some(0)));
+        cx.simulate_keystrokes("ctrl-a");
+        cx.simulate_input("B");
+        assert_eq!(find_state(&viewer, cx), ("B".into(), vec![], None));
+        cx.simulate_keystrokes("enter");
+        assert_eq!(find_state(&viewer, cx).2, None, "没有匹配时回车不跳");
+
+        // 正文改了:匹配跟着重算。在光标处(文档末尾)补一处 "B"
+        cx.update(|window, cx| viewer.update(cx, |v, cx| {
+            v.buf.set_cursor(v.buf.text.len(), false);
+            v.after_caret_move(window, cx);
+            v.replace_text_in_range(None, " xB", window, cx);
+        }));
+        cx.run_until_parked();
+        let (query, ranges, current) = find_state(&viewer, cx);
+        assert_eq!(query, "B");
+        assert_eq!(ranges, vec![60..61]);
+        assert_eq!(current, Some(0));
+
+        // Esc:关闭查找栏,焦点回到编辑器
+        cx.simulate_keystrokes("escape");
+        assert!(viewer.read_with(cx, |v, _| v.find.is_none()));
+        cx.update(|window, cx| assert!(viewer.read(cx).editor_focused(window, cx), "焦点回到编辑器"));
+        assert!(viewer.read_with(cx, |v, _| v.find_marks().matches.is_empty()), "高亮随之消失");
+        // F3:带着上次的查找词重新打开
+        let handle = viewer.read_with(cx, |v, _| v.focus_handle.clone());
+        cx.update(|window, cx| handle.focus(window, cx));
+        cx.simulate_keystrokes("f3");
+        assert_eq!(find_state(&viewer, cx).0, "B");
+    }
+
+    /// 让窗口画几帧:测试平台不会自己出帧,查找栏"滚到块 → 等排版 → 按几何对位"要靠这个推进。
+    fn draw_frames(cx: &mut VisualTestContext, frames: usize) {
+        for _ in 0..frames {
+            cx.run_until_parked();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+        }
+        cx.run_until_parked();
+    }
+
+    /// 预览模式下的查找:匹配所在的块不在视口里时滚过去,并把匹配行对到视口偏上的位置;
+    /// 关掉查找栏后 F3 带着上次的查找词重新打开。
+    #[gpui::test]
+    async fn find_scrolls_the_match_into_view_in_preview_mode(cx: &mut TestAppContext) {
+        let mut src = String::new();
+        for i in 0..60 {
+            src.push_str(&format!("第 {i} 段落的内容，写长一点让每个段落占两三行。\n\n"));
+        }
+        src.push_str("needle 藏在很后面。\n\n结尾。\n");
+        let needle = src.find("needle").unwrap();
+        let (viewer, cx) = viewer_under_component_root(cx, &src, config::Config::default());
+        let handle = viewer.read_with(cx, |v, _| v.focus_handle.clone());
+        cx.update(|window, cx| handle.focus(window, cx));
+        draw_frames(cx, 2);
+        assert_eq!(viewer.read_with(cx, |v, _| v.list_state.logical_scroll_top().item_ix), 0);
+
+        cx.dispatch_action(Find);
+        cx.run_until_parked();
+        cx.simulate_input("needle");
+        draw_frames(cx, 5);
+        assert_eq!(find_state(&viewer, cx), ("needle".into(), vec![needle..needle + 6], Some(0)));
+        let block = viewer.read_with(cx, |v, _| v.block_at(needle));
+        assert!(block >= 60);
+        // 匹配行落在视口上部一成到下部七成之间
+        let ratio = |cx: &mut VisualTestContext| {
+            viewer.read_with(cx, |v, _| {
+                let vp = v.list_state.viewport_bounds();
+                let y = f32::from(v.match_position(needle).expect("匹配行已排好版").y - vp.origin.y);
+                y / f32::from(vp.size.height)
+            })
+        };
+        let r = ratio(cx);
+        assert!((0.1..=0.7).contains(&r), "匹配行在视口偏上位置: {r}");
+        // 滚回开头再按回车:下一处环回(只有一处匹配),还是滚回来
+        viewer.update(cx, |v, _| v.list_state.scroll_to(ListOffset { item_ix: 0, offset_in_item: px(0.) }));
+        draw_frames(cx, 2);
+        assert_eq!(viewer.read_with(cx, |v, _| v.list_state.logical_scroll_top().item_ix), 0);
+        cx.simulate_keystrokes("enter");
+        draw_frames(cx, 5);
+        let r = ratio(cx);
+        assert!((0.1..=0.7).contains(&r), "回车把当前项滚回视野: {r}");
+
+        cx.simulate_keystrokes("escape");
+        assert!(viewer.read_with(cx, |v, _| v.find.is_none()));
+        cx.update(|window, cx| handle.focus(window, cx));
+        cx.simulate_keystrokes("f3");
+        assert_eq!(find_state(&viewer, cx).0, "needle", "F3 带着上次的查找词重新打开");
     }
 }
