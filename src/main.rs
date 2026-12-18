@@ -51,6 +51,8 @@ use typemark::theme::{
     pick_optional_family, Theme, ThemeName,
 };
 
+mod settings;
+
 use gpui::{
     actions, anchored, canvas, deferred, div, font, list, point, prelude::*, px, relative, size, Anchor, App,
     Application, AsyncApp, Bounds, ClipboardItem, Context, DispatchPhase, ElementInputHandler,
@@ -147,16 +149,57 @@ actions!(
         CopySelection, CopyAllText, CopyMarkdown, ClearSelection, ToggleEditing, SaveFile, SaveFileAs, Undo,
         Redo, Cut, Paste, SelectAll, Heading1, Heading2, Heading3, Heading4, Heading5, Heading6,
         ClearHeading, UnorderedList, OrderedList, TaskList, QuoteBlock, CodeBlock, Table, Link, Image,
-        Settings
+        Settings, InsertTab
     ]
 );
+
+/// 全部快捷键。窗口打开前和测试里各绑一次。
+fn bind_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("tab", InsertTab, Some("TypemarkEditor")),
+        KeyBinding::new("shift-tab", InsertTab, Some("TypemarkEditor")),
+        KeyBinding::new("ctrl-o", OpenFile, None),
+        KeyBinding::new("ctrl-q", Quit, None),
+        KeyBinding::new("cmd-q", Quit, None),
+        KeyBinding::new("ctrl-=", ZoomIn, None),
+        KeyBinding::new("ctrl-+", ZoomIn, None),
+        KeyBinding::new("ctrl--", ZoomOut, None),
+        KeyBinding::new("ctrl-0", ZoomReset, None),
+        KeyBinding::new("ctrl-1", Heading1, None),
+        KeyBinding::new("ctrl-2", Heading2, None),
+        KeyBinding::new("ctrl-3", Heading3, None),
+        KeyBinding::new("ctrl-4", Heading4, None),
+        KeyBinding::new("ctrl-5", Heading5, None),
+        KeyBinding::new("ctrl-6", Heading6, None),
+        KeyBinding::new("ctrl-,", Settings, None),
+        KeyBinding::new("ctrl-t", ToggleTheme, None),
+        KeyBinding::new("ctrl-b", ToggleSidebar, None),
+        KeyBinding::new("ctrl-c", CopySelection, None),
+        KeyBinding::new("ctrl-shift-c", CopyAllText, None),
+        KeyBinding::new("ctrl-alt-c", CopyMarkdown, None),
+        KeyBinding::new("escape", ClearSelection, None),
+        KeyBinding::new("ctrl-e", ToggleEditing, None),
+        KeyBinding::new("ctrl-s", SaveFile, None),
+        KeyBinding::new("ctrl-shift-s", SaveFileAs, None),
+        KeyBinding::new("ctrl-z", Undo, None),
+        KeyBinding::new("ctrl-shift-z", Redo, None),
+        KeyBinding::new("ctrl-y", Redo, None),
+        KeyBinding::new("ctrl-x", Cut, None),
+        KeyBinding::new("ctrl-v", Paste, None),
+        KeyBinding::new("ctrl-a", SelectAll, None),
+    ]);
+}
 
 /// 本地文件系统 SVG 资源源:gpui 的 svg 元素按路径加载内容。
 struct FsAssetSource;
 
 impl gpui::AssetSource for FsAssetSource {
     fn load(&self, path: &str) -> gpui::Result<Option<std::borrow::Cow<'static, [u8]>>> {
-        Ok(std::fs::read(path).ok().map(std::borrow::Cow::Owned))
+        if let Some(bytes) = std::fs::read(path).ok() {
+            return Ok(Some(std::borrow::Cow::Owned(bytes)));
+        }
+        // 组件库的内置图标(icons/*.svg)编译时打进二进制
+        Ok(gpui_kit_assets::Assets.load(path).ok().flatten())
     }
     fn list(&self, _path: &str) -> gpui::Result<Vec<SharedString>> {
         Ok(Vec::new())
@@ -238,9 +281,12 @@ fn main() {
     typemark::vulkan::prefer_icds(&config::load_or_create());
 
     gpui_platform::application().with_assets(FsAssetSource).run(move |cx: &mut App| {
+        // 组件库(设置页的控件):窗口根节点要用它的 Root 包一层
+        gpui_component::init(cx);
+        gpui_component::set_locale("zh-CN");
         // 配置文件（不存在则写出默认），附件目录供图片兜底解析
         let config = config::load_or_create();
-        let attachments = std::sync::Arc::new(config.attachments.clone());
+        let attachments = Arc::new(config.attachment_search_dirs());
         // 主题：--dark 命令行优先，其次配置里上次选择；默认模式在 Viewer::new 里应用
         // 启动时从系统字体探测正文/等宽族名，避免硬编码族名在别的机器上 panic
         let installed = cx.text_system().all_font_names();
@@ -256,38 +302,9 @@ fn main() {
             pick_font_family(&installed, mono_font_candidates()),
             pick_optional_family(&installed, emoji_font_candidates()),
         );
+        sync_component_theme(&theme, cx);
 
-        cx.bind_keys([
-            KeyBinding::new("ctrl-o", OpenFile, None),
-            KeyBinding::new("ctrl-q", Quit, None),
-            KeyBinding::new("cmd-q", Quit, None),
-            KeyBinding::new("ctrl-=", ZoomIn, None),
-            KeyBinding::new("ctrl-+", ZoomIn, None),
-            KeyBinding::new("ctrl--", ZoomOut, None),
-            KeyBinding::new("ctrl-0", ZoomReset, None),
-            KeyBinding::new("ctrl-1", Heading1, None),
-            KeyBinding::new("ctrl-2", Heading2, None),
-            KeyBinding::new("ctrl-3", Heading3, None),
-            KeyBinding::new("ctrl-4", Heading4, None),
-            KeyBinding::new("ctrl-5", Heading5, None),
-            KeyBinding::new("ctrl-6", Heading6, None),
-            KeyBinding::new("ctrl-,", Settings, None),
-            KeyBinding::new("ctrl-t", ToggleTheme, None),
-            KeyBinding::new("ctrl-b", ToggleSidebar, None),
-            KeyBinding::new("ctrl-c", CopySelection, None),
-            KeyBinding::new("ctrl-shift-c", CopyAllText, None),
-            KeyBinding::new("ctrl-alt-c", CopyMarkdown, None),
-            KeyBinding::new("escape", ClearSelection, None),
-            KeyBinding::new("ctrl-e", ToggleEditing, None),
-            KeyBinding::new("ctrl-s", SaveFile, None),
-            KeyBinding::new("ctrl-shift-s", SaveFileAs, None),
-            KeyBinding::new("ctrl-z", Undo, None),
-            KeyBinding::new("ctrl-shift-z", Redo, None),
-            KeyBinding::new("ctrl-y", Redo, None),
-            KeyBinding::new("ctrl-x", Cut, None),
-            KeyBinding::new("ctrl-v", Paste, None),
-            KeyBinding::new("ctrl-a", SelectAll, None),
-        ]);
+        bind_keys(cx);
         let bounds = Bounds::centered(None, size(px(1180.), px(780.)), cx);
     cx.open_window(
         WindowOptions {
@@ -317,7 +334,7 @@ fn main() {
             // app_id 与 .desktop 的 StartupWMClass 保持一致，KDE 才能把窗口归组到启动器；
             // 焦点放到根节点，快捷键动作（on_action）才能被接收；关闭按钮先确认
             let focus_handle = viewer.read(cx).focus_handle.clone();
-            viewer.update(cx, |viewer, cx| viewer.sync_title(window));
+            viewer.update(cx, |viewer, _cx| viewer.sync_title(window));
             window.set_app_id("typemark");
             window.focus(&focus_handle, cx);
             #[cfg(debug_assertions)]
@@ -333,7 +350,7 @@ fn main() {
             window.on_window_should_close(cx, move |_window, cx| {
                 entity.update(cx, |viewer, cx| viewer.confirm_before_close(cx)).unwrap_or(true)
             });
-            viewer
+            cx.new(|cx| gpui_component::Root::new(viewer, window, cx))
         },
     )
     .detach_and_log_err(cx);
@@ -350,15 +367,57 @@ enum MenuKind {
     Context,
 }
 
-/// 开发自检:调试构建下设 `TYPEMARK_DEBUG_ACTION=open|save-as`,启动一秒半后自动派发一次该动作,
-/// 用来手工检查原生文件对话框。发布构建里没有这段。
+/// 开发自检:调试构建下设 `TYPEMARK_DEBUG_ACTION=open|save-as|settings`,启动一秒半后自动派发一次
+/// 该动作,用来手工检查原生文件对话框和设置页。发布构建里没有这段。
 #[cfg(debug_assertions)]
 fn debug_startup_action() -> Option<Box<dyn gpui::Action>> {
     match std::env::var("TYPEMARK_DEBUG_ACTION").as_deref() {
         Ok("open") => Some(Box::new(OpenFile)),
         Ok("save-as") => Some(Box::new(SaveFileAs)),
+        Ok("settings") => Some(Box::new(Settings)),
         _ => None,
     }
+}
+
+/// 把文档主题的配色同步给组件库(设置页的控件都从它取色)。
+/// 先载入对应明暗模式的整套默认配色,再覆盖与应用主题有关的项,来回切换不会串色。
+fn sync_component_theme(theme: &Theme, cx: &mut App) {
+    use gpui_component::theme::{Theme as ComponentTheme, ThemeColor, ThemeMode};
+    let dark = theme.name == ThemeName::Dark;
+    ComponentTheme::change(if dark { ThemeMode::Dark } else { ThemeMode::Light }, None, cx);
+    ComponentTheme::update(cx, |c| {
+        c.colors = if dark { (*ThemeColor::dark()).clone() } else { (*ThemeColor::light()).clone() };
+        c.background = theme.bg;
+        c.foreground = theme.text;
+        c.border = theme.border;
+        c.muted = theme.chrome_bg;
+        c.muted_foreground = theme.muted;
+        c.popover = theme.menu_bg;
+        c.popover_foreground = theme.chrome_fg;
+        c.sidebar = theme.chrome_bg;
+        c.sidebar_foreground = theme.chrome_fg;
+        c.sidebar_border = theme.chrome_border;
+        c.sidebar_accent = theme.sidebar_active_bg;
+        c.sidebar_accent_foreground = theme.sidebar_active_fg;
+        c.list_active = theme.sidebar_active_bg;
+        c.list_highlight_foreground = theme.sidebar_active_fg;
+        c.list_hover = theme.chrome_hover_bg;
+        c.secondary = theme.chrome_bg;
+        c.secondary_hover = theme.chrome_hover_bg;
+        c.secondary_foreground = theme.chrome_fg;
+        // 组件库里 input 是输入框的描边色,primary 是开关/复选框的选中色
+        c.input = theme.border;
+        c.caret = theme.text;
+        c.primary = theme.link;
+        c.primary_foreground = gpui::white();
+        c.ring = theme.link;
+        c.link = theme.link;
+        c.selection = theme.selection_bg;
+        c.slider_bar = theme.chrome_border;
+        c.slider_thumb = theme.link;
+        c.font_family = theme.body_font.clone();
+        c.mono_font_family = theme.mono_font.clone();
+    });
 }
 
 /// 放大弹框的内容。
@@ -417,8 +476,13 @@ struct Viewer {
     zoom_queue: Rc<RefCell<Vec<ZoomRequest>>>,
     /// Mermaid 弹框图渲染中/完成的状态。
     zoom_bitmap: Option<Result<Arc<gpui::RenderImage>, String>>,
-    /// 设置对话框是否打开。
+    /// 设置页是否打开。
     show_settings: bool,
+    /// 设置页的状态(选中的分类、搜索词);关掉就丢弃,下次打开回到第一页。
+    settings_state: Option<gpui::Entity<settings::SettingsState>>,
+    /// 设置页"默认缩放"的滑块。
+    zoom_slider: gpui::Entity<settings::SliderState>,
+    _subscriptions: Vec<gpui::Subscription>,
     /// 配置的内存副本：设置界面改动后写回磁盘。
     config: config::Config,
     show_sidebar: bool,
@@ -517,6 +581,20 @@ impl Viewer {
         cx: &mut Context<Self>,
     ) -> Self {
         let start_in_edit = config.default_mode.as_deref() == Some("edit");
+        // 默认缩放:打开文档时就按它排版
+        let mut theme = theme;
+        theme.font_scale = config.zoom();
+        let zoom_slider = cx.new(|_| {
+            settings::SliderState::new().min(70.0).max(200.0).step(5.0).default_value(config.zoom() * 100.0)
+        });
+        let subscriptions = vec![
+            // 拖动中只改缩放,松手才写配置
+            cx.subscribe(&zoom_slider, |viewer, _, event: &settings::SliderEvent, cx| match event {
+                settings::SliderEvent::Change(value) => viewer.set_zoom(value.end() / 100.0, false, cx),
+                settings::SliderEvent::Release(value) => viewer.set_zoom(value.end() / 100.0, true, cx),
+            }),
+            cx.observe(&zoom_slider, |_, _, cx| cx.notify()),
+        ];
         let mut viewer = Self {
             buf: EditorBuf::default(),
             blocks: Arc::new(Vec::new()),
@@ -546,6 +624,9 @@ impl Viewer {
             zoom_queue: Rc::new(RefCell::new(Vec::new())),
             zoom_bitmap: None,
             show_settings: false,
+            settings_state: None,
+            zoom_slider,
+            _subscriptions: subscriptions,
             show_sidebar: true,
             config,
             focus_handle: cx.focus_handle(),
@@ -642,6 +723,7 @@ impl Viewer {
         self.saved_hash = Some(text_hash(&source));
         self.dirty = false;
         self.buf = EditorBuf::new(source);
+        self.buf.fence_autoclose = self.config.fence_autoclose;
         self.caret_shown = false;
         self.sticky_x = None;
         self.caret_wrap_start = false;
@@ -701,6 +783,24 @@ impl Viewer {
         self.image_kinds = Arc::new(kinds);
     }
 
+    /// 焦点是否在编辑器自己手里(根节点、文档列表或目录)。
+    /// 设置页这类组件的输入框、下拉、滑块有焦点时为假,文档相关的按键和动作要让路。
+    fn editor_focused(&self, window: &Window, cx: &App) -> bool {
+        window.focused(cx).is_none_or(|focused| focused == self.focus_handle)
+    }
+
+    /// 把动作包成"只在编辑器持有焦点时执行"。设置页的输入框里敲 Ctrl+Z / Ctrl+A,
+    /// 按键沿焦点路径冒泡到根节点,不加这道闸会改到文档。
+    fn editor_only<A: gpui::Action>(
+        handler: fn(&mut Self, &A, &mut Window, &mut Context<Self>),
+    ) -> impl Fn(&mut Viewer, &A, &mut Window, &mut Context<Viewer>) + 'static {
+        move |viewer, action, window, cx| {
+            if viewer.editor_focused(window, cx) {
+                handler(viewer, action, window, cx);
+            }
+        }
+    }
+
     fn copy_text(&mut self, text: String, cx: &mut Context<Self>) {
         cx.write_to_clipboard(ClipboardItem::new_string(text));
         cx.notify();
@@ -720,15 +820,14 @@ impl Viewer {
         }
     }
 
-    fn clear_selection(&mut self, _action: &ClearSelection, _window: &mut gpui::Window, cx: &mut Context<Self>) {
+    fn clear_selection(&mut self, _action: &ClearSelection, window: &mut Window, cx: &mut Context<Self>) {
         if self.zoom.take().is_some() {
             self.zoom_bitmap = None;
             cx.notify();
             return;
         }
         if self.show_settings {
-            self.show_settings = false;
-            cx.notify();
+            self.close_settings(window, cx);
             return;
         }
         // Esc 的优先级:先取消退出确认,再关菜单,都没开才清选区
@@ -756,14 +855,27 @@ impl Viewer {
     }
 
     fn zoom(&mut self, delta: f32, cx: &mut Context<Self>) {
-        let scale = (self.theme.font_scale + delta).clamp(0.7, 2.0);
+        self.scale_fonts((self.theme.font_scale + delta).clamp(config::ZOOM_MIN, config::ZOOM_MAX), cx);
+    }
+
+    /// 按新的字号缩放排版:行高/折行都随字号变化,条目重测,高度表按新字号重建。
+    fn scale_fonts(&mut self, scale: f32, cx: &mut Context<Self>) {
         if (scale - self.theme.font_scale).abs() > 1e-6 {
             self.theme.font_scale = scale;
-            // 行高/折行都随字号变化:条目重测,高度表按新字号重建
             self.table_width = 0.0;
             self.remeasure_items();
-            cx.notify();
         }
+        cx.notify();
+    }
+
+    /// 设置页"默认缩放":当前文档立即按新缩放排版;`save` 为真(拖动松手)时写回配置。
+    fn set_zoom(&mut self, scale: f32, save: bool, cx: &mut Context<Self>) {
+        let scale = scale.clamp(config::ZOOM_MIN, config::ZOOM_MAX);
+        if save {
+            self.config.zoom = Some(scale);
+            self.config.save();
+        }
+        self.scale_fonts(scale, cx);
     }
 
     fn zoom_in(&mut self, _action: &ZoomIn, _window: &mut gpui::Window, cx: &mut Context<Self>) {
@@ -775,16 +887,12 @@ impl Viewer {
     }
 
     fn zoom_reset(&mut self, _action: &ZoomReset, _window: &mut gpui::Window, cx: &mut Context<Self>) {
-        if (self.theme.font_scale - 1.0).abs() > 1e-6 {
-            self.theme.font_scale = 1.0;
-            self.table_width = 0.0;
-            self.remeasure_items();
-            cx.notify();
-        }
+        self.scale_fonts(1.0, cx);
     }
 
     fn toggle_theme(&mut self, _action: &ToggleTheme, _window: &mut gpui::Window, cx: &mut Context<Self>) {
         self.theme = self.theme.toggled_theme();
+        sync_component_theme(&self.theme, cx);
         cx.notify();
     }
 
@@ -1073,9 +1181,10 @@ impl Viewer {
             loop {
                 cx.background_executor().timer(CARET_BLINK).await;
                 let Ok(keep) = view.update(cx, |viewer, cx| {
-                    // 光标不再显示(退出编辑模式/没落下光标):先停循环,节拍不再翻动
-                    if !(viewer.edit_mode && viewer.caret_shown) {
+                    // 光标不再显示(退出编辑模式/没落下光标)或用户关了闪烁:先停循环,节拍不再翻动
+                    if !(viewer.edit_mode && viewer.caret_shown && viewer.config.caret_blink) {
                         viewer.blinking = false;
+                        viewer.caret_on = true;
                         return false;
                     }
                     viewer.caret_on = !viewer.caret_on;
@@ -1380,6 +1489,26 @@ impl Viewer {
 
     /// 编辑模式的按键:导航、删除、回车、Tab。返回是否处理了(处理了就不再往下传,
     /// 否则平台会把它当成要输入的字符送进输入法接口)。剪贴板/撤销类快捷键走 action。
+    /// Tab / Shift+Tab。编辑器里:表格中跳到下一格 / 上一格,其它地方插入缩进;预览模式不做事。
+    /// 必须做成按键绑定:窗口根节点之上的组件库把 Tab 绑成了"切换焦点",而绑定的匹配先于
+    /// key_down 监听,靠 `editor_key` 拦不住它。
+    fn insert_tab(&mut self, _: &InsertTab, window: &mut Window, cx: &mut Context<Self>) {
+        let shift = window.modifiers().shift;
+        if !self.editor_focused(window, cx) {
+            // 焦点在设置页的控件上:Tab 照常走到相邻控件
+            if shift { window.focus_prev(cx) } else { window.focus_next(cx) }
+            return;
+        }
+        if !self.editing() {
+            return;
+        }
+        if self.active_cell().is_some() {
+            self.table_tab(shift, window, cx);
+        } else {
+            self.edit(|buf| buf.insert("    "), window, cx);
+        }
+    }
+
     fn editor_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if !self.editing() {
             return false;
@@ -2299,10 +2428,37 @@ impl Viewer {
         .map(|el| el.into_any_element())
     }
 
-    // ---- 设置对话框 ----
+    // ---- 设置页 ----
 
-    fn open_settings(&mut self, _: &Settings, _window: &mut Window, cx: &mut Context<Self>) {
+    fn open_settings(&mut self, _: &Settings, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings_state.is_none() {
+            self.settings_state = Some(cx.new(|cx| settings::SettingsState::new(window, cx)));
+        }
+        // 焦点交给搜索框:一打开就能敲关键字找设置项
+        if let Some(state) = &self.settings_state && !self.show_settings {
+            gpui::Focusable::focus_handle(state.read(cx), cx).focus(window, cx);
+        }
+        // 调试构建:设了 TYPEMARK_DEBUG_SETTINGS_PAGE 就直接落到第几页(从 0 数),便于逐页走查
+        #[cfg(debug_assertions)]
+        if let Some(page) = std::env::var("TYPEMARK_DEBUG_SETTINGS_PAGE").ok().and_then(|p| p.parse::<usize>().ok()) &&
+            let Some(state) = &self.settings_state
+        {
+            state.update(cx, |state, cx| {
+                state.set_selected_index(settings::SelectIndex { page_ix: page, group_ix: None }, cx)
+            });
+        }
         self.show_settings = true;
+        cx.notify();
+    }
+
+    fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.show_settings {
+            return;
+        }
+        self.show_settings = false;
+        self.settings_state = None;
+        // 焦点还给编辑器,快捷键照常生效
+        self.focus_handle.focus(window, cx);
         cx.notify();
     }
 
@@ -2316,6 +2472,7 @@ impl Viewer {
             ThemeName::Dark => "dark".into(),
         });
         self.config.save();
+        sync_component_theme(&self.theme, cx);
         cx.notify();
     }
 
@@ -2326,145 +2483,30 @@ impl Viewer {
         self.set_edit_mode(edit, cx);
     }
 
-    /// 设置对话框：主题、默认打开模式。Esc / 关闭按钮关闭。
-    fn settings_overlay(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let (is_dark, edit_default) = (
-            self.theme.name == ThemeName::Dark,
-            self.config.default_mode.as_deref() == Some("edit"),
-        );
-        let seg = |cx: &mut Context<Self>,
-                  id: &'static str,
-                  label: &'static str,
-                  active: bool,
-                  pick: fn(&mut Viewer, &mut Context<Self>)| -> gpui::AnyElement {
-            let theme = self.theme.clone();
-            div()
-                .id(id)
-                .px(px(10.))
-                .py(px(3.))
-                .rounded(px(5.))
-                .text_size(px(12.5))
-                .text_color(if active { theme.sidebar_active_fg } else { theme.chrome_fg })
-                .when(active, |el| el.bg(theme.sidebar_active_bg))
-                .hover(move |style| style.bg(theme.chrome_hover_bg).cursor_pointer())
-                .cursor_pointer()
-                .child(label)
-                .on_click(cx.listener(move |viewer, _event, _window, cx| pick(viewer, cx)))
-                .into_any_element()
-        };
-        div()
-            .id("settings-scrim")
-            .occlude()
-            .absolute()
-            .inset_0()
-            .bg(gpui::black().opacity(0.35))
-            .flex()
-            .items_center()
-            .justify_center()
-            .on_click(cx.listener(|viewer, event: &gpui::ClickEvent, _window, cx| {
-                // 点击遮罩空白处关闭（事件落在卡片外层才触发）
-                viewer.show_settings = false;
-                cx.notify();
-                let _ = event;
-            }))
-            .child(
-                div()
-                    .w(px(340.))
-                    .occlude()
-                    .flex()
-                    .flex_col()
-                    .gap(px(14.))
-                    .bg(self.theme.bg)
-                    .border_1()
-                    .border_color(self.theme.border)
-                    .rounded(px(10.))
-                    .shadow_lg()
-                    .p(px(18.))
-                    .child(
-                        div()
-                            .text_size(px(14.))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(self.theme.text)
-                            .child("设置"),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(6.))
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .text_color(self.theme.muted)
-                                    .child("主题"),
-                            )
-                            .child(
-                                div()
-                                    .id("theme-seg")
-                                    .flex()
-                                    .flex_row()
-                                    .gap(px(6.))
-                                    .bg(self.theme.chrome_bg)
-                                    .rounded(px(7.))
-                                    .p(px(3.))
-                                    .child(seg(cx, "set-light", "浅色", !is_dark, |viewer, cx| viewer.set_theme(ThemeName::Light, cx)))
-                                    .child(seg(cx, "set-dark", "深色", is_dark, |viewer, cx| viewer.set_theme(ThemeName::Dark, cx))),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(6.))
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .text_color(self.theme.muted)
-                                    .child("打开文档时"),
-                            )
-                            .child(
-                                div()
-                                    .id("mode-seg")
-                                    .flex()
-                                    .flex_row()
-                                    .gap(px(6.))
-                                    .bg(self.theme.chrome_bg)
-                                    .rounded(px(7.))
-                                    .p(px(3.))
-                                    .child(seg(cx, "set-preview", "预览模式", !edit_default, |viewer, cx| viewer.set_default_mode(false, cx)))
-                                    .child(seg(cx, "set-edit", "编辑模式", edit_default, |viewer, cx| viewer.set_default_mode(true, cx))),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.))
-                                    .text_color(self.theme.muted)
-                                    .child("只影响之后打开的文档；当前窗口用顶栏的预览 / 编辑开关切换。"),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .justify_end()
-                            .child(
-                                div()
-                                    .id("settings-close")
-                                    .px(px(14.))
-                                    .py(px(5.))
-                                    .rounded(px(6.))
-                                    .text_size(px(12.5))
-                                    .text_color(self.theme.chrome_fg)
-                                    .bg(self.theme.chrome_bg)
-                                    .hover(|style| style.bg(self.theme.chrome_hover_bg).cursor_pointer())
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|viewer, _event, _window, cx| {
-                                        viewer.show_settings = false;
-                                        cx.notify();
-                                    }))
-                                    .child("关闭"),
-                            ),
-                    ),
-            )
-            .into_any_element()
+    fn set_fence_autoclose(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.config.fence_autoclose = on;
+        self.buf.fence_autoclose = on;
+        self.config.save();
+        cx.notify();
+    }
+
+    fn set_caret_blink(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.config.caret_blink = on;
+        self.config.save();
+        // 关掉闪烁:光标常亮(下一次节拍发现开关已关,循环自己退出)
+        self.caret_on = true;
+        cx.notify();
+    }
+
+    /// 设置里改默认附件目录:写回配置,文档里的图片按新的搜索目录重新解析。
+    fn set_attachments_dir(&mut self, dir: &str, cx: &mut Context<Self>) {
+        let dir = dir.trim();
+        self.config.attachments_dir = (!dir.is_empty()).then(|| dir.to_string());
+        self.config.save();
+        self.attachments = Arc::new(self.config.attachment_search_dirs());
+        self.image_kinds = Arc::new(std::collections::HashMap::new());
+        self.refresh_images();
+        cx.notify();
     }
 
     /// 在光标所在行的下面加一个空行(沿用这一行的写法),光标落到新行第 `col` 格。
@@ -3264,6 +3306,7 @@ impl Render for Viewer {
 
         div()
             .id("root")
+            .key_context("TypemarkEditor")
             .track_focus(&self.focus_handle)
             .size_full()
             .flex()
@@ -3271,41 +3314,42 @@ impl Render for Viewer {
             .bg(self.theme.bg)
             .text_color(self.theme.text)
             // 快捷键动作（焦点在根节点上，菜单项点击也派发到这里，逻辑只有一份）
+            .on_action(cx.listener(Viewer::insert_tab))
             .on_action(cx.listener(Viewer::open_file_dialog))
             .on_action(cx.listener(Viewer::reload_sample))
             .on_action(cx.listener(Viewer::zoom_in))
             .on_action(cx.listener(Viewer::zoom_out))
             .on_action(cx.listener(Viewer::zoom_reset))
-            .on_action(cx.listener(Viewer::toggle_editing))
+            .on_action(cx.listener(Self::editor_only(Viewer::toggle_editing)))
             .on_action(cx.listener(Viewer::save_file))
             .on_action(cx.listener(Viewer::save_file_as))
-            .on_action(cx.listener(Viewer::undo))
-            .on_action(cx.listener(Viewer::redo))
-            .on_action(cx.listener(Viewer::cut))
-            .on_action(cx.listener(Viewer::paste))
-            .on_action(cx.listener(Viewer::select_all))
+            .on_action(cx.listener(Self::editor_only(Viewer::undo)))
+            .on_action(cx.listener(Self::editor_only(Viewer::redo)))
+            .on_action(cx.listener(Self::editor_only(Viewer::cut)))
+            .on_action(cx.listener(Self::editor_only(Viewer::paste)))
+            .on_action(cx.listener(Self::editor_only(Viewer::select_all)))
             .on_action(cx.listener(Viewer::toggle_theme))
             .on_action(cx.listener(Viewer::toggle_sidebar))
-            .on_action(cx.listener(Viewer::copy_selection))
+            .on_action(cx.listener(Self::editor_only(Viewer::copy_selection)))
             .on_action(cx.listener(Viewer::copy_all_text))
             .on_action(cx.listener(Viewer::copy_markdown))
             .on_action(cx.listener(Viewer::clear_selection))
             .on_action(cx.listener(Viewer::quit_app))
-            .on_action(cx.listener(Viewer::heading_1))
-            .on_action(cx.listener(Viewer::heading_2))
-            .on_action(cx.listener(Viewer::heading_3))
-            .on_action(cx.listener(Viewer::heading_4))
-            .on_action(cx.listener(Viewer::heading_5))
-            .on_action(cx.listener(Viewer::heading_6))
-            .on_action(cx.listener(Viewer::clear_heading))
-            .on_action(cx.listener(Viewer::unordered_list))
-            .on_action(cx.listener(Viewer::ordered_list))
-            .on_action(cx.listener(Viewer::task_list))
-            .on_action(cx.listener(Viewer::quote_block))
-            .on_action(cx.listener(Viewer::code_block))
-            .on_action(cx.listener(Viewer::insert_table_action))
-            .on_action(cx.listener(Viewer::insert_link_action))
-            .on_action(cx.listener(Viewer::insert_image_action))
+            .on_action(cx.listener(Self::editor_only(Viewer::heading_1)))
+            .on_action(cx.listener(Self::editor_only(Viewer::heading_2)))
+            .on_action(cx.listener(Self::editor_only(Viewer::heading_3)))
+            .on_action(cx.listener(Self::editor_only(Viewer::heading_4)))
+            .on_action(cx.listener(Self::editor_only(Viewer::heading_5)))
+            .on_action(cx.listener(Self::editor_only(Viewer::heading_6)))
+            .on_action(cx.listener(Self::editor_only(Viewer::clear_heading)))
+            .on_action(cx.listener(Self::editor_only(Viewer::unordered_list)))
+            .on_action(cx.listener(Self::editor_only(Viewer::ordered_list)))
+            .on_action(cx.listener(Self::editor_only(Viewer::task_list)))
+            .on_action(cx.listener(Self::editor_only(Viewer::quote_block)))
+            .on_action(cx.listener(Self::editor_only(Viewer::code_block)))
+            .on_action(cx.listener(Self::editor_only(Viewer::insert_table_action)))
+            .on_action(cx.listener(Self::editor_only(Viewer::insert_link_action)))
+            .on_action(cx.listener(Self::editor_only(Viewer::insert_image_action)))
             .on_action(cx.listener(Viewer::open_settings))
             // 编辑模式的按键:方向键/Home/End/翻页/删除/回车/Tab(处理了就不再当成输入字符)
             .on_key_down(cx.listener(|viewer, event: &KeyDownEvent, window, cx| {
@@ -3314,7 +3358,7 @@ impl Render for Viewer {
                         viewer.save_and_quit(window, cx);
                     }
                     cx.stop_propagation();
-                } else if viewer.edit_mode && viewer.editor_key(event, window, cx) {
+                } else if viewer.editor_focused(window, cx) && viewer.edit_mode && viewer.editor_key(event, window, cx) {
                     cx.stop_propagation();
                 }
             }))
@@ -4607,5 +4651,188 @@ mod tests {
             assert!(v.file_path.is_none());
             assert!(v.dirty);
         });
+    }
+
+    /// 与正式窗口同构:组件库的 Root 包着 Viewer。返回 Viewer 和测试上下文。
+    fn viewer_under_component_root<'a>(
+        cx: &'a mut TestAppContext,
+        source: &str,
+        config: config::Config,
+    ) -> (gpui::Entity<Viewer>, &'a mut VisualTestContext) {
+        let theme = Theme::new(ThemeName::Light, "Noto Sans".into(), "DejaVu Sans Mono".into(), None);
+        cx.update(|cx| {
+            bind_keys(cx);
+            gpui_component::init(cx);
+            sync_component_theme(&theme, cx);
+        });
+        let (root, cx) = cx.add_window_view(|window, cx| {
+            let viewer = cx.new(|cx| {
+                Viewer::new(source.into(), "t.md".into(), "t.md".into(), theme, None, Arc::new(Vec::new()), config, None, cx)
+            });
+            gpui_component::Root::new(viewer, window, cx)
+        });
+        let viewer = root.read_with(cx, |root, _| root.view().clone().downcast::<Viewer>().unwrap());
+        (viewer, cx)
+    }
+
+    fn text_of(viewer: &gpui::Entity<Viewer>, cx: &mut VisualTestContext) -> String {
+        viewer.read_with(cx, |v, _| v.buf.text.clone())
+    }
+
+    /// 设置页打开后焦点在搜索框上:输入进搜索框,撤销/退格/全选/切模式这些快捷键不碰文档;
+    /// Esc 先清搜索词,再按一次关闭设置页并把焦点还给编辑器。
+    #[gpui::test]
+    async fn settings_page_keeps_keys_out_of_the_document(cx: &mut TestAppContext) {
+        let (viewer, cx) = viewer_under_component_root(
+            cx,
+            "第一段。\n\n第二段。\n",
+            config::Config { default_mode: Some("edit".into()), ..Default::default() },
+        );
+        cx.update(|window, cx| viewer.update(cx, |v, cx| type_at_caret(v, window, cx, "新")));
+        cx.run_until_parked();
+        let before = text_of(&viewer, cx);
+        assert!(viewer.read_with(cx, |v, _| v.buf.can_undo()), "文档里留了一步可撤销的编辑");
+        // 正式运行时窗口一打开焦点就在根节点上(快捷键从这里派发)
+        let handle = viewer.read_with(cx, |v, _| v.focus_handle.clone());
+        cx.update(|window, cx| handle.focus(window, cx));
+
+        cx.dispatch_action(Settings);
+        cx.run_until_parked();
+        assert!(viewer.read_with(cx, |v, _| v.show_settings), "设置页已打开");
+        let search_focused = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                assert!(!viewer.read(cx).editor_focused(window, cx), "焦点不在编辑器手里");
+                window.focused(cx).is_some()
+            })
+        };
+        assert!(search_focused(cx), "焦点在搜索框上");
+
+        cx.simulate_input("image");
+        let query = |cx: &mut VisualTestContext| {
+            viewer.read_with(cx, |v, cx| v.settings_state.as_ref().unwrap().read(cx).query(cx).to_string())
+        };
+        assert_eq!(query(cx), "image", "输入进了搜索框");
+        let query = |cx: &mut VisualTestContext| {
+            viewer.read_with(cx, |v, cx| v.settings_state.as_ref().unwrap().read(cx).query(cx).to_string())
+        };
+        for keys in ["ctrl-z", "ctrl-a", "ctrl-e", "ctrl-1", "ctrl-b"] {
+            cx.simulate_keystrokes(keys);
+        }
+        assert_eq!(text_of(&viewer, cx), before, "设置页里的按键不改文档");
+        assert!(viewer.read_with(cx, |v, _| v.buf.can_undo()), "文档的撤销栈没被动过");
+        assert!(viewer.read_with(cx, |v, _| v.edit_mode), "切换模式的快捷键没生效");
+        assert_eq!(query(cx), "", "撤销作用在搜索框里");
+
+        cx.simulate_input("ab");
+        assert_eq!(query(cx), "ab");
+        cx.simulate_keystrokes("escape");
+        assert_eq!(query(cx), "", "第一次 Esc 清空搜索词");
+        assert!(viewer.read_with(cx, |v, _| v.show_settings));
+        cx.simulate_keystrokes("escape");
+        assert!(!viewer.read_with(cx, |v, _| v.show_settings), "第二次 Esc 关闭设置页");
+        assert!(viewer.read_with(cx, |v, _| v.settings_state.is_none()), "状态随页面丢弃,下次打开回到第一页");
+        cx.update(|window, cx| assert!(viewer.read(cx).editor_focused(window, cx), "焦点回到编辑器"));
+        // 焦点回来后快捷键照旧作用于文档
+        cx.simulate_keystrokes("ctrl-z");
+        assert_eq!(text_of(&viewer, cx), "第一段。\n\n第二段。\n", "撤销在设置页关闭后生效");
+    }
+
+    /// 设置页的各项改动立即生效并写回配置文件。
+    #[gpui::test]
+    async fn settings_changes_apply_and_save(cx: &mut TestAppContext) {
+        let dir = scratch_dir("settings-save");
+        config::override_config_dir(Some(dir.clone()));
+        let (viewer, cx) = viewer_under_component_root(
+            cx,
+            "第一段。\n\n",
+            config::Config { default_mode: Some("edit".into()), ..Default::default() },
+        );
+        // 落下光标:后面验证闪烁开关
+        cx.update(|window, cx| {
+            viewer.update(cx, |v, cx| {
+                v.focus_handle.focus(window, cx);
+                v.buf.set_cursor(0, false);
+                v.after_caret_move(window, cx);
+            })
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            viewer.update(cx, |v, cx| {
+                v.set_fence_autoclose(false, cx);
+                v.set_caret_blink(false, cx);
+                v.set_attachments_dir("  images ", cx);
+                v.set_zoom(1.2, true, cx);
+                v.set_theme(ThemeName::Dark, cx);
+            })
+        });
+        cx.run_until_parked();
+        let saved = config::load_or_create();
+        assert!(!saved.fence_autoclose && !saved.caret_blink);
+        assert_eq!(saved.attachments_dir.as_deref(), Some("images"), "首尾空白去掉");
+        assert_eq!(saved.theme.as_deref(), Some("dark"));
+        assert!((saved.zoom.unwrap_or(0.0) - 1.2).abs() < 1e-6);
+        viewer.read_with(cx, |v, cx: &App| {
+            assert!(!v.buf.fence_autoclose, "缓冲区跟着开关走");
+            assert_eq!(v.attachments.first().map(String::as_str), Some("images"), "附件目录先查写入目录");
+            assert!((v.theme.font_scale - 1.2).abs() < 1e-6, "缩放立即生效");
+            assert_eq!(v.theme.name, ThemeName::Dark);
+            assert_eq!(gpui_component::theme::Theme::global(cx).mode, gpui_component::theme::ThemeMode::Dark, "组件库主题同步");
+        });
+        // 关了闪烁:光标常亮,循环不再翻动
+        cx.executor().advance_clock(std::time::Duration::from_millis(1200));
+        cx.run_until_parked();
+        assert!(viewer.read_with(cx, |v, _| v.caret_on && !v.blinking), "关掉闪烁后光标常亮,循环退出");
+        // 围栏不再自动闭合
+        cx.update(|window, cx| viewer.update(cx, |v, cx| type_at_caret(v, window, cx, "```")));
+        assert_eq!(text_of(&viewer, cx), "```第一段。\n\n");
+        config::override_config_dir(None);
+    }
+
+    /// 配置里的默认缩放:打开文档时就按它排版,设置页的滑块显示同一个值。
+    #[gpui::test]
+    async fn configured_zoom_is_applied_on_open(cx: &mut TestAppContext) {
+        let theme = Theme::new(ThemeName::Light, "Noto Sans".into(), "DejaVu Sans Mono".into(), None);
+        let config = config::Config { zoom: Some(1.3), ..Default::default() };
+        let (viewer, cx) = cx.add_window_view(|_window, cx| {
+            Viewer::new("第一段。".into(), "t.md".into(), "t.md".into(), theme, None, Arc::new(Vec::new()), config, None, cx)
+        });
+        assert!((viewer.read_with(cx, |v, _| v.theme.font_scale) - 1.3).abs() < 1e-6);
+        let slider = viewer.read_with(cx, |v, _| v.zoom_slider.clone());
+        assert_eq!(slider.read_with(cx, |s, _| s.value().end()), 130.0);
+    }
+
+    /// 组件库的 Root 盖在窗口根上:输入、Tab、鼠标按下都要原样到达编辑器。
+    #[gpui::test]
+    async fn component_root_leaves_typing_and_clicks_to_the_editor(cx: &mut TestAppContext) {
+        let (viewer, cx) = viewer_under_component_root(
+            cx,
+            "第一段。\n\n",
+            config::Config { default_mode: Some("edit".into()), ..Default::default() },
+        );
+        cx.update(|window, cx| {
+            viewer.update(cx, |v, cx| {
+                v.focus_handle.focus(window, cx);
+                v.buf.set_cursor(0, false);
+                v.after_caret_move(window, cx);
+            })
+        });
+        cx.run_until_parked();
+        cx.simulate_input("```");
+        assert_eq!(text_of(&viewer, cx), "```\n```\n\n第一段。\n\n", "按键走到编辑器的输入通道");
+        cx.simulate_keystrokes("tab");
+        assert_eq!(text_of(&viewer, cx), "```\n    ```\n\n第一段。\n\n", "Tab 插入缩进,不被拿去切换焦点");
+        cx.update(|window, cx| assert!(viewer.read(cx).editor_focused(window, cx), "焦点还在编辑器"));
+        // 预览模式下 Tab 不做事,焦点也不跑
+        cx.update(|_, cx| viewer.update(cx, |v, cx| v.set_edit_mode(false, cx)));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("tab");
+        cx.update(|window, cx| assert!(viewer.read(cx).editor_focused(window, cx), "预览模式按 Tab 焦点不丢"));
+        // 鼠标按下仍落到文档上
+        cx.update(|_, cx| viewer.update(cx, |v, cx| v.set_edit_mode(true, cx)));
+        let before = item_rects(&viewer, cx);
+        let at = before[0].center();
+        cx.simulate_mouse_down(at, MouseButton::Left, Default::default());
+        assert!(viewer.read_with(cx, |v, _| v.selecting), "按下被文档区接到");
+        cx.simulate_mouse_up(at, MouseButton::Left, Default::default());
     }
 }

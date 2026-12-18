@@ -22,6 +22,9 @@ usvg = { version = "0.47", default-features = false, features = ["text", "system
 # 只用 malloc_trim：后台解码的瞬时大块内存用完即还给系统,进程 RSS 不停留在峰值
 libc = "0.2"
 pulldown-cmark = "0.13.0"
+gpui-component = "=1.0.0"
+# 组件库的内置图标(设置页搜索框等)打包在二进制里,由应用的 AssetSource 顺带提供
+gpui-kit-assets = "=1.0.0"
 # blade（gpui 的渲染后端）会把 codespan-reporting 的 termcolor 特性 workspace 级统一打开，
 [profile.release]
 lto = "thin"

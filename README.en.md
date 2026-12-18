@@ -261,7 +261,8 @@ typemark --selfcheck # headless logic self-check (parsing + element tree)
 | `Ctrl+1` .. `Ctrl+6`       | Heading 1–6 (paragraph via context / Edit menu) |
 | `Ctrl+T`                     | Toggle light / dark theme           |
 | `Ctrl+B`                     | Show / hide the outline sidebar     |
-| `Esc`                        | Cancel quit prompt / clear selection / close menu |
+| `Ctrl+,`                     | Settings page (searchable)          |
+| `Esc`                        | Cancel quit prompt / close settings / clear selection / close menu |
 | `Ctrl+Q`                     | Quit (asks first if there are unsaved changes) |
 
 Mouse in edit mode: click places the caret (the left margin of a line works too),
@@ -282,6 +283,23 @@ attachments = ["attachments"]
 # when its kernel module has no usable DRM card (it would spend hundreds of
 # milliseconds initializing with no device); set "all" to load every driver.
 vulkan_icd = "auto"
+```
+
+The keys below all have defaults and can be left out; they are written back once
+you change them in the settings page (`Ctrl+,`):
+
+```toml
+# Where pasted / dropped images are stored (relative to the document, or an
+# absolute path). Defaults to the first entry of attachments.
+attachments_dir = "attachments"
+# Mode a document opens in: "preview" (default) / "edit".
+default_mode = "preview"
+# Default zoom, 0.7–2.0.
+zoom = 1.0
+# Automatically add the closing fence after typing ```.
+fence_autoclose = true
+# Blink the caret while editing.
+caret_blink = true
 ```
 
 Image lookup order: `document directory → the configured attachment directories (in order) → placeholder`.
@@ -359,7 +377,8 @@ Checkboxes mark what the current version already supports.
 - [x] **Beginner-friendly editing**: insert heading levels, lists, code blocks, tables,
   links and images from a context menu and the Edit menu, without remembering the syntax;
 - [x] **Image and Mermaid zoom**: click to open a scalable, full-size view;
-- [x] **Settings menu**: theme and default mode (preview / edit) changed in the UI and saved
+- [x] **Settings page** (Zed-style, searchable): theme, default mode, default zoom, fence
+  auto-close, caret blink and the default attachments directory changed in the UI and saved
   to the config file;
 - [ ] **Language option in settings** (together with internationalization);
 - [x] **Syntax highlighting in code blocks** (SQL, Rust, C, Python, JavaScript, JSON, Bash,

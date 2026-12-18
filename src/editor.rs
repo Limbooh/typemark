@@ -55,7 +55,7 @@ enum Group {
 }
 
 /// 编辑缓冲:全文 + 光标(字节偏移,始终落在字符边界) + 选区锚点 + 撤销栈。
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone)]
 pub struct EditorBuf {
     pub text: String,
     pub cursor: usize,
@@ -69,6 +69,24 @@ pub struct EditorBuf {
     marked: Option<Range<usize>>,
     /// 撤销栈顶是当前这次组字的那一步(预编辑的每次更新改写它,不另开一步)。
     composing: bool,
+    /// 敲出新围栏时是否自动补上闭合围栏(用户可关)。
+    pub fence_autoclose: bool,
+}
+
+impl Default for EditorBuf {
+    fn default() -> Self {
+        Self {
+            text: String::new(),
+            cursor: 0,
+            anchor: None,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            group: None,
+            marked: None,
+            composing: false,
+            fence_autoclose: true,
+        }
+    }
 }
 
 const UNDO_LIMIT: usize = 500;
@@ -142,7 +160,7 @@ impl EditorBuf {
     /// 返回的编辑连补进来的闭合围栏一起算(撤销时一起退掉)。
     pub fn type_text(&mut self, s: &str) -> Option<EditOp> {
         let op = self.insert(s)?;
-        Some(match self.close_fence() {
+        Some(match self.fence_autoclose.then(|| self.close_fence()).flatten() {
             Some(end) => EditOp { inserted: self.text[op.start..end].to_string(), ..op },
             None => op,
         })
@@ -1154,6 +1172,15 @@ mod tests {
         assert_eq!(b.cursor, 0);
         b.redo();
         assert_eq!(b.text, "```\n```\n后面的段落");
+    }
+
+    #[test]
+    fn fence_autoclose_can_be_turned_off() {
+        let mut b = EditorBuf::new("\n后面的段落".into());
+        b.fence_autoclose = false;
+        b.type_text("```");
+        assert_eq!(b.text, "```\n后面的段落");
+        assert_eq!(b.cursor, 3);
     }
 
     #[test]

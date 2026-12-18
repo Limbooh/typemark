@@ -4,9 +4,14 @@
 //! 当前配置项：
 //! - `attachments`：附件目录列表。图片按"文档同目录优先、找不到再依次查附件目录"解析，
 //!   附件目录为相对当前文档目录的路径（Obsidian 默认是 `attachments`）；
+//! - `attachments_dir`：粘贴、导入的图片往哪写（相对当前文档目录，也可写绝对路径），
+//!   不写就是 `attachments` 的第一个；
 //! - `vulkan_icd`：Linux 上 `"all"` 关闭"自动跳过不可用 NVIDIA 驱动"的行为；
 //! - `theme`：`"light"` / `"dark"`，设置界面选择后写回；
-//! - `default_mode`：`"preview"` / `"edit"`，打开文档时的初始模式。
+//! - `default_mode`：`"preview"` / `"edit"`，打开文档时的初始模式；
+//! - `zoom`：默认缩放，0.7–2.0；
+//! - `fence_autoclose`：敲 ``` 时自动补上闭合围栏；
+//! - `caret_blink`：编辑时光标闪烁。
 
 use std::path::{Path, PathBuf};
 
@@ -15,28 +20,84 @@ use serde::{Deserialize, Serialize};
 pub const CONFIG_DIR_NAME: &str = "typemark";
 pub const DEFAULT_ATTACHMENTS: &str = "attachments";
 
-/// 应用配置。
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+/// 缩放范围的上下限，与视图菜单的放大 / 缩小一致。
+pub const ZOOM_MIN: f32 = 0.7;
+pub const ZOOM_MAX: f32 = 2.0;
+
+/// 应用配置。字段都带默认值，老版本的配置文件原样能读。
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Config {
     /// 附件目录列表（相对当前文档目录）。图片在文档目录找不到时依次到这些目录里找。
     #[serde(default = "default_attachments")]
     pub attachments: Vec<String>,
+    /// 粘贴、导入的图片往哪写：相对当前文档目录，也可以是绝对路径。不设就是 `attachments` 的第一个。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachments_dir: Option<String>,
     /// Vulkan 驱动筛选（仅 Linux）：`"all"` 关闭"自动跳过不可用 NVIDIA 驱动"的行为。
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vulkan_icd: Option<String>,
     /// 上次选择的主题："light" / "dark"。设置界面写回。
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub theme: Option<String>,
     /// 打开文档时的初始模式："preview" / "edit"。
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_mode: Option<String>,
+    /// 默认缩放（0.7–2.0），不设就是 1.0。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zoom: Option<f32>,
+    /// 敲 ``` 时自动补上闭合围栏。
+    #[serde(default = "default_true")]
+    pub fence_autoclose: bool,
+    /// 编辑时光标闪烁。
+    #[serde(default = "default_true")]
+    pub caret_blink: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            attachments: default_attachments(),
+            attachments_dir: None,
+            vulkan_icd: None,
+            theme: None,
+            default_mode: None,
+            zoom: None,
+            fence_autoclose: true,
+            caret_blink: true,
+        }
+    }
 }
 
 fn default_attachments() -> Vec<String> {
     vec![DEFAULT_ATTACHMENTS.to_string()]
 }
 
+fn default_true() -> bool {
+    true
+}
 
+impl Config {
+    /// 粘贴、导入的图片往哪写（相对当前文档目录）：没单独配置时沿用 `attachments` 的第一个。
+    pub fn attachments_dir(&self) -> &str {
+        self.attachments_dir
+            .as_deref()
+            .or_else(|| self.attachments.first().map(String::as_str))
+            .unwrap_or(DEFAULT_ATTACHMENTS)
+    }
+
+    /// 查找图片的目录顺序：写入目录优先，其后是 `attachments` 列表里没出现过的。
+    pub fn attachment_search_dirs(&self) -> Vec<String> {
+        let first = self.attachments_dir().to_string();
+        std::iter::once(first.clone())
+            .chain(self.attachments.iter().filter(|dir| dir.as_str() != first).cloned())
+            .collect()
+    }
+
+    /// 默认缩放，夹在可调范围内。
+    pub fn zoom(&self) -> f32 {
+        self.zoom.unwrap_or(1.0).clamp(ZOOM_MIN, ZOOM_MAX)
+    }
+}
 
 /// 家目录：Windows 没有 HOME 环境变量，改取 USERPROFILE。
 pub fn home_dir() -> PathBuf {
@@ -47,8 +108,23 @@ pub fn home_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+thread_local! {
+    /// 配置目录的线程级覆盖：测试往临时目录里写,不碰真实的用户配置。
+    static CONFIG_DIR_OVERRIDE: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// 把配置文件指到别的目录（测试用）。传 `None` 恢复默认位置。
+#[doc(hidden)]
+pub fn override_config_dir(dir: Option<PathBuf>) {
+    CONFIG_DIR_OVERRIDE.with(|slot| *slot.borrow_mut() = dir);
+}
+
 /// 配置文件路径：`~/.config/typemark/config.toml`（尊重 XDG_CONFIG_HOME）。
 pub fn config_path() -> PathBuf {
+    if let Some(dir) = CONFIG_DIR_OVERRIDE.with(|slot| slot.borrow().clone()) {
+        return dir.join("config.toml");
+    }
     let config_root = std::env::var("XDG_CONFIG_HOME")
         .ok()
         .filter(|s| !s.is_empty())
@@ -67,7 +143,13 @@ pub fn default_config_toml() -> String {
          \n\
          # Vulkan 驱动筛选（仅 Linux）。默认在 NVIDIA 内核驱动没有可用的 DRM 卡时\n\
          # 跳过它的 Vulkan 初始化（没有设备却要几百毫秒）；设 \"all\" 加载全部驱动。\n\
-         vulkan_icd = \"auto\"\n"
+         vulkan_icd = \"auto\"\n\
+         \n\
+         # 下面这些不写就用默认值，都可以在设置界面里改：\n\
+         # attachments_dir：粘贴的图片存到哪（相对当前文档目录），默认同 attachments 的第一个\n\
+         # theme / default_mode：\"light\" 或 \"dark\" / \"preview\" 或 \"edit\"\n\
+         # zoom：默认缩放 0.7–2.0\n\
+         # fence_autoclose / caret_blink：围栏自动闭合、光标闪烁，默认 true\n"
     )
 }
 
@@ -129,6 +211,39 @@ mod tests {
     fn empty_toml_falls_back_to_default_attachments() {
         let config: Config = toml::from_str("").unwrap();
         assert_eq!(config.attachments, vec![DEFAULT_ATTACHMENTS]);
+        assert_eq!(config.attachments_dir(), DEFAULT_ATTACHMENTS);
+        assert!(config.fence_autoclose && config.caret_blink);
+        assert_eq!(config.zoom(), 1.0);
+    }
+
+    #[test]
+    fn old_config_without_new_keys_still_parses() {
+        let config: Config = toml::from_str("attachments = [\"assets\"]\ntheme = \"dark\"").unwrap();
+        assert_eq!(config.theme.as_deref(), Some("dark"));
+        assert_eq!(config.attachment_search_dirs(), vec!["assets"]);
+        assert!(config.caret_blink, "老配置没有这一项时按默认开");
+    }
+
+    #[test]
+    fn write_dir_comes_first_in_the_search_order() {
+        let config = Config {
+            attachments: vec!["assets".into(), "images".into()],
+            attachments_dir: Some("images".into()),
+            ..Default::default()
+        };
+        assert_eq!(config.attachments_dir(), "images");
+        assert_eq!(config.attachment_search_dirs(), vec!["images", "assets"]);
+        let text = toml::to_string(&config).unwrap();
+        assert!(text.contains("attachments_dir = \"images\""));
+        assert!(!text.contains("vulkan_icd"), "没设的可选项不写进文件");
+    }
+
+    #[test]
+    fn zoom_stays_inside_the_range() {
+        let config = Config { zoom: Some(9.0), ..Default::default() };
+        assert_eq!(config.zoom(), ZOOM_MAX);
+        let config = Config { zoom: Some(0.1), ..Default::default() };
+        assert_eq!(config.zoom(), ZOOM_MIN);
     }
 
     #[test]
