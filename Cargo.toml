@@ -1,6 +1,6 @@
 [package]
 name = "typemark"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 description = "Typemark —— 用 Zed GPUI 渲染的 Typora 风格 Markdown 阅读器与 Live Preview 编辑器"
 publish = false
@@ -26,3 +26,7 @@ pulldown-cmark = "0.13.0"
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+[dev-dependencies]
+# 编辑交互的无头窗口测试(真实布局 + 模拟鼠标)
+gpui = { version = "0.3.0", features = ["test-support"] }

@@ -138,6 +138,34 @@ impl EditorBuf {
         Some(self.apply(a, b, s, typing))
     }
 
+    /// 普通输入:替换选区或在光标处插入;敲出新围栏时顺手补上闭合围栏。
+    /// 返回的编辑连补进来的闭合围栏一起算(撤销时一起退掉)。
+    pub fn type_text(&mut self, s: &str) -> Option<EditOp> {
+        let op = self.insert(s)?;
+        Some(match self.close_fence() {
+            Some(end) => EditOp { inserted: self.text[op.start..end].to_string(), ..op },
+            None => op,
+        })
+    }
+
+    /// 光标停在刚敲完的围栏开头时补上闭合围栏(见 [`fence_to_close`]),返回补入部分的末尾。
+    /// 补进来的文字并进刚才那一步输入的撤销;光标留在开围栏之后,语言名可以接着敲。
+    fn close_fence(&mut self) -> Option<usize> {
+        let closing = fence_to_close(&self.text, self.cursor)?;
+        let at = self.cursor;
+        let op = self.splice(at, at, &closing);
+        match self.undo.last_mut() {
+            Some(last) if last.after().end == at => last.inserted.push_str(&closing),
+            _ => {
+                self.undo.push(op);
+                self.trim_undo();
+            }
+        }
+        self.cursor = at;
+        self.group = None;
+        Some(at + closing.len())
+    }
+
     /// 回车。`kind` 见 [`newline_kind`]。
     pub fn newline(&mut self, kind: &Newline) -> Option<EditOp> {
         let (a, b) = self.selection().unwrap_or((self.cursor, self.cursor));
@@ -310,7 +338,7 @@ impl EditorBuf {
             return self.clear_marked_text();
         }
         if !self.composing {
-            return self.insert(s);
+            return self.type_text(s);
         }
         let (a, b) = self.marked.clone().map_or((self.cursor, self.cursor), |r| (r.start, r.end));
         let op = self.splice(a, b, s);
@@ -541,6 +569,99 @@ fn starts_block(line: &str) -> bool {
         [c, rest @ ..] if rest.iter().all(|x| x == c) && rest.len() >= 2 => matches!(c, '-' | '*' | '_'),
         _ => false,
     }
+}
+
+/// 一行是不是代码围栏:行首最多 3 个空格,后面是至少 3 个连续的反引号或波浪号
+/// (反引号围栏的后面不能再有反引号)。返回 (缩进字节数, 围栏字符, 连续个数, 围栏后面是否还有文字)。
+fn fence(line: &str) -> Option<(usize, char, usize, bool)> {
+    let indent = line.len() - line.trim_start_matches(' ').len();
+    let rest = &line[indent..];
+    let c = rest.chars().next()?;
+    if c != '`' && c != '~' {
+        return None;
+    }
+    let n = rest.chars().take_while(|x| *x == c).count();
+    if indent > 3 || n < 3 || (c == '`' && rest[n..].contains('`')) {
+        return None;
+    }
+    Some((indent, c, n, !rest[n..].trim().is_empty()))
+}
+
+/// `from` 是某一行的起点:它前面有没有开了还没闭合的围栏,盖住了这一行。
+fn inside_fence(text: &str, from: usize) -> bool {
+    let mut open: Option<(char, usize)> = None;
+    for line in text[..from].split('\n') {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        match (fence(line), open) {
+            (Some((_, c, n, _)), None) => open = Some((c, n)),
+            (Some((_, c, n, false)), Some((oc, on))) if c == oc && n >= on => open = None,
+            _ => {}
+        }
+    }
+    open.is_some()
+}
+
+/// `from` 是某一行的起点:后面有没有一行能闭合 `c` × `n` 这个围栏。
+fn fence_closes_after(text: &str, from: usize, c: char, n: usize) -> bool {
+    text[from..]
+        .split('\n')
+        .map(|line| line.strip_suffix('\r').unwrap_or(line))
+        .any(|line| matches!(fence(line), Some((_, oc, on, false)) if oc == c && on >= n))
+}
+
+/// 刚敲完一个围栏的开头(``` 或 ~~~),光标紧跟在围栏后面:给出要补在光标处的闭合围栏,
+/// 不需要补返回 None。不补的话,后面的内容全被吞进代码块。已经在围栏里时敲的围栏是用来闭合的、
+/// 后面已经有闭合围栏的,都不补。围栏后面还跟着同一行的文字时,闭合围栏隔在文字前面(文字不被吞进去)。
+pub fn fence_to_close(text: &str, cursor: usize) -> Option<String> {
+    let line = line_range(text, cursor);
+    let raw = &text[line.clone()];
+    let body = raw.strip_suffix('\r').unwrap_or(raw);
+    let (indent, c, n, trailing) = fence(body)?;
+    if cursor != line.start + indent + n || inside_fence(text, line.start) {
+        return None;
+    }
+    if fence_closes_after(text, (line.end + 1).min(text.len()), c, n) {
+        return None;
+    }
+    let closing = format!("{}{}", " ".repeat(indent), c.to_string().repeat(n));
+    Some(if trailing { format!("\n{closing}\n\n") } else { format!("\n{closing}") })
+}
+
+/// 退格碰到一对空的围栏(开头 ```、中间只有空行、结尾 ```,刚自动补上或刚插入、还没写内容):删掉其中一个
+/// 字符,闭合围栏就没处配对了,要连它一起删。光标在开头围栏的行尾、中间的空行上或闭合围栏的行首都算。
+/// 返回一起删掉的范围;不是这种情况返回 None。
+pub fn fence_pair_to_erase(text: &str, cursor: usize) -> Option<Range<usize>> {
+    let body = |line: &Range<usize>| text[line.clone()].strip_suffix('\r').unwrap_or(&text[line.clone()]);
+    let here = line_range(text, cursor);
+    // 开头围栏:光标这一行(光标在围栏末尾),或者光标在空行、闭合围栏上时往上越过空行的那一行
+    let open = match fence(body(&here)) {
+        Some((indent, _, n, false)) if cursor == here.start + indent + n => here,
+        _ => {
+            let mut at = here.start;
+            loop {
+                let prev = line_range(text, at.checked_sub(1)?);
+                if !body(&prev).trim().is_empty() {
+                    break prev;
+                }
+                at = prev.start;
+            }
+        }
+    };
+    let (indent, n) = match fence(body(&open)) {
+        Some((indent, _, n, false)) => (indent, n),
+        _ => return None,
+    };
+    let first = open.start + indent..open.start + indent + n;
+    // 开头围栏后面只能有空行,然后是一行一模一样的围栏
+    let mut at = open.end + 1;
+    let close = loop {
+        let line = line_range(text, at);
+        if !body(&line).trim().is_empty() {
+            break line;
+        }
+        at = line.end.checked_add(1).filter(|end| *end < text.len())?;
+    };
+    (body(&close) == body(&open) && cursor >= first.end && cursor <= close.start).then_some(first.end - 1..close.end)
 }
 
 /// 某个字节所在硬行的范围(不含行尾换行符);字节越界时钳到文本末尾。
@@ -1013,6 +1134,105 @@ mod tests {
         p.set_cursor(5, false);
         p.erase(delete_kind(&p.text, p.cursor, true), false);
         assert_eq!((p.text.as_str(), p.cursor), ("甲\n\n乙", 5));
+    }
+
+    #[test]
+    fn typing_a_fence_closes_it_and_undo_removes_both() {
+        let mut b = EditorBuf::new("\n后面的段落".into());
+        b.type_text("```");
+        assert_eq!(b.text, "```\n```\n后面的段落");
+        assert_eq!(b.cursor, 3);
+        // 语言名接着敲在开围栏后面:不会再补一个闭合围栏
+        b.type_text("rust");
+        assert_eq!(b.text, "```rust\n```\n后面的段落");
+        assert_eq!(b.cursor, 7);
+        b.undo();
+        assert_eq!(b.text, "```\n```\n后面的段落");
+        // 连带补上的闭合围栏并进敲围栏的那一步撤销
+        b.undo();
+        assert_eq!(b.text, "\n后面的段落");
+        assert_eq!(b.cursor, 0);
+        b.redo();
+        assert_eq!(b.text, "```\n```\n后面的段落");
+    }
+
+    #[test]
+    fn fence_closing_follows_markdown_rules() {
+        // 缩进、波浪号、更长的围栏:闭合围栏照着开头写
+        let mut b = EditorBuf::new(String::new());
+        b.type_text("  ~~~~");
+        assert_eq!(b.text, "  ~~~~\n  ~~~~");
+        assert_eq!(b.cursor, 6);
+        // 围栏后面跟着同一行的文字:闭合围栏隔在前面,文字不被吞进代码块
+        let mut b = EditorBuf::new("abc\ndef\n".into());
+        b.cursor = 4;
+        b.type_text("```");
+        assert_eq!(b.text, "abc\n```\n```\n\ndef\n");
+        assert_eq!(b.cursor, 7);
+        // 已经在没闭合的围栏里:这时敲的围栏是用来闭合的
+        let mut b = EditorBuf::new("```js\nfoo\n".into());
+        b.cursor = b.text.len();
+        b.type_text("```");
+        assert_eq!(b.text, "```js\nfoo\n```");
+        // 4 个空格缩进的是缩进代码块,不是围栏
+        let mut b = EditorBuf::new("    ``".into());
+        b.cursor = 6;
+        b.type_text("`");
+        assert_eq!(b.text, "    ```");
+        // 反引号围栏的语言名里不能有反引号:那一行不算围栏,后面敲的才是开头
+        let mut b = EditorBuf::new("```a`b\n".into());
+        b.cursor = b.text.len();
+        b.type_text("```");
+        assert_eq!(b.text, "```a`b\n```\n```");
+        // 文档后面已经有一行能闭合它:不再补
+        let mut b = EditorBuf::new("x\n\n\nfoo\n```\n".into());
+        b.cursor = 2;
+        b.type_text("```");
+        assert_eq!(b.text, "x\n```\n\nfoo\n```\n");
+        // 换了选区来敲:补进来的闭合围栏并进同一步撤销,一步退回原样
+        let mut b = EditorBuf::new("x".into());
+        b.select(0, 1);
+        b.type_text("```");
+        assert_eq!(b.text, "```\n```");
+        b.undo();
+        assert_eq!(b.text, "x");
+        // 粘贴进来一串文字,末尾正好是没闭合的围栏:同样补上,并进粘贴那一步
+        let mut b = EditorBuf::new(String::new());
+        b.type_text("标题\n```");
+        assert_eq!(b.text, "标题\n```\n```");
+        b.undo();
+        assert_eq!(b.text, "");
+    }
+
+    #[test]
+    fn backspace_removes_an_empty_fence_pair() {
+        // 光标在开头围栏的行尾、闭合围栏的行首、中间的空行上,都算在这对空围栏里
+        assert_eq!(fence_pair_to_erase("```\n```", 3), Some(2..7));
+        assert_eq!(fence_pair_to_erase("```\n```", 4), Some(2..7));
+        assert_eq!(fence_pair_to_erase("```\n\n```", 4), Some(2..8));
+        assert_eq!(fence_pair_to_erase("```\n\n```", 5), Some(2..8));
+        assert_eq!(fence_pair_to_erase("  ~~~~\n  ~~~~", 6), Some(5..13));
+        let mut b = EditorBuf::new(String::new());
+        b.type_text("```");
+        let range = fence_pair_to_erase(&b.text, b.cursor).unwrap();
+        assert_eq!(range, 2..7);
+        b.erase_range(range.start, range.end, true);
+        assert_eq!(b.text, "``");
+        assert_eq!(b.cursor, 2);
+        b.undo();
+        assert_eq!(b.text, "```\n```");
+        // 写了语言名、写了内容之后:退格只删一个字符
+        assert_eq!(fence_pair_to_erase("```rust\n```", 7), None);
+        assert_eq!(fence_pair_to_erase("```\nfoo\n```", 3), None);
+        assert_eq!(fence_pair_to_erase("```\nfoo\n```", 4), None);
+        // 不是同一对围栏、光标在围栏中间、围栏前面:都不算
+        assert_eq!(fence_pair_to_erase("```\n~~~", 3), None);
+        assert_eq!(fence_pair_to_erase("```\n````", 3), None);
+        assert_eq!(fence_pair_to_erase("```\n```", 2), None);
+        assert_eq!(fence_pair_to_erase("```\n```", 0), None);
+        assert_eq!(fence_pair_to_erase("```\n\n", 4), None);
+        // 空行上面是一个围栏,但它闭合的是上面那个代码块
+        assert_eq!(fence_pair_to_erase("```\nfoo\n```\n\nbar", 12), None);
     }
 
     #[test]

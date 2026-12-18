@@ -12,11 +12,11 @@ built with Zed's [GPUI](https://gpui.rs) framework.*
 
 **[English](README.en.md)**
 
-### 下载 v0.1.1
+### 下载 v0.1.2
 
-**[Linux 安装程序（.run）](https://gitee.com/limbooh/typemark/releases/download/v0.1.1/typemark-v0.1.1-linux-x64-setup.run)**
-· [Linux 免安装（.tar.gz）](https://gitee.com/limbooh/typemark/releases/download/v0.1.1/typemark-v0.1.1-linux-x64.tar.gz)
-· **[Windows 安装程序（.exe）](https://gitee.com/limbooh/typemark/releases/download/v0.1.1/typemark-v0.1.1-windows-x64-setup.exe)**
+**[Linux 安装程序（.run）](https://gitee.com/limbooh/typemark/releases/download/v0.1.2/typemark-v0.1.2-linux-x64-setup.run)**
+· [Linux 免安装（.tar.gz）](https://gitee.com/limbooh/typemark/releases/download/v0.1.2/typemark-v0.1.2-linux-x64.tar.gz)
+· **[Windows 安装程序（.exe）](https://gitee.com/limbooh/typemark/releases/download/v0.1.2/typemark-v0.1.2-windows-x64-setup.exe)**
 · [全部版本](https://gitee.com/limbooh/typemark/releases)
 
 </div>
@@ -48,18 +48,21 @@ typemark 选了第三条路——**默认就是排好版的纸**，想改哪里�
 
 **编辑**
 
-- **Live Preview 原地编辑**：默认是只读的预览模式；Ctrl+E 切换后，光标所在的块按
-  Markdown 源码形态显示（语法符号淡显、行内样式保留、排版规格不变），其余块照常渲染；
-  光标移走，该块立刻回到渲染效果；
+- **Live Preview 原地编辑**：默认是只读的预览模式；Ctrl+E 或右上角的图标切换后，光标所在的块按
+  Markdown 源码形态显示（语法符号淡显、行内样式保留、代码块与阅读态一样按词法上色，
+  排版规格不变），其余块照常渲染；光标移走，该块立刻回到渲染效果；
 - **按块结构工作的按键**：段落/标题回车另起一块；列表、引用回车自动续写标记
-  （`3. `、`- `、`> `、`- [ ] `），空项再按回车退出列表；代码块里回车只换行；
+  （`3. `、`- `、`> `、`- [ ] `），空项再按回车退出列表；敲出 ``` 或 ~~~ 自动补上
+  闭合围栏（后面的内容不会被吞进代码块，退格时成对删除）；代码块里回车只换行；
   行首退格去标记或并块；方向键/Home/End/翻页在折行与块之间连续移动，
-  光标移动时视图自动跟随；
+  光标移动时视图自动跟随、光标按常规节奏闪烁；
 - **不记语法也能排版**：右键菜单或"编辑"菜单直接插入标题（Ctrl+1..6）、无序 / 有序 /
   任务列表、引用、代码块、表格模板、链接和图片；再点一次同类标记就取消；
 - **表格就地编辑**：表格永远保持画好的样子，只在光标所在格里显示该格的行内源码；
   Enter 跳下一行同列格、Tab 跳下一格、末行末格按 Enter/Tab 新增行；单元格里
   输入的 `|` 自动转义、粘贴的多行文本自动并成一行，表格不会被弄坏；
+- **状态栏**：右下角常驻模式/统计文字、明暗主题切换（日/月图标）与缩放控制
+  （− / 百分比 / +，点击百分比复位），悬停有提示；
 - **中文输入法完整支持**：预编辑文本带下划线、候选窗跟随光标、一次组字只占一步撤销
   （Wayland 原生 text-input 协议）；
 - **细节**：拖选跨块、双击选词、三击选块，增量撤销（连打合并为一步）、
@@ -73,8 +76,8 @@ typemark 选了第三条路——**默认就是排好版的纸**，想改哪里�
   大小增长——0.9MB / 12420 块的文档实测约 88MB 内存、滚动全程持平；
 - **轻与快**：冷启动到首帧实测约 0.25 秒（双显卡机器上自动跳过不可用的 NVIDIA Vulkan
   驱动，可用时可配置关闭）、空闲内存约 35MB、空闲 CPU 接近 0；
-- **零运行时依赖**：单二进制，Mermaid 不需要 Node，图片解码自带，不做语法高亮也
-  不嵌 WebView。
+- **零运行时依赖**：单二进制，Mermaid 不需要 Node，图片解码自带；语法高亮是内置的
+  轻量词法分析，不引第三方解析器也不嵌 WebView。
 
 <div align="center">
 
@@ -84,6 +87,32 @@ typemark 选了第三条路——**默认就是排好版的纸**，想改哪里�
 
 </div>
 
+## 性能对比：typemark 与 Typora
+
+同一台机器、同一份文档、各自的默认设置和默认窗口大小，实测于 2026-12-18：Arch Linux
+（内核 7.3.6）、KDE Plasma 6.8 Wayland、i5-13420H / 32GB / Intel 核显，typemark 0.1.1（实测所用版本）
+对 Typora 1.14.9（Electron 42）。
+
+| 指标 | typemark | Typora |
+| --- | --- | --- |
+| 安装体积 | 42 MB（单个可执行文件） | 405 MB |
+| 进程数 | 1 | 7–8 |
+| 启动到窗口出现：README（18 KB，含表格、代码块和 4 张图片） | 0.20 s | 0.75 s |
+| 启动到窗口出现：0.94 MB / 12,420 块的文档 | 0.25 s | 0.74 s |
+| 内存（PSS）：README（18 KB） | 约 80 MB | 约 640 MB |
+| 内存（PSS）：0.94 MB / 12,420 块的文档 | 约 95 MB | 约 1.1 GB |
+
+- **启动**：从进程启动到合成器显示窗口，文件缓存已热，取 10 次（大文档 5 次）的中位数。
+  typemark 窗口出现时文档已经排好版；Typora 打开大文档时窗口先出现，之后还在渲染
+  （头三秒的 CPU 占用约 180%、115%、59%），实测启动后 7–10 秒才降到 10% 以下。
+- **内存**：窗口静置后的进程树 PSS 合计，共享库按比例分摊到各进程。typemark 的 PSS 里
+  约 27 MB 是进程私有内存，其余是二进制和共享库映射的文件页，开多个窗口时共享。
+- **空闲 CPU**（窗口可见、静置 20 秒）：打开上面那份带截图的 README 时 typemark 约 0%，
+  Typora 约 12–15%；把文档里的图片去掉后两者都接近 0。
+- **口径**：数据只代表这一台机器和这两个版本。Typora 的功能面宽得多（插件、导出、多标签
+  等），这里比的只是"打开并阅读一份 Markdown 文档"。
+- **复现**：测量脚本、样例文档与完整步骤在 [benchmarks/](benchmarks/)，一条命令即可复核。
+
 ## 安装
 
 ### Linux（安装程序）
@@ -91,9 +120,9 @@ typemark 选了第三条路——**默认就是排好版的纸**，想改哪里�
 从 [Releases](https://gitee.com/limbooh/typemark/releases) 下载 `typemark-v<版本>-linux-x64-setup.run`：
 
 ```bash
-chmod +x typemark-v0.1.1-linux-x64-setup.run
-./typemark-v0.1.1-linux-x64-setup.run          # 装到 ~/.local，不需要 root
-sudo ./typemark-v0.1.1-linux-x64-setup.run     # 或装到 /usr/local，所有用户可用
+chmod +x typemark-v0.1.2-linux-x64-setup.run
+./typemark-v0.1.2-linux-x64-setup.run          # 装到 ~/.local，不需要 root
+sudo ./typemark-v0.1.2-linux-x64-setup.run     # 或装到 /usr/local，所有用户可用
 ```
 
 安装程序会做这些事：把 `typemark` 放进 PATH（`~/.local/bin` 或 `/usr/local/bin`）；安装桌面入口
@@ -114,8 +143,7 @@ sudo ./typemark-v0.1.1-linux-x64-setup.run     # 或装到 /usr/local，所有�
 
 下载 `typemark-v<版本>-windows-x64-setup.exe` 双击安装：按当前用户安装到 `%LOCALAPPDATA%\Programs\typemark`，
 不需要管理员权限；安装时可勾选是否把 `.md` 关联到 typemark。卸载用"设置 → 应用"或开始菜单里的卸载项。
-安装包没有代码签名，SmartScreen 提示"已保护你的电脑"时点"更多信息 → 仍要运行"。
-安装目录里的 `src\platform\windows\` 目录不要删（首次启动时编译着色器要用）。需要 Windows 10 / 11 x64。
+安装包没有代码签名，SmartScreen 提示"已保护你的电脑"时点"更多信息 → 仍要运行"。需要 Windows 10 / 11 x64。
 
 ### 从源码构建
 
@@ -126,9 +154,6 @@ git clone <本仓库> typemark && cd typemark
 cargo build --release
 install -m 755 target/release/typemark ~/.local/bin/typemark
 ```
-
-仓库自带两份 vendored 依赖（`vendor/gpui`、`vendor/xattr`，与 crates.io 同版本、
-只改少量处，见"[构建细节](#构建细节)"），clone 后无需任何额外步骤。
 
 这样构建出的二进制只能在 glibc 不旧于构建机的系统上运行；要发给别人，用安装脚本打包，
 `TYPEMARK_GLIBC=2.31 bash packaging/linux/build-installer.sh` 会改用 `cargo zigbuild`
@@ -249,25 +274,33 @@ GPUI 不内置文本输入控件，typemark 自己实现了光标、选区、增
 
 ## Roadmap
 
-想做但尚未实现的功能，先记下来，不排期，逐步实现。括号里标“已有”的是当前版本
-已经支持的部分。
+想做但尚未实现的功能，先记下来，不排期，逐步实现。勾选框标出当前版本已经支持的部分。
 
-- **GFM + 脚注 + 任务列表 + 数学公式（KaTeX）+ Mermaid 图表缩放弹框全屏查看**：
-  （GFM 表格、任务列表和 Mermaid 内置渲染已有）待做脚注、数学公式、图表缩放 / 全屏查看；
-- **大纲侧栏、文档内搜索、源码模式切换（`Cmd/Ctrl + /`）**：（目录大纲侧栏已有）
-  待做文档内搜索和源码模式；
-- **图片粘贴自动落盘 + 相对路径改写**：粘贴的图片自动存成文档旁边的文件，
+- [x] **GFM**：表格、任务列表、删除线；
+- [x] **Mermaid 内置渲染**（纯 Rust，23 种图）；
+- [x] **脚注**：行内引用淡显，定义合并成文末汇总区；
+- [ ] **数学公式排版**（KaTeX）：目前公式按等宽原样显示；
+- [x] **目录大纲侧边栏**；
+- [ ] **文档内搜索**；
+- [ ] **源码模式切换**（`Ctrl + /`）；
+- [ ] **图片粘贴自动落盘 + 相对路径改写**：粘贴的图片自动存成文档旁边的文件，
   并在文档里写入相对路径；
-- **主题系统（明 / 暗 + 自定义 CSS）**：（明 / 暗两套主题已有）待做自定义 CSS；
-- **导出 PDF / HTML / Word**；
-- **多端一致的快捷键与菜单**；
-- **国际化**（中文 / 英文界面）；
-- **对不熟悉 Markdown 语法的用户友好的编辑**：右键菜单和"编辑"菜单里直接插入标题级别、
+- [x] **明 / 暗两套主题**；
+- [ ] **自定义主题**：用 CSS 文件定义配色与字体；
+- [ ] **导出 PDF / HTML / Word**；
+- [ ] **多端一致的快捷键与菜单**（Windows 版仍是实验性质，macOS 未适配）；
+- [ ] **界面国际化**（中文 / 英文）；
+- [x] **对不熟悉 Markdown 语法的用户友好的编辑**：右键菜单和"编辑"菜单里直接插入标题级别、
   列表、代码块、表格、链接、图片；
-- **图片与 Mermaid 图表放大**：点击弹出可缩放的大图窗口；
-- **设置菜单**：主题、语言、默认模式（预览 / 编辑）等常用选项在界面里改，存进配置文件；
-- **代码块语法高亮**（SQL、Python、Rust、JavaScript 等常用语言）；
-- **自定义主题**：用 CSS 文件定义配色与字体。
+- [x] **图片与 Mermaid 图表放大**：点击弹出可缩放的大图窗口；
+- [x] **设置菜单**：主题、默认模式（预览 / 编辑）在界面里改，存进配置文件；
+- [ ] **设置里的语言选项**（随国际化一起做）；
+- [x] **代码块语法高亮**（SQL、Rust、C、Python、JavaScript、JSON、Bash、TOML 等常用语言，
+  阅读态与编辑态一致）；
+- [x] **顺手的围栏输入**：敲出 ``` 自动补闭合围栏、退格成对删除，光标闪烁与图标化
+  的模式切换（0.1.2）。
+
+其余已知短板（表格的行列命令、`[[笔记]]` 双链跳转、macOS 适配等）见[已知限制](#已知限制)。
 
 ## 已知限制
 

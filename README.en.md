@@ -12,11 +12,11 @@ built with Zed's [GPUI](https://gpui.rs) framework.*
 
 **[简体中文](README.md)**
 
-### Download v0.1.1
+### Download v0.1.2
 
-**[Linux installer (.run)](https://gitee.com/limbooh/typemark/releases/download/v0.1.1/typemark-v0.1.1-linux-x64-setup.run)**
-· [Linux portable (.tar.gz)](https://gitee.com/limbooh/typemark/releases/download/v0.1.1/typemark-v0.1.1-linux-x64.tar.gz)
-· **[Windows installer (.exe)](https://gitee.com/limbooh/typemark/releases/download/v0.1.1/typemark-v0.1.1-windows-x64-setup.exe)**
+**[Linux installer (.run)](https://gitee.com/limbooh/typemark/releases/download/v0.1.2/typemark-v0.1.2-linux-x64-setup.run)**
+· [Linux portable (.tar.gz)](https://gitee.com/limbooh/typemark/releases/download/v0.1.2/typemark-v0.1.2-linux-x64.tar.gz)
+· **[Windows installer (.exe)](https://gitee.com/limbooh/typemark/releases/download/v0.1.2/typemark-v0.1.2-windows-x64-setup.exe)**
 · [All releases](https://gitee.com/limbooh/typemark/releases)
 
 </div>
@@ -57,16 +57,18 @@ A single binary, a native window, rendered directly on the GPU.
 
 **Editing**
 
-- **Live Preview in-place editing**: read-only preview by default. Press Ctrl+E and
-  the block under the caret is shown as Markdown source (syntax characters dimmed,
-  inline styles and typography kept) while every other block stays rendered; move
-  the caret away and the block snaps back to its rendered form;
+- **Live Preview in-place editing**: read-only preview by default. Press Ctrl+E or
+  click the icon toggle in the top-right corner, and the block under the caret is
+  shown as Markdown source (syntax characters dimmed, inline styles kept, code blocks
+  lexically highlighted just like in reading mode) while every other block stays
+  rendered; move the caret away and the block snaps back to its rendered form;
 - **Block-aware keys**: Enter in a paragraph or heading starts a new block; lists and
   quotes continue their markers (`3. `, `- `, `> `, `- [ ] `), and Enter on an empty
-  item exits the list; Enter inside code only inserts a newline; Backspace at the
-  start of a line removes a marker or joins blocks; arrows / Home / End / PageUp /
-  PageDown move continuously across wrapped lines and blocks, and the view follows
-  the caret;
+  item exits the list; typing ``` or ~~~ closes the fence for you (following content
+  can't be swallowed into the code block, and Backspace deletes the pair); Enter
+  inside code only inserts a newline; Backspace at the start of a line removes a
+  marker or joins blocks; arrows / Home / End / PageUp / PageDown move continuously
+  across wrapped lines and blocks, the view follows the caret, and the caret blinks;
 - **Format without memorizing syntax**: insert headings (Ctrl+1..6), bullet / ordered /
   task lists, quotes, code blocks, table templates, links and images from the context
   menu or the Edit menu; clicking the same marker again removes it;
@@ -75,6 +77,9 @@ A single binary, a native window, rendered directly on the GPU.
   to the next cell, Enter/Tab in the last cell appends a row; `|` typed inside a
   cell is escaped and pasted multi-line text is merged into one line, so a table
   can't be broken by accident;
+- **Status bar**: the bottom-right corner always shows the mode & statistics, plus a
+  light/dark theme toggle (sun/moon icon) and zoom controls (− / percent / +, click
+  the percent to reset), with tooltips on hover;
 - **Full CJK input-method support** (Wayland text-input protocol): pre-edit text is
   underlined, the candidate window follows the caret, and one composition is a
   single undo step;
@@ -96,7 +101,8 @@ A single binary, a native window, rendered directly on the GPU.
   unusable NVIDIA Vulkan driver is skipped automatically; set `vulkan_icd = "all"` to
   disable), ~35 MB idle memory, near-zero idle CPU;
 - **Zero runtime dependencies**: a single binary, Mermaid without Node, built-in
-  image decoding, no syntax-highlighting engine and no WebView.
+  image decoding; syntax highlighting is a built-in lightweight lexer — no
+  third-party parser, no WebView.
 
 <div align="center">
 
@@ -106,6 +112,39 @@ A single binary, a native window, rendered directly on the GPU.
 
 </div>
 
+## Performance: typemark vs Typora
+
+Same machine, same documents, default settings and default window size for both, measured on
+2026-12-18: Arch Linux (kernel 7.3.6), KDE Plasma 6.8 on Wayland, i5-13420H / 32 GB / Intel
+integrated graphics, typemark 0.1.1 (the build measured) vs Typora 1.14.9 (Electron 42).
+
+| Metric | typemark | Typora |
+| --- | --- | --- |
+| Install size | 42 MB (one executable) | 405 MB |
+| Processes | 1 | 7–8 |
+| Launch to window shown: README (18 KB, with a table, code blocks and 4 images) | 0.20 s | 0.75 s |
+| Launch to window shown: 0.94 MB / 12,420-block document | 0.25 s | 0.74 s |
+| Memory (PSS): README (18 KB) | ~80 MB | ~640 MB |
+| Memory (PSS): 0.94 MB / 12,420-block document | ~95 MB | ~1.1 GB |
+
+- **Launch**: from process start until the compositor shows the window, with a warm file cache;
+  median of 10 runs (5 for the large document). typemark's window comes up with the document
+  already laid out. With the large document Typora shows its window first and keeps rendering
+  (CPU about 180%, 115% and 59% in the first three seconds), dropping below 10% only after 7–10
+  seconds.
+- **Memory**: PSS summed over the process tree once the window has been left idle, with shared
+  libraries split proportionally between processes. About 27 MB of typemark's PSS is private
+  memory; the rest is file-backed pages of the binary and shared libraries, shared by all
+  typemark windows.
+- **Idle CPU** (window visible, left alone for 20 s): with the README above, which contains
+  screenshots, typemark sits at about 0% and Typora at about 12–15%; with the images removed
+  from the document both are close to 0.
+- **Caveats**: the numbers describe this one machine and these two versions. Typora does far
+  more (plugins, export, tabs, …); the only thing compared here is "open and read a Markdown
+  document".
+- **Reproduce**: the scripts, sample documents and full instructions live in
+  [benchmarks/](benchmarks/); one command re-runs the whole comparison.
+
 ## Install
 
 ### Linux (installer)
@@ -114,9 +153,9 @@ Download `typemark-v<version>-linux-x64-setup.run` from
 [Releases](https://gitee.com/limbooh/typemark/releases):
 
 ```bash
-chmod +x typemark-v0.1.1-linux-x64-setup.run
-./typemark-v0.1.1-linux-x64-setup.run          # install to ~/.local, no root needed
-sudo ./typemark-v0.1.1-linux-x64-setup.run     # or to /usr/local, for all users
+chmod +x typemark-v0.1.2-linux-x64-setup.run
+./typemark-v0.1.2-linux-x64-setup.run          # install to ~/.local, no root needed
+sudo ./typemark-v0.1.2-linux-x64-setup.run     # or to /usr/local, for all users
 ```
 
 The installer puts `typemark` on your PATH (`~/.local/bin` or `/usr/local/bin`),
@@ -148,8 +187,7 @@ into `%LOCALAPPDATA%\Programs\typemark` and needs no administrator rights; you c
 tick a box to associate `.md` files with typemark. Uninstall from
 "Settings → Apps" or via the Start menu entry. The installer is not code-signed, so
 SmartScreen may show "Windows protected your PC" — click "More info → Run anyway".
-Do not delete the `src\platform\windows\` directory inside the install directory
-(shaders are compiled from it on first launch). Requires Windows 10 / 11 x64.
+Requires Windows 10 / 11 x64.
 
 ### Build from source
 
@@ -160,10 +198,6 @@ git clone <this repository> typemark && cd typemark
 cargo build --release
 install -m 755 target/release/typemark ~/.local/bin/typemark
 ```
-
-The repository ships two vendored dependencies (`vendor/gpui` and `vendor/xattr`, same
-versions as on crates.io with a few local fixes — see [Build notes](#build-notes));
-nothing else to do after cloning.
 
 A binary built this way only runs on systems whose glibc is not older than the build
 machine's. To hand it to other people, package it with the installer script:
@@ -302,28 +336,36 @@ every frame; measured another 20–30% off frame time).
 ## Roadmap
 
 Things that aren't implemented yet — written down to pick up over time, not scheduled.
+Checkboxes mark what the current version already supports.
 
-- **GFM + footnotes + task lists + math (KaTeX) + zoomable/fullscreen Mermaid**:
-  (GFM tables, task lists and built-in Mermaid exist) — footnotes, math and diagram
-  zoom pending;
-- **Outline sidebar, in-document search, source-mode toggle (`Cmd/Ctrl + /`)**:
-  (outline exists) — search and source mode pending;
-- **Paste images to disk with relative paths**: pasted images are saved next to the
+- [x] **GFM**: tables, task lists, strikethrough;
+- [x] **Built-in Mermaid rendering** (pure Rust, 23 diagram types);
+- [x] **Footnotes**: dimmed inline references, definitions merged into a section at the end;
+- [ ] **Math typesetting** (KaTeX): formulas are currently shown verbatim in monospace;
+- [x] **Outline sidebar**;
+- [ ] **In-document search**;
+- [ ] **Source-mode toggle** (`Ctrl + /`);
+- [ ] **Paste images to disk with relative paths**: pasted images are saved next to the
   document and referenced with a relative path;
-- **Theme system (light / dark + custom CSS)**: (light / dark exist) — custom CSS
-  pending;
-- **Export to PDF / HTML / Word**;
-- **Consistent shortcuts and menus across platforms**;
-- **Internationalization** (Chinese / English UI);
-- **Beginner-friendly editing**: insert heading levels, lists, code blocks, tables,
-  links and images from a context menu and the Edit menu, without remembering the
-  syntax;
-- **Image and Mermaid zoom**: click to open a scalable, full-size view;
-- **Settings menu**: theme, language, default mode (preview / edit) and other common
-  options in the UI, saved to the config file;
-- **Syntax highlighting in code blocks** (SQL, Python, Rust, JavaScript and other
-  common languages);
-- **Custom themes** defined with a CSS file.
+- [x] **Light / dark themes**;
+- [ ] **Custom themes** defined with a CSS file;
+- [ ] **Export to PDF / HTML / Word**;
+- [ ] **Consistent shortcuts and menus across platforms** (the Windows build is still
+  experimental, macOS is not supported);
+- [ ] **Internationalization** (Chinese / English UI);
+- [x] **Beginner-friendly editing**: insert heading levels, lists, code blocks, tables,
+  links and images from a context menu and the Edit menu, without remembering the syntax;
+- [x] **Image and Mermaid zoom**: click to open a scalable, full-size view;
+- [x] **Settings menu**: theme and default mode (preview / edit) changed in the UI and saved
+  to the config file;
+- [ ] **Language option in settings** (together with internationalization);
+- [x] **Syntax highlighting in code blocks** (SQL, Rust, C, Python, JavaScript, JSON, Bash,
+  TOML and other common languages; identical in reading and editing modes);
+- [x] **Convenient fence input**: typing ``` closes the fence automatically, Backspace
+  deletes the pair, the caret blinks and the mode switch is icon-based (0.1.2).
+
+The other known gaps (table row/column commands, `[[note]]` wiki-link navigation, macOS
+support, …) are listed under [Known limitations](#known-limitations).
 
 ## Known limitations
 

@@ -27,8 +27,8 @@ use std::sync::Arc;
 use typemark::commands;
 use typemark::config;
 use typemark::editor::{
-    byte_at_utf16, line_col_at_byte, line_range, line_start, next_char_boundary, next_word_boundary,
-    backspace_kind, delete_kind, newline_kind, prev_char_boundary, prev_word_boundary, utf16_len,
+    byte_at_utf16, fence_pair_to_erase, line_col_at_byte, line_range, line_start, next_char_boundary,
+    next_word_boundary, backspace_kind, delete_kind, newline_kind, prev_char_boundary, prev_word_boundary, utf16_len,
     word_range, EditOp, EditorBuf, Erase, Newline,
 };
 use typemark::image::{self, decode_scaled, ImageBox, ImageKind, ImageKey, ImageStore};
@@ -58,6 +58,46 @@ use gpui::{
 };
 
 const SAMPLE_MD: &str = include_str!("sample.md");
+
+/// 光标闪烁周期。光标动一下就亮满一个周期再进入明暗交替。
+const CARET_BLINK: std::time::Duration = std::time::Duration::from_millis(530);
+
+/// 菜单栏/状态栏用的内嵌图标(24×24 线条风格,绘制时按文字色染色)。
+const ICON_EYE: &[u8] = include_bytes!("icons/eye.svg");
+const ICON_PENCIL: &[u8] = include_bytes!("icons/pencil.svg");
+const ICON_SUN: &[u8] = include_bytes!("icons/sun.svg");
+const ICON_MOON: &[u8] = include_bytes!("icons/moon.svg");
+const ICON_MINUS: &[u8] = include_bytes!("icons/minus.svg");
+const ICON_PLUS: &[u8] = include_bytes!("icons/plus.svg");
+
+/// 悬停提示的小浮层:gpui 没有内置 tooltip 视图,自绘一行带边框的小字。
+struct TipView {
+    text: SharedString,
+    theme: Theme,
+}
+
+impl Render for TipView {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(8.))
+            .py(px(4.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(self.theme.chrome_border)
+            .bg(self.theme.menu_bg)
+            .text_size(px(11.5))
+            .text_color(self.theme.chrome_fg)
+            .child(self.text.clone())
+    }
+}
+
+/// 挂在元素上的 tooltip:悬停短暂延迟后按主题配色显示 `text`。
+fn tip(text: &'static str, theme: Theme) -> impl Fn(&mut Window, &mut App) -> gpui::AnyView {
+    move |_window, cx| {
+        let theme = theme.clone();
+        cx.new(|_| TipView { text: text.into(), theme }).into()
+    }
+}
 const SIDEBAR_WIDTH: f32 = 232.;
 /// 顶部菜单栏高度。
 const MENU_BAR_H: f32 = 36.;
@@ -84,6 +124,17 @@ type DragState = Rc<RefCell<Option<ScrollDrag>>>;
 struct Hit {
     byte: usize,
     at_wrap_start: bool,
+    cell: Option<CellPos>,
+}
+
+/// 一份光标状态:位置、折行边界上的归属、所在的表格单元格。活动块按源码形态显示时都看它。
+#[derive(Clone, Copy)]
+struct CaretState {
+    /// 光标位置(全文源码字节偏移)。
+    cursor: usize,
+    /// 光标正好在折行边界上时,是否归下一行行首(同 `Viewer::caret_wrap_start`)。
+    wrap_start: bool,
+    /// 光标所在的顶层表格单元格。
     cell: Option<CellPos>,
 }
 
@@ -388,6 +439,10 @@ struct Viewer {
     edit_mode: bool,
     /// 光标是否已经落下。没有光标时整篇按渲染态显示,键盘输入也不入文。
     caret_shown: bool,
+    /// 光标此刻亮还是暗(闪烁节拍);光标动一下就亮起。
+    caret_on: bool,
+    /// 闪烁循环是否在跑:循环发现光标不再显示(退出编辑模式)就自己停掉。
+    blinking: bool,
     /// 置位后的下一帧把光标滚进视野(光标刚移动过)。
     reveal_caret: Rc<Cell<bool>>,
     /// 最近一帧光标的屏幕矩形(IME 候选窗定位用)。
@@ -406,6 +461,10 @@ struct Viewer {
     /// 拖选手势开始时的活动块:手势期间冻结不动。手势中途块切换形态(如点进代码块多出
     /// 围栏行)会让文字回流,按下与拖到的字节就对不上;松手后才切到光标现在所在的块。
     gesture_live: Option<usize>,
+    /// 拖选手势开始时的光标:活动块冻结期间,它的显示范围、活动单元格、光标位置都按这一份算。
+    /// 跟着新光标算的话(新光标在别的块里),显示范围会延伸到下一块,块尾的空行全冒出来,
+    /// 按下的瞬间下方内容被顶下去。
+    gesture_caret: Option<CaretState>,
     /// 上一下单击按下的位置和它点中的字节:双击的第二下按它来认字。
     press: Option<(Point<gpui::Pixels>, usize, std::time::Instant)>,
     /// 文档区(列表)的文字宽度:激活块的折行与键盘导航共用。
@@ -484,6 +543,8 @@ impl Viewer {
             table_width: 0.0,
             edit_mode: start_in_edit,
             caret_shown: false,
+            caret_on: true,
+            blinking: false,
             reveal_caret: Rc::new(Cell::new(false)),
             caret_rect: Rc::new(Cell::new(None)),
             geoms: Rc::new(RefCell::new(Vec::new())),
@@ -492,6 +553,7 @@ impl Viewer {
             cell: None,
             selecting: false,
             gesture_live: None,
+            gesture_caret: None,
             press: None,
             text_width: COLUMN_W,
             saved_hash: None,
@@ -913,6 +975,19 @@ impl Viewer {
         (self.edit_mode && self.caret_shown && !self.blocks.is_empty()).then(|| self.block_at(self.buf.cursor))
     }
 
+    fn current_caret(&self) -> CaretState {
+        CaretState { cursor: self.buf.cursor, wrap_start: self.caret_wrap_start, cell: self.active_cell() }
+    }
+
+    /// 活动块这一帧按哪份光标显示:拖选手势期间用按下时冻结的那一份,活动块本身也冻结着;
+    /// 平时就是当前光标。
+    fn live_caret(&self) -> CaretState {
+        if self.selecting && let Some(caret) = self.gesture_caret {
+            return caret;
+        }
+        self.current_caret()
+    }
+
     /// 光标横向移动或输入之后:作废上下移动时保持的横向位置。
     fn caret_moved(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.sticky_x = None;
@@ -937,8 +1012,40 @@ impl Viewer {
         } else {
             self.reveal_caret.set(false);
         }
+        self.reset_caret_blink(window, cx);
         window.invalidate_character_coordinates();
         cx.notify();
+    }
+
+    /// 光标闪烁:光标动一下就亮起并重开一个节拍;空闲时后台循环按周期翻暗/翻亮。
+    /// 光标不再显示(退出编辑模式)时循环自己停掉,下次光标落下再起。
+    fn reset_caret_blink(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.caret_on = true;
+        if self.blinking {
+            return;
+        }
+        self.blinking = true;
+        cx.spawn_in(window, async move |view, cx| {
+            loop {
+                cx.background_executor().timer(CARET_BLINK).await;
+                let Ok(keep) = view.update(cx, |viewer, cx| {
+                    // 光标不再显示(退出编辑模式/没落下光标):先停循环,节拍不再翻动
+                    if !(viewer.edit_mode && viewer.caret_shown) {
+                        viewer.blinking = false;
+                        return false;
+                    }
+                    viewer.caret_on = !viewer.caret_on;
+                    cx.notify();
+                    true
+                }) else {
+                    break;
+                };
+                if !keep {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     /// 源码形态不含围栏行,光标不能停在不可见的围栏字节上(否则输入会悄悄破坏围栏):
@@ -1114,7 +1221,7 @@ impl Viewer {
             } else {
                 text
             };
-            self.edit(|buf| buf.insert(&text), window, cx);
+            self.edit(|buf| buf.type_text(&text), window, cx);
         }
     }
 
@@ -1197,9 +1304,18 @@ impl Viewer {
             "tab" if in_cell && !ctrl => self.table_tab(shift, window, cx),
             "backspace" if in_cell => self.table_erase(true, ctrl, window, cx),
             "delete" if in_cell => self.table_erase(false, ctrl, window, cx),
+            // 空的围栏对(刚自动补上、还没写内容)退格:连闭合围栏一起删
             "backspace" if !ctrl => {
                 let kind = self.erase_kind(true);
-                self.edit(|buf| buf.erase(kind, true), window, cx)
+                let pair = fence_pair_to_erase(&self.buf.text, self.buf.cursor).filter(|_| self.active_cell().is_none());
+                self.edit(
+                    |buf| match pair {
+                        Some(range) if buf.selection().is_none() => buf.erase_range(range.start, range.end, true),
+                        _ => buf.erase(kind, true),
+                    },
+                    window,
+                    cx,
+                )
             }
             "backspace" => self.edit(|buf| buf.delete_word_backward(), window, cx),
             "delete" if !ctrl => {
@@ -2463,8 +2579,9 @@ impl Viewer {
         cx: &mut Context<Self>,
     ) {
         self.focus_handle.focus(window, cx);
-        // 先记下手势开始时的活动块:本次手势里形态保持不变,字节映射才稳定
+        // 先记下手势开始时的活动块和光标:本次手势里形态保持不变,字节映射才稳定
         self.gesture_live = self.live_block();
+        self.gesture_caret = Some(self.current_caret());
         let Some(Hit { byte: hit_byte, at_wrap_start, cell }) = self.hit_test(pos) else { return };
         let mut byte = hit_byte.max(self.editable_start());
         // 点在表格单元格上:光标落进这一格(格里的空白处也算)
@@ -2695,6 +2812,7 @@ impl Viewer {
                                 // 解除冻结:活动块切到光标现在所在的块(点进代码块等多出的
                                 // 围栏行这时才出现,手势里的字节映射不受影响)
                                 viewer.gesture_live = None;
+                                viewer.gesture_caret = None;
                                 cx.notify();
                             });
                         }
@@ -2831,7 +2949,7 @@ impl EntityInputHandler for Viewer {
                     if buf.marked_range() == Some(a..b) { buf.clear_marked_text() } else { Some(buf.replace_range(a, b, &text)) }
                 }
                 None if buf.marked_range().is_some() => buf.commit_text(&text),
-                None => buf.insert(&text),
+                None => buf.type_text(&text),
             },
             window,
             cx,
@@ -3023,6 +3141,9 @@ impl Render for Viewer {
             self.height_table = std::sync::Arc::new(table);
             self.remeasure_items();
         }
+        // 活动块(源码形态)与它显示所按的光标:拖选手势期间两者都冻结在按下时的状态
+        let live_block = self.live_block();
+        let live_caret = self.live_caret();
         let opts = RenderOptions {
             metrics: m,
             selection: self.selection.clone(),
@@ -3037,10 +3158,11 @@ impl Render for Viewer {
             on_zoom_image: Some(self.zoom_image_requester()),
             on_zoom_mermaid: Some(self.zoom_mermaid_requester()),
             editing: self.edit_mode,
-            live_block: self.live_block(),
-            live_cell: self.live_block().and_then(|_| self.active_cell()),
-            cursor: self.buf.cursor,
-            caret_wrap_start: self.caret_wrap_start,
+            live_block,
+            live_cell: live_block.and(live_caret.cell),
+            cursor: live_caret.cursor,
+            caret_wrap_start: live_caret.wrap_start,
+            caret_on: self.caret_on,
             edit_selection: self.buf.selection().map(|(a, b)| a..b),
             source: Arc::from(self.buf.text.as_str()),
             ranges: self.block_ranges.clone(),
@@ -3057,8 +3179,8 @@ impl Render for Viewer {
             tail_pad,
             code_scrolls: self.code_scrolls.clone(),
         };
-        let zoom_percent = (self.theme.font_scale * 100.0).round() as i64;
         let dirty = self.dirty;
+
         // 编辑模式的鼠标监听(铺在文档区最上层)
         let mouse_layer = self.edit_mode.then(|| self.edit_mouse_canvas(cx));
         // 右键插入菜单(挂在鼠标位置上,延迟绘制保证盖在最上层)
@@ -3344,18 +3466,7 @@ impl Render for Viewer {
                                         )),
                                     )
                                     .child(div().flex_1())
-                                    .child(
-                                        div()
-                                            .text_size(px(12.))
-                                            .text_color(self.theme.muted)
-                                            .child(format!(
-                                                "{} · {} · {}% · {}",
-                                                if self.edit_mode { "编辑模式" } else { "预览模式" },
-                                                self.theme.name.label(),
-                                                zoom_percent,
-                                                self.stats
-                                            )),
-                                    ),
+                                    .child(self.status_controls(cx)),
                             ),
                     ),
             )
@@ -3566,53 +3677,130 @@ impl Viewer {
             .child(self.menu_button("编辑", MenuKind::Edit, cx))
             .child(div().flex_1())
             .child(self.mode_switch(cx))
-            .child(
-                div()
-                    .px(px(10.))
-                    .text_size(px(11.5))
-                    .text_color(self.theme.muted)
-                    .child(format!(
-                        "{} 主题 · 缩放 {}%",
-                        self.theme.name.label(),
-                        (self.theme.font_scale * 100.0).round() as i64
-                    )),
-            )
     }
 
-    /// 菜单栏右侧的模式切换:预览(只读)| 编辑,当前模式高亮。Ctrl+E 与视图菜单是同一个动作。
+    /// 菜单栏右侧的模式切换:两个图标按钮(预览=眼睛,编辑=铅笔),当前模式高亮,
+    /// 悬停给出提示。Ctrl+E 与视图菜单是同一个动作。
     fn mode_switch(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let t = &self.theme;
-        let segment = |id: &'static str, label: &'static str, edit: bool, cx: &mut Context<Self>| {
+        let segment = |id: &'static str,
+                       icon: &'static [u8],
+                       tip_text: &'static str,
+                       edit: bool,
+                       cx: &mut Context<Self>| {
             let active = self.edit_mode == edit;
-            let (hover_bg, muted, active_bg, active_fg) =
+            let (hover_bg, fg, active_bg, active_fg) =
                 (t.chrome_hover_bg, t.chrome_fg, t.sidebar_active_bg, t.sidebar_active_fg);
+            let theme = t.clone();
             div()
                 .id(id)
-                .px(px(10.))
-                .py(px(3.))
-                .text_size(px(12.))
+                .p(px(4.))
                 .rounded(px(5.))
                 .cursor_pointer()
-                .when(active, move |el| el.bg(active_bg).text_color(active_fg))
-                .when(!active, move |el| {
-                    el.text_color(muted).hover(move |style| style.bg(hover_bg).cursor_pointer())
-                })
+                .when(active, move |el| el.bg(active_bg))
+                .when(!active, move |el| el.hover(move |style| style.bg(hover_bg)))
                 .on_click(cx.listener(move |viewer, _event, _window, cx| viewer.set_edit_mode(edit, cx)))
-                .child(label)
+                .tooltip(tip(tip_text, theme))
+                .child(gpui::svg().data(icon).size(px(14.)).text_color(if active { active_fg } else { fg }))
                 .into_any_element()
         };
         div()
             .flex()
             .flex_row()
             .items_center()
+            .gap(px(2.))
             .mr(px(6.))
             .p(px(2.))
             .rounded(px(7.))
             .border_1()
             .border_color(t.border)
-            .child(segment("mode-preview", "预览", false, cx))
-            .child(segment("mode-edit", "编辑", true, cx))
+            .child(segment("mode-preview", ICON_EYE, "预览模式（只读）", false, cx))
+            .child(segment("mode-edit", ICON_PENCIL, "编辑模式", true, cx))
             .into_any_element()
+    }
+
+    /// 底部状态栏右侧:模式与统计文字,以及主题切换(日/月图标)与缩放控制(−/百分比/+)
+    /// ——原先显示在顶栏右侧的那两项搬到了这里;百分比点击复位,与 Ctrl+0 同一个动作。
+    fn status_controls(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let t = &self.theme;
+        let (muted, hover) = (t.muted, t.chrome_hover_bg);
+        let zoom_percent = (self.theme.font_scale * 100.0).round() as i64;
+        let theme_icon = if self.theme.name == ThemeName::Light { ICON_SUN } else { ICON_MOON };
+        let zoom_button = |id: &'static str,
+                           icon: &'static [u8],
+                           tip_text: &'static str,
+                           delta: f32,
+                           cx: &mut Context<Self>| {
+            let theme = t.clone();
+            div()
+                .id(id)
+                .p(px(3.))
+                .rounded(px(5.))
+                .cursor_pointer()
+                .hover(move |style| style.bg(hover))
+                .on_click(cx.listener(move |viewer, _event, _window, cx| viewer.zoom(delta, cx)))
+                .tooltip(tip(tip_text, theme))
+                .child(gpui::svg().data(icon).size(px(13.)).text_color(muted))
+                .into_any_element()
+        };
+        let reset_theme = t.clone();
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(4.))
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(muted)
+                    .child(format!(
+                        "{} · {}",
+                        if self.edit_mode { "编辑模式" } else { "预览模式" },
+                        self.stats
+                    )),
+            )
+            .child(
+                div()
+                    .id("status-theme")
+                    .px(px(5.))
+                    .py(px(3.))
+                    .rounded(px(5.))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.))
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(hover))
+                    .on_click(cx.listener(|viewer, _event, _window, cx| {
+                        viewer.set_theme(viewer.theme.name.toggled(), cx)
+                    }))
+                    .tooltip(tip("切换明暗主题", t.clone()))
+                    .child(gpui::svg().data(theme_icon).size(px(13.)).text_color(muted))
+                    .child(div().text_size(px(12.)).text_color(muted).child(self.theme.name.label())),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(1.))
+                    .child(zoom_button("status-zoom-out", ICON_MINUS, "缩小（Ctrl+-）", -0.1, cx))
+                    .child(
+                        div()
+                            .id("status-zoom-reset")
+                            .px(px(4.))
+                            .py(px(3.))
+                            .rounded(px(5.))
+                            .cursor_pointer()
+                            .hover(move |style| style.bg(hover))
+                            .on_click(cx.listener(|viewer, _event, window, cx| {
+                                viewer.zoom_reset(&ZoomReset, window, cx)
+                            }))
+                            .tooltip(tip("恢复 100%（Ctrl+0）", reset_theme))
+                            .child(div().text_size(px(12.)).text_color(muted).child(format!("{zoom_percent}%"))),
+                    )
+                    .child(zoom_button("status-zoom-in", ICON_PLUS, "放大（Ctrl+=）", 0.1, cx)),
+            )
     }
 
     fn menu_button(
@@ -4080,4 +4268,170 @@ fn selfcheck() {
         blocks.len(),
         toc.len()
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{MouseButton, TestAppContext, VisualTestContext};
+
+    /// 跑完挂起的重绘,取各块条目的实测矩形。
+    fn item_rects(viewer: &gpui::Entity<Viewer>, cx: &mut VisualTestContext) -> Vec<Bounds<gpui::Pixels>> {
+        cx.update(|_, cx| cx.refresh_windows());
+        cx.run_until_parked();
+        let count = viewer.read_with(cx, |v, _| v.blocks.len());
+        (0..count)
+            .map(|ix| viewer.read_with(cx, |v, _| v.list_state.bounds_for_item(ix)).expect("条目已测量"))
+            .collect()
+    }
+
+    /// 打开 `src`,光标落到 `caret` 上,再在最后一块的文字上按下鼠标:返回按下前后各条目的矩形。
+    async fn press_last_block(
+        cx: &mut TestAppContext,
+        src: &'static str,
+        caret: usize,
+    ) -> (Vec<Bounds<gpui::Pixels>>, Vec<Bounds<gpui::Pixels>>) {
+        let theme = Theme::new(ThemeName::Light, "Noto Sans".into(), "DejaVu Sans Mono".into(), None);
+        let config = config::Config { default_mode: Some("edit".into()), ..Default::default() };
+        let (viewer, cx) = cx.add_window_view(|_window, cx| {
+            Viewer::new(
+                src.into(),
+                "t.md".into(),
+                "t.md".into(),
+                theme,
+                None,
+                std::sync::Arc::new(Vec::new()),
+                config,
+                None,
+                cx,
+            )
+        });
+        cx.update(|window, cx| {
+            viewer.update(cx, |v, cx| {
+                v.buf.set_cursor(caret, false);
+                v.after_caret_move(window, cx);
+            })
+        });
+        let before = item_rects(&viewer, cx);
+        let at = before.last().expect("文档还有最后一块").center();
+        cx.simulate_mouse_down(at, MouseButton::Left, Default::default());
+        let pressed = item_rects(&viewer, cx);
+        assert!(viewer.read_with(cx, |v, _| v.selecting), "按住期间是拖选手势");
+        cx.simulate_mouse_up(at, MouseButton::Left, Default::default());
+        (before, pressed)
+    }
+
+    /// 光标闪烁:落下光标亮起,一个周期翻暗,再一个周期翻亮;退出编辑模式后循环停掉。
+    #[gpui::test]
+    async fn caret_blinks_while_editing_and_stops_outside(cx: &mut TestAppContext) {
+        let theme = Theme::new(ThemeName::Light, "Noto Sans".into(), "DejaVu Sans Mono".into(), None);
+        let config = config::Config { default_mode: Some("edit".into()), ..Default::default() };
+        let (viewer, cx) = cx.add_window_view(|_window, cx| {
+            Viewer::new(
+                "第一段。\n\n第二段。\n".into(),
+                "t.md".into(),
+                "t.md".into(),
+                theme,
+                None,
+                std::sync::Arc::new(Vec::new()),
+                config,
+                None,
+                cx,
+            )
+        });
+        cx.update(|window, cx| {
+            viewer.update(cx, |v, cx| {
+                v.buf.set_cursor(0, false);
+                v.after_caret_move(window, cx);
+            })
+        });
+        cx.run_until_parked();
+        let on = |cx: &mut VisualTestContext| viewer.read_with(cx, |v, _| v.caret_on);
+        assert!(on(cx), "落下光标立即亮起");
+        cx.executor().advance_clock(std::time::Duration::from_millis(600));
+        cx.run_until_parked();
+        assert!(!on(cx), "一个周期后翻暗");
+        cx.executor().advance_clock(std::time::Duration::from_millis(600));
+        cx.run_until_parked();
+        assert!(on(cx), "两个周期后翻亮");
+        // 退出编辑模式:循环自己停掉,状态不再翻动
+        cx.update(|_, cx| viewer.update(cx, |v, cx| v.set_edit_mode(false, cx)));
+        cx.run_until_parked();
+        let last = on(cx);
+        cx.executor().advance_clock(std::time::Duration::from_millis(1200));
+        cx.run_until_parked();
+        assert_eq!(on(cx), last, "退出编辑模式后闪烁停止");
+        assert!(!viewer.read_with(cx, |v, _| v.blinking), "循环已退出");
+    }
+
+    /// 敲出 ``` 自动补闭合围栏:走完整的输入路径(replace_text_in_range),
+    /// 活动块立刻按代码块渲染,退格把围栏对一起删掉。
+    #[gpui::test]
+    async fn typing_three_backticks_closes_the_fence(cx: &mut TestAppContext) {
+        let theme = Theme::new(ThemeName::Light, "Noto Sans".into(), "DejaVu Sans Mono".into(), None);
+        let config = config::Config { default_mode: Some("edit".into()), ..Default::default() };
+        let (viewer, cx) = cx.add_window_view(|_window, cx| {
+            Viewer::new(
+                "第一段。\n\n".into(),
+                "t.md".into(),
+                "t.md".into(),
+                theme,
+                None,
+                std::sync::Arc::new(Vec::new()),
+                config,
+                None,
+                cx,
+            )
+        });
+        cx.update(|window, cx| {
+            viewer.update(cx, |v, cx| {
+                v.buf.set_cursor(v.buf.text.len(), false);
+                v.after_caret_move(window, cx);
+                v.replace_text_in_range(None, "```", window, cx);
+            })
+        });
+        cx.run_until_parked();
+        let (text, is_code, block_ix) = viewer.read_with(cx, |v, _| {
+            let ix = v.block_at(v.buf.cursor);
+            (v.buf.text.clone(), matches!(&v.blocks[ix], markdown::Block::Code { .. }), ix)
+        });
+        assert_eq!(text, "第一段。\n\n```\n```");
+        assert!(is_code, "光标落在新代码块里");
+        assert_eq!(block_ix, 1);
+        // 退格:还没写内容,围栏对一起删
+        cx.update(|window, cx| {
+            viewer.update(cx, |v, cx| {
+                v.editor_key(
+                    &gpui::KeyDownEvent {
+                        keystroke: gpui::Keystroke::parse("backspace").unwrap(),
+                        is_held: false,
+                        prefer_character_input: false,
+                    },
+                    window,
+                    cx,
+                );
+            })
+        });
+        let text = viewer.read_with(cx, |v, _| v.buf.text.clone());
+        assert_eq!(text, "第一段。\n\n``");
+    }
+
+    /// 拖选手势期间活动块冻结在按下时的块上,版面也必须保持按下前的样子。活动块若跟着
+    /// 新光标算显示范围,新光标在下面的块里,范围会延伸到下一块,块尾的空行全冒出来:
+    /// 按下的瞬间下方内容被顶下去,松手再弹回来。表格同理:冻结的表格会多画一行占位光标。
+    #[gpui::test]
+    async fn pressing_below_the_live_block_keeps_the_layout(cx: &mut TestAppContext) {
+        const DOC: &str = "# typemark\n\n第一段:光标在这一段里。\n\n第二段。\n\n第三段:按在这里。\n";
+        const TABLE: &str = "| 甲 | 乙 |\n|---|---|\n| 丙 | 丁 |\n\n按在这里。\n";
+        // 标题后面那一行空行上(标题块显示到这一行);第一段的文字里;表格的单元格里
+        let cases = [
+            (DOC, DOC.find("\n\n").unwrap() + 1),
+            (DOC, DOC.find("第一段").unwrap() + 6),
+            (TABLE, TABLE.find("丙").unwrap()),
+        ];
+        for (src, caret) in cases {
+            let (before, pressed) = press_last_block(cx, src, caret).await;
+            assert_eq!(pressed, before, "按下鼠标时版面不能变(光标在字节 {caret})");
+        }
+    }
 }

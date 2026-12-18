@@ -1497,10 +1497,13 @@ pub struct RenderOptions {
     pub live_block: Option<usize>,
     /// 光标所在的顶层表格单元格(行, 列):这一格按行内原文显示,表格其余部分照常渲染。
     pub live_cell: Option<CellPos>,
-    /// 光标位置(全文源码字节偏移)。
+    /// 活动块、活动单元格显示所按的光标位置(全文源码字节偏移):显示范围延伸到哪一行、
+    /// 光标画在哪儿都看它。拖选手势期间活动块冻结在按下时的块上,这里就是按下时的光标。
     pub cursor: usize,
-    /// 光标正好在折行边界上时,归属下一行行首(true)还是上一行行尾(false)。
+    /// 上面这个光标正好在折行边界上时,归属下一行行首(true)还是上一行行尾(false)。
     pub caret_wrap_start: bool,
+    /// 光标此刻亮还是暗(闪烁节拍);false 时光标不画。
+    pub caret_on: bool,
     /// 编辑器选区(全文源码字节范围)。渲染态的块按"显示文本 ↔ 源码"的对应把它高亮出来。
     pub edit_selection: Option<Range<usize>>,
     /// 全文源码与各顶层块的源码区间:激活块按它切出自己的源码来显示。
@@ -1555,6 +1558,7 @@ impl RenderOptions {
             live_cell: None,
             cursor: 0,
             caret_wrap_start: false,
+            caret_on: true,
             edit_selection: None,
             source: std::sync::Arc::from(""),
             ranges: std::sync::Arc::new(Vec::new()),
@@ -2613,7 +2617,7 @@ fn caret_line(ix: usize, theme: &Theme, opts: &RenderOptions) -> AnyElement {
                 rect: opts.caret_rect.clone(),
                 reveal: opts.reveal_caret.clone(),
             }),
-            caret_color: Some(theme.text),
+            caret_color: opts.caret_on.then_some(theme.text),
             geoms: Some(opts.geoms.clone()),
             cell: None,
         })
@@ -2883,14 +2887,50 @@ pub fn live_content(
         color: Some(spec.color),
         ..base_style()
     };
-    // 代码块内容是纯代码,不按 markdown 行内语法解析(否则代码里的 `#`、`*` 会被淡显)
-    let plain_code = matches!(block, Block::Code { .. });
-    let (styles, links) = if plain_code {
-        (vec![(0..text.len(), base.clone())], Vec::new())
-    } else {
-        live_styles(&text, base, theme, false)
+    // 代码块内容是纯代码:认得的语言按词法上色(与阅读态的代码框一致),不按 markdown 行内语法解析
+    // (否则代码里的 `#`、`*` 会被淡显)
+    let (styles, links) = match block {
+        Block::Code { lang, .. } => (code_styles(&text, lang.as_deref(), &base, theme), Vec::new()),
+        _ => live_styles(&text, base, theme, false),
     };
     styled_live(range, text, styles, links, &marks, spec, theme)
+}
+
+/// 源码形态的代码块内容的逐字节样式:识别得出的语言逐行按词法上色,token 之外是代码的基础样式。
+fn code_styles(text: &str, lang: Option<&str>, base: &SegStyle, theme: &Theme) -> Vec<(Range<usize>, SegStyle)> {
+    let Some(lang) = lang.and_then(crate::highlight::detect) else {
+        return vec![(0..text.len(), base.clone())];
+    };
+    let lines: Vec<String> = text.split('\n').map(str::to_string).collect();
+    let mut styles = Vec::new();
+    let mut pos = 0;
+    // 词法标记给的是行内区间,逐行换算成整段文字里的区间
+    let mut line_at = 0;
+    for (tokens, line) in crate::highlight::highlight(lang, &lines).into_iter().zip(&lines) {
+        for (range, kind) in tokens {
+            let (start, end) = (line_at + range.start, line_at + range.end);
+            if start > pos {
+                styles.push((pos..start, base.clone()));
+            }
+            styles.push((start..end, SegStyle { color: Some(code_token_color(kind, theme)), ..base.clone() }));
+            pos = end;
+        }
+        line_at += line.len() + 1;
+    }
+    if pos < text.len() {
+        styles.push((pos..text.len(), base.clone()));
+    }
+    styles
+}
+
+/// 词法标记的颜色:关键字、字符串、注释、数字各有主题色。
+fn code_token_color(kind: crate::highlight::Kind, theme: &Theme) -> Hsla {
+    match kind {
+        crate::highlight::Kind::Keyword => theme.code_keyword,
+        crate::highlight::Kind::String => theme.code_string,
+        crate::highlight::Kind::Comment => theme.code_comment,
+        crate::highlight::Kind::Number => theme.code_number,
+    }
 }
 
 /// 激活的表格单元格的显示内容:这一格的行内原文(空的格用一个空格占位),按行内语法上色。
@@ -3011,7 +3051,7 @@ fn render_live_block(block: &Block, theme: &Theme, opts: &RenderOptions) -> gpui
             rect: opts.caret_rect.clone(),
             reveal: opts.reveal_caret.clone(),
         }),
-        caret_color: Some(theme.text),
+        caret_color: opts.caret_on.then_some(theme.text),
         geoms: Some(opts.geoms.clone()),
         cell: None,
     };
@@ -3112,7 +3152,7 @@ fn live_cell(
                 rect: opts.caret_rect.clone(),
                 reveal: opts.reveal_caret.clone(),
             }),
-            caret_color: Some(theme.text),
+            caret_color: opts.caret_on.then_some(theme.text),
             geoms: Some(opts.geoms.clone()),
             cell: Some(pos),
         })
@@ -3156,13 +3196,7 @@ fn source_text(
                 if start > cursor {
                     spans.push((cursor..start, base_style()));
                 }
-                let hl = match kind {
-                    crate::highlight::Kind::Keyword => theme.code_keyword,
-                    crate::highlight::Kind::String => theme.code_string,
-                    crate::highlight::Kind::Comment => theme.code_comment,
-                    crate::highlight::Kind::Number => theme.code_number,
-                };
-                spans.push((start..end, SegStyle { mono: true, color: Some(hl), ..base_style() }));
+                spans.push((start..end, SegStyle { mono: true, color: Some(code_token_color(*kind, theme)), ..base_style() }));
                 cursor = cursor.max(end);
             }
             if cursor < text.len() {
@@ -3642,6 +3676,9 @@ mod tests {
         assert_eq!(live_range(&para, &ranges, 0, 4, src), 0..4, "光标停在块尾换行后:显示到光标所在行");
         assert_eq!(live_range(&para, &ranges, 1, h, src), h..src.len());
         assert_eq!(live_range(&para, &ranges, 1, src.len(), src), h..src.len());
+        // 光标到了后面的块里:范围一路延伸到下一块,块尾的空行全显示。拖选手势冻结的
+        // 活动块因此不能拿新光标来算,要沿用按下时的光标
+        assert_eq!(live_range(&para, &ranges, 0, h, src), 0..h, "光标在下一块里");
         // 松列表的区间带上后面的空行:光标在列表里时不显示空行
         let src = "- a\n\n后文\n";
         let p = src.find("后").unwrap();
@@ -3779,6 +3816,45 @@ mod tests {
         assert!(code.mono_box);
         assert_eq!(live_wrap_width(800.0, &code), None);
         assert_eq!(live_wrap_width(900.0, &list), Some(800.0 - m.list_indent()));
+    }
+
+    /// `runs` 里覆盖 `needle` 首字节的那一段的颜色。
+    fn run_color_at(content: &LiveContent, needle: &str) -> Hsla {
+        let at = content.text.find(needle).unwrap();
+        let mut pos = 0;
+        content
+            .runs
+            .iter()
+            .find_map(|run| {
+                let range = pos..pos + run.len;
+                pos = range.end;
+                range.contains(&at).then_some(run.color)
+            })
+            .expect("runs 铺满整段文字")
+    }
+
+    #[test]
+    fn live_code_block_is_highlighted_like_the_rendered_one() {
+        let m = Metrics::new(1.0);
+        let t = theme();
+        // 光标在代码块内容里:源码形态显示的就是内容行
+        let src = "```rust\n// 注释\nlet x = \"hi\" + 1;\n```\n";
+        let doc = crate::markdown::parse_document(src);
+        let range = live_range(&doc.blocks[0], &doc.ranges, 0, 12, src);
+        let content = live_content(&doc.blocks[0], range, src, LiveMarks::default(), &t, &m);
+        assert_eq!(content.text, "// 注释\nlet x = \"hi\" + 1;\n");
+        assert_eq!(run_color_at(&content, "// 注释"), t.code_comment);
+        assert_eq!(run_color_at(&content, "let"), t.code_keyword);
+        assert_eq!(run_color_at(&content, "\"hi\""), t.code_string);
+        assert_eq!(run_color_at(&content, "1;"), t.code_number);
+        assert_eq!(run_color_at(&content, "x"), t.code_fg);
+        // 认不出的语言、没有语言标注:整块是代码的基础色
+        for src in ["```\nlet x = 1;\n```\n", "```brainfuck\nlet x = 1;\n```\n"] {
+            let doc = crate::markdown::parse_document(src);
+            let range = live_range(&doc.blocks[0], &doc.ranges, 0, 12, src);
+            let content = live_content(&doc.blocks[0], range, src, LiveMarks::default(), &t, &m);
+            assert!(content.runs.iter().all(|run| run.color == t.code_fg), "{src:?}");
+        }
     }
 
     #[test]
