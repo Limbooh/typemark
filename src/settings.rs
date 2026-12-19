@@ -27,19 +27,30 @@ pub(super) const HOME_URL: &str = "https://gitee.com/limbooh/typemark";
 /// "快捷键"页:按分组列出每一条绑定,改过的可以单独恢复默认,页面标题旁的按钮整页恢复。
 fn shortcut_page(viewer: &Viewer, cx: &Context<Viewer>) -> SettingPage {
     let entity = cx.entity();
+    // 撞车表一帧算一次,逐行传下去
+    let conflicts = keybind::conflicts(&viewer.config.keybindings);
     SettingPage::new("快捷键")
         .default_open(true)
         .description("点右侧的按键，再按下新的组合键。Esc 取消，Backspace 清除这一条；和别的动作撞车的按键标成橙色。")
         .groups(keybind::groups().into_iter().map(|group| {
-            SettingGroup::new().title(group).items(keybind::defs_in(group).map(|key| shortcut_item(&entity, key, viewer)))
+            SettingGroup::new()
+                .title(group)
+                .items(keybind::defs_in(group).map(|key| shortcut_item(&entity, key, viewer, &conflicts)))
         }))
 }
 
 /// 页面是在 Viewer 的 render 里搭起来的,这里只能借用 Viewer,不能再从实体读一次。
-fn shortcut_item(entity: &Entity<Viewer>, key: &'static keybind::KeyDef, viewer: &Viewer) -> SettingItem {
+fn shortcut_item(
+    entity: &Entity<Viewer>,
+    key: &'static keybind::KeyDef,
+    viewer: &Viewer,
+    conflicts: &keybind::Conflicts,
+) -> SettingItem {
     let id = key.id;
     let (chip_viewer, dirty_viewer, reset_viewer) = (entity.clone(), entity.clone(), entity.clone());
-    let changed = viewer.shortcut_state(id).changed;
+    // 这一行的状态在这一帧里是定下来的,按键控件画的时候直接用
+    let state = viewer.shortcut_state(id, conflicts);
+    let changed = state.changed;
     let default_keys = keybind::text(id, &BTreeMap::new());
     // 搜索框里按动作名或按键都能找到:按键的原始写法和显示文字都算关键词
     let keys = keybind::keys_for(id, &viewer.config.keybindings);
@@ -47,7 +58,7 @@ fn shortcut_item(entity: &Entity<Viewer>, key: &'static keybind::KeyDef, viewer:
     words.extend(keys.split(['-', ' ']).filter(|part| !part.is_empty()).map(str::to_string));
     let mut item = SettingItem::new(
         key.label,
-        SettingField::render(move |_, _, cx| shortcut_chip(&chip_viewer, id, cx)).on_reset(
+        SettingField::render(move |_, _, cx| shortcut_chip(&chip_viewer, id, state.clone(), cx)).on_reset(
             move |cx: &App| dirty_viewer.read(cx).config.keybindings.contains_key(id),
             move |_window, cx| {
                 let _ = reset_viewer.update(cx, |viewer, cx| viewer.reset_key(id, cx));
@@ -63,8 +74,7 @@ fn shortcut_item(entity: &Entity<Viewer>, key: &'static keybind::KeyDef, viewer:
 }
 
 /// 快捷键行右侧的按键:点一下开始录制。录制中、被拒绝、和别的动作撞车时描边,没绑定显示成"–"。
-fn shortcut_chip(viewer: &Entity<Viewer>, id: &'static str, cx: &mut App) -> gpui::Div {
-    let state = viewer.read(cx).shortcut_state(id);
+fn shortcut_chip(viewer: &Entity<Viewer>, id: &'static str, state: keybind::ShortcutState, cx: &mut App) -> gpui::Div {
     let theme = cx.theme();
     let (muted_bg, muted_fg, link, warning) = (theme.muted, theme.muted_foreground, theme.link, theme.warning);
     let text: SharedString = if state.recording {

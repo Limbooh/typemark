@@ -116,7 +116,11 @@ fn host_os() -> OperatingSystem {
     }
 }
 
+/// 撞车的绑定:绑定标识 → 和它同键、同上下文的其它绑定的标识。
+pub type Conflicts = BTreeMap<&'static str, Vec<&'static str>>;
+
 /// 设置页上一条快捷键此刻的样子。
+#[derive(Clone)]
 pub(crate) struct ShortcutState {
     /// 按键的显示文字;没绑或写错时是空串
     pub text: String,
@@ -218,7 +222,7 @@ pub fn apply(cx: &mut App, overrides: &Overrides) {
 
 /// 用了同一组按键、同一个上下文的其它绑定的标识;两边都会出现在结果里。
 /// 按键按解析后的结果比较:写法不同但实际是同一组键(比如 `ctrl-C` 和 `ctrl-shift-c`)也算撞车。
-pub fn conflicts(overrides: &Overrides) -> BTreeMap<&'static str, Vec<&'static str>> {
+pub fn conflicts(overrides: &Overrides) -> Conflicts {
     let mut by_keys: HashMap<(Option<&'static str>, Vec<Keystroke>), Vec<&'static str>> = HashMap::new();
     for key in KEYS {
         if let Some(chords) = parse_chords(&keys_for(key.id, overrides)) {
@@ -295,10 +299,11 @@ pub fn record(keystroke: &Keystroke) -> Recorded {
 }
 
 impl Viewer {
-    pub(crate) fn shortcut_state(&self, id: &'static str) -> ShortcutState {
+    /// `conflicts` 是当前全部绑定的撞车表,设置页每帧算一次传进来,不用逐行重算。
+    pub(crate) fn shortcut_state(&self, id: &'static str, conflicts: &Conflicts) -> ShortcutState {
         let overrides = &self.config.keybindings;
         let this = def(id);
-        let conflicts = conflicts(overrides).remove(id).unwrap_or_default();
+        let conflicts = conflicts.get(id).cloned().unwrap_or_default();
         let recording = self.recording_key == Some(id);
         let invalid = recording && self.key_hint.is_some();
         let hint = if recording {
