@@ -59,8 +59,8 @@ python3 large_bench.py                   # 大文档:窗口出现 / CPU 转入�
 - PSS 里共享页按进程数分摊:同一台机器上别的程序对 Mesa、字体文件的占用变了,typmark 的 PSS 会浮动
   十几到二十几 MB(2026-12-19 同一个二进制隔三小时测到 97 MB 和 123 MB)。比较两个版本时要背靠背
   交替测,不要拿不同时段的数字相减。
-- 有硬件 Vulkan 显卡的机器上,typmark 不再初始化 OpenGL 驱动栈(RSS 少约 35 MB,PSS 少约 17 MB;
-  2026-12-20 背靠背实测 RSS 112 / 119 MB → 77 / 84 MB)。和旧版本对比时给两边都设 `TYPEMARK_ALLOW_GL=1`,
+- 有硬件 Vulkan 显卡的机器上,typmark 不再初始化 OpenGL 驱动栈(RSS 少约 34 MB,PSS 少 17–24 MB,看 LLVM 被多少别的进程共用;
+  2026-12-20 背靠背实测 RSS 107 / 115 MB → 74 / 81 MB)。和旧版本对比时给两边都设 `TYPEMARK_ALLOW_GL=1`,
   或都更新到带这一项的版本,否则差值里混着这项改动。bench.py 记的是 PSS;系统监视器里的 RSS
   不摊派共享页,比 PSS 大十来 MB。
 - typemark 空闲 CPU 在文档含动图/图片时与 Typora 的差异最明显(前者 ~0%,后者 ~12–15%,

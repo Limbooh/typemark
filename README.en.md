@@ -80,7 +80,7 @@ right: the Markdown typmark generated on import, with every equation back as LaT
 
 ### One process, under 100 MB resident
 
-typmark is a native single-process program: with this README open it holds about 77 MB of resident
+typmark is a native single-process program: with this README open it holds about 74 MB of resident
 memory (the number a system monitor shows) and starts in 0.23 s. Typora is an Electron app: the
 same document takes 7–8 processes and about 700 MB, with a 0.67 s launch. See
 [Performance](#performance-typmark-vs-typora) for the method and the full data — very large
@@ -209,11 +209,11 @@ still experimental.
   Vulkan (Wayland / X11);
 - **Smooth on large documents**: the body and the outline are fully virtualized —
   only visible elements are built, and scrolling stays flat; memory grows only slowly with the
-  document (a 0.9 MB / 12,420-block document takes only about 7 MB more than the 18 KB README —
-  about 84 MB vs 77 MB of resident memory as a system monitor shows it; beyond 1 MB of source
+  document (a 0.9 MB / 12,420-block document takes only about 8 MB more than the 18 KB README —
+  about 81 MB vs 74 MB of resident memory as a system monitor shows it; beyond 1 MB of source
   it is roughly 10 MB more per MB);
 - **Light and fast**: about 0.23 s from launch to the window appearing (about 0.29 s for the
-  1 MB document); ~77 MB idle memory (RSS, the number a system monitor shows; about 61 MB as
+  1 MB document); ~74 MB idle memory (RSS, the number a system monitor shows; about 67 MB as
   PSS, which splits shared pages) — only about 16 MB of it is private anonymous memory, the rest
   is file-backed pages of the binary, drivers and font files, shared between windows; near-zero
   idle CPU. GPU drivers that cannot be used are skipped automatically: the unusable NVIDIA driver
@@ -245,10 +245,10 @@ Wayland, i5-13420H / 32 GB / Intel integrated graphics, typmark 0.1.5 vs Typora 
 | Processes | 1 | 7–8 |
 | Launch to window shown: README (18 KB, with a table, code blocks and 4 images) | 0.23 s | 0.67 s |
 | Launch to window shown: 0.94 MB / 12,420-block document | 0.29 s | 0.67 s |
-| Memory (PSS): README (18 KB) | ~61 MB | ~700 MB |
-| Memory (PSS): 0.94 MB / 12,420-block document | ~70 MB | ~1.1 GB |
-| Memory (RSS, what a system monitor shows): README (18 KB) | **~77 MB** | not recorded separately |
-| Memory (RSS): 0.94 MB / 12,420-block document | **~84 MB** | not recorded separately |
+| Memory (PSS): README (18 KB) | ~67 MB | ~700 MB |
+| Memory (PSS): 0.94 MB / 12,420-block document | ~75 MB | ~1.1 GB |
+| Memory (RSS, what a system monitor shows): README (18 KB) | **~74 MB** | not recorded separately |
+| Memory (RSS): 0.94 MB / 12,420-block document | **~81 MB** | not recorded separately |
 
 - **Launch**: from process start until the compositor shows the window, with a warm file cache;
   median of 10 runs (5 for the large document). typmark's window comes up with the document
@@ -260,12 +260,12 @@ Wayland, i5-13420H / 32 GB / Intel integrated graphics, typmark 0.1.5 vs Typora 
   shows: shared pages are counted in full rather than split, so it is larger than PSS (Typora's
   RSS was not recorded separately; it can only be larger than its PSS). About 16 MB of typmark's
   PSS is private anonymous memory (about 27 MB with the large document); the rest is file-backed
-  pages — the binary (about 33 MB), font files (about 7 MB), the Vulkan driver (about 4 MB) and a
+  pages — the binary (about 33 MB), font files (about 10 MB), the Vulkan driver (about 4 MB) and a
   few system libraries — shared by all typmark windows. Shared pages are split between the
   processes mapping them, so typmark's PSS moves by 10–25 MB depending on what else is running
   on the machine; to compare two versions, measure them back to back in the same session.
 - **Memory vs document size**: beyond 1 MB of source each additional MB costs roughly 10 MB
-  (a 5.66 MB document sits at about 132 MB RSS). That part is the document model itself, not rendering.
+  (a 5.66 MB document sits at about 130 MB RSS). That part is the document model itself, not rendering.
 - **Idle CPU** (window visible, left alone for 20 s): with the README above, which contains
   screenshots, typmark sits at about 0% and Typora at about 12–15% (measured 2026-12-18); with
   the images removed from the document both are close to 0. When its window is not being
@@ -291,8 +291,8 @@ Wayland, i5-13420H / 32 GB / Intel integrated graphics, typmark 0.1.5 vs Typora 
   - when gpui opens a window it enumerates both the Vulkan and the OpenGL backends before
     picking one; the OpenGL pass makes glvnd load Mesa's gallium and LLVM in full, over 30 MB
     resident, while Vulkan is what actually draws. That pass is now skipped whenever a hardware
-    Vulkan adapter is available: measured back to back, RSS went from about 112–119 MB to
-    77–84 MB and PSS from about 78–87 MB to 61–70 MB (the numbers in the table). Machines
+    Vulkan adapter is available: measured back to back, RSS went from about 107–115 MB to
+    74–81 MB and PSS from about 91–99 MB to 67–75 MB (the numbers in the table). Machines
     without a hardware Vulkan adapter are unchanged and OpenGL remains the fallback
     (`TYPEMARK_ALLOW_GL=1` keeps it everywhere).
 
