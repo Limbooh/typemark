@@ -1,15 +1,18 @@
 //! 设置页:Zed 风格 —— 左侧分类和搜索框,右侧每一项是"名称 + 说明 + 控件"。
 //! 控件来自 gpui-component(开关、下拉、输入框、滑块),改动即时生效并写回配置文件。
 //! "快捷键"页里每条绑定一行,点右侧的按键录制新按键(录入、冲突检测、恢复默认都在 keybind 模块)。
+//! "命令行与 AI"页把不开窗口的转换命令、MCP 服务器的接法、技能文件的安装摆出来,命令一键复制。
 
 use std::collections::BTreeMap;
 
 use gpui::{
-    div, px, relative, prelude::FluentBuilder as _, App, Context, Entity, InteractiveElement as _, IntoElement,
+    div, px, relative, prelude::FluentBuilder as _, App, Axis, Context, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::link::Link;
+use gpui_component::notification::Notification;
+use gpui_component::WindowExt as _;
 use gpui_component::{IconName, Sizable as _};
 use gpui_component::setting::{
     RenderOptions, SettingField, SettingGroup, SettingItem, SettingPage, Settings,
@@ -148,8 +151,201 @@ fn shortcut_chip(viewer: &Entity<Viewer>, id: &'static str, state: keybind::Shor
         .child(chip)
 }
 
+/// "名称 + 值"的一行只读信息(版本、路径这类)。
+fn info_row(label: &'static str, value: String) -> SettingItem {
+    SettingItem::render({
+        let value = SharedString::from(value);
+        move |_: &RenderOptions, _: &mut Window, cx: &mut App| {
+            div()
+                .flex()
+                .flex_row()
+                .items_baseline()
+                .gap(px(18.))
+                .child(div().w(px(90.)).text_color(cx.theme().muted_foreground).child(label))
+                .child(div().child(value.clone()))
+        }
+    })
+    .keywords([label])
+}
+
+/// 等宽字体的一行放不下时折行:先按空格断,一个词自己就超过列数的(长路径)再硬折。汉字算两列。
+fn wrap_columns(text: &str, columns: usize) -> String {
+    let width = |c: char| if ('\u{2E80}'..='\u{FF64}').contains(&c) { 2 } else { 1 };
+    let mut out = String::new();
+    for line in text.split('\n') {
+        let (mut used, mut first) = (0, true);
+        for word in line.split(' ') {
+            if !first {
+                // 放得下就接在后面，放不下就另起一行；词自己比一行还长的，下面硬折
+                let word_width: usize = word.chars().map(width).sum();
+                if used > 0 && used + 1 + word_width > columns {
+                    out.push('\n');
+                    used = 0;
+                } else if used > 0 {
+                    out.push(' ');
+                    used += 1;
+                }
+            }
+            first = false;
+            for c in word.chars() {
+                if used > 0 && used + width(c) > columns {
+                    out.push('\n');
+                    used = 0;
+                }
+                out.push(c);
+                used += width(c);
+            }
+        }
+        out.push('\n');
+    }
+    out.trim_end_matches('\n').to_string()
+}
+
+/// 一段等宽字体的命令,右边一个"复制"(复制的是没折行的原文)。
+fn command_field(text: String, id: &'static str, entity: &Entity<Viewer>) -> SettingField<SharedString> {
+    let (original, shown, click) = (SharedString::from(text.clone()), SharedString::from(wrap_columns(&text, 62)), entity.clone());
+    SettingField::render(move |_, _, cx| {
+        let mono = cx.theme().mono_font_family.clone();
+        div()
+            .flex()
+            .flex_row()
+            .items_start()
+            .gap(px(8.))
+            .child(div().flex_1().min_w_0().font_family(mono).text_size(px(12.5)).line_height(relative(1.4)).child(shown.clone()))
+            .child(copy_button(id, original.clone(), click.clone()))
+    })
+}
+
+/// 一块等宽字体的文本(配置片段),下面一个"复制"。
+fn code_field(text: String, id: &'static str, entity: &Entity<Viewer>) -> SettingField<SharedString> {
+    let (text, click) = (SharedString::from(wrap_columns(&text, 52)), entity.clone());
+    SettingField::render(move |_, _, cx| {
+        let (mono, muted, border) = {
+            let theme = cx.theme();
+            (theme.mono_font_family.clone(), theme.muted, theme.border)
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(
+                div()
+                    .w(px(440.))
+                    .p(px(10.))
+                    .rounded(px(6.))
+                    .bg(muted)
+                    .border_1()
+                    .border_color(border)
+                    .font_family(mono)
+                    .text_size(px(12.))
+                    .line_height(relative(1.45))
+                    .child(text.clone()),
+            )
+            .child(div().flex().justify_end().child(copy_button(id, text.clone(), click.clone())))
+    })
+}
+
+fn copy_button(id: &'static str, text: SharedString, viewer: Entity<Viewer>) -> Button {
+    Button::new(SharedString::from(format!("copy-{id}")))
+        .label("复制")
+        .ghost()
+        .small()
+        .on_click(move |_, window, cx| {
+            let _ = viewer.update(cx, |viewer, cx| viewer.copy_text(text.to_string(), cx));
+            window.push_notification(Notification::success("已复制到剪贴板"), cx);
+        })
+}
+
+/// "安装技能文件"按钮:把 SKILL.md 写进 ~/.agents/skills/typemark,结果在右上角提示。
+fn install_skill_field() -> SettingField<SharedString> {
+    SettingField::render(|_, _, _| {
+        Button::new("skill-install-button")
+            .label("安装技能文件")
+            .outline()
+            .small()
+            .on_click(|_, window, cx| {
+                let note = match typemark::cli::skill::install(None) {
+                    Ok(path) => Notification::success(format!("技能文件已写入 {}", path.display())),
+                    Err(err) => Notification::warning(err),
+                };
+                window.push_notification(note, cx);
+            })
+            .into_any_element()
+    })
+}
+
+/// "命令行与 AI"页:不开窗口的转换命令、MCP 服务器的接法、给 AI 助手的技能文件。
+fn command_page(entity: &Entity<Viewer>) -> SettingPage {
+    let exe = typemark::cli::mcp::executable();
+    let config = serde_json::to_string_pretty(&typemark::cli::mcp::mcp_config()).unwrap_or_default();
+    let skill_dir = typemark::cli::skill::default_dir();
+    SettingPage::new("命令行与 AI")
+        .default_open(true)
+        .description("typemark 能不开窗口地转换文档、把网页存成 Markdown。AI 助手通过 MCP 服务器或技能文件调用这些命令。")
+        .groups([
+            SettingGroup::new()
+                .title("MCP 服务器")
+                .item(
+                    SettingItem::new("启动命令", command_field(format!("{exe} mcp"), "mcp-command", entity))
+                        .layout(Axis::Vertical)
+                        .id("mcp-command")
+                        .keywords(["mcp", "服务器", "server", "ai", "助手", "agent"])
+                        .description("在 AI 助手的 MCP 配置里填上这条命令，它就能让 typemark 转换文档、把网页存成 Markdown。"),
+                )
+                .item(
+                    SettingItem::new("配置片段", code_field(config, "mcp-config", entity))
+                        .layout(Axis::Vertical)
+                        .id("mcp-config")
+                        .keywords(["mcp", "json", "配置", "config", "ai", "助手", "agent"])
+                        .description("以读 mcpServers 配置段的客户端为例，别的助手换成它自己的写法。"),
+                )
+                .item(info_row(
+                    "提供的工具",
+                    "convert_document（文档互转）、url_to_markdown（网页存成 Markdown）、typemark_info（版本与支持的格式）".into(),
+                )),
+            SettingGroup::new()
+                .title("技能文件")
+                .item(
+                    SettingItem::new("安装", install_skill_field())
+                        .layout(Axis::Vertical)
+                        .id("skill-install")
+                        .keywords(["skill", "技能", "ai", "助手", "agent", "install"])
+                        .description(format!("把 SKILL.md 写进 {}，助手就知道什么时候、怎么调用 typemark。", skill_dir.display())),
+                )
+                .item(
+                    SettingItem::new("手动安装", command_field(format!("{exe} skill install"), "skill-command", entity))
+                        .layout(Axis::Vertical)
+                        .id("skill-command")
+                        .keywords(["skill", "技能", "install", "命令"])
+                        .description("同一个动作的命令行写法；--dir 可以指到别的助手读技能的目录。"),
+                ),
+            SettingGroup::new()
+                .title("命令行")
+                .item(
+                    SettingItem::new("转换文档", command_field(format!("{exe} convert 笔记.md --to pdf"), "cli-convert", entity))
+                        .layout(Axis::Vertical)
+                        .id("cli-convert")
+                        .keywords(["命令行", "cli", "convert", "转换", "pdf", "导出", "导入", "terminal"])
+                        .description("Markdown 转 PDF / HTML / Word；HTML、Word、PDF 转回 Markdown。输出默认写在输入文件旁边。"),
+                )
+                .item(
+                    SettingItem::new("网页存成 Markdown", command_field(format!("{exe} url <网址> -o 页面.md"), "cli-url", entity))
+                        .layout(Axis::Vertical)
+                        .id("cli-url")
+                        .keywords(["命令行", "cli", "url", "网页", "剪藏", "web", "html", "terminal"])
+                        .description("只留正文，相对链接补成绝对地址，标题和来源写进文档开头的属性区。"),
+                )
+                .item(
+                    SettingItem::new("全部用法", command_field(format!("{exe} --help"), "cli-help", entity))
+                        .layout(Axis::Vertical)
+                        .id("cli-help")
+                        .keywords(["命令行", "cli", "帮助", "help", "terminal"]),
+                ),
+        ])
+}
+
 impl Viewer {
-    /// 设置页的全部分类:外观 / 编辑器 / 文档 / 快捷键 / 关于。
+    /// 设置页的全部分类:外观 / 编辑器 / 文档 / 快捷键 / 命令行与 AI / 关于。
     fn settings_pages(&self, cx: &Context<Self>) -> Vec<SettingPage> {
         let viewer = cx.entity();
 
@@ -262,22 +458,6 @@ impl Viewer {
             },
         );
 
-        let info_row = |label: &'static str, value: String| {
-            SettingItem::render({
-                let value = SharedString::from(value);
-                move |_: &RenderOptions, _: &mut Window, cx: &mut App| {
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_baseline()
-                        .gap(px(18.))
-                        .child(div().w(px(90.)).text_color(cx.theme().muted_foreground).child(label))
-                        .child(div().child(value.clone()))
-                }
-            })
-            .keywords([label])
-        };
-
         vec![
             SettingPage::new("外观").default_open(true).groups([
                 SettingGroup::new().title("配色").item(
@@ -329,6 +509,7 @@ impl Viewer {
                 ),
             ),
             shortcut_page(self, cx),
+            command_page(&viewer),
             SettingPage::new("关于").default_open(true).group(
                 SettingGroup::new()
                     .title("Typemark")
@@ -426,7 +607,16 @@ impl Viewer {
 
 #[cfg(test)]
 mod tests {
-    use super::default_hint;
+    use super::{default_hint, wrap_columns};
+
+    #[test]
+    fn long_paths_wrap_at_fixed_columns() {
+        assert_eq!(wrap_columns("abcdefgh", 3), "abc\ndef\ngh");
+        assert_eq!(wrap_columns("ab\ncd", 5), "ab\ncd");
+        assert_eq!(wrap_columns("路径/home/x", 6), "路径/h\nome/x");
+        assert_eq!(wrap_columns("", 6), "");
+        assert_eq!(wrap_columns("/long/path/typemark skill install", 16), "/long/path/typem\nark skill\ninstall");
+    }
 
     #[test]
     fn default_hint_covers_actions_without_a_default_key() {
