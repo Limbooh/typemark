@@ -21,7 +21,7 @@ built with Zed's [GPUI](https://gpui.rs) framework.*
 
 </div>
 
-<img src="docs/screenshots/demo.gif" alt="typemark 演示：点进段落原地编辑、中文输入法组字、列表自动续写、Mermaid 内置渲染" width="100%">
+<img src="docs/screenshots/demo.gif" alt="typemark 演示：一键切到编辑模式，点进段落直接改、边打边显示的公式，回车续写待办，切回预览整页排好版，拖滚动条看内置的 Mermaid 图" width="100%">
 
 现有的 Markdown 工具大多在两个方向上妥协：双栏编辑器的"源码 + 预览"两张皮，
 改一处跳一处；全功能套件又背着 Electron 和上百 MB 的运行时。

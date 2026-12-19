@@ -21,7 +21,7 @@ built with Zed's [GPUI](https://gpui.rs) framework.*
 
 </div>
 
-<img src="docs/screenshots/demo.gif" alt="typemark demo: click into a paragraph to edit it in place, Chinese IME composition, list auto-continuation, built-in Mermaid rendering" width="100%">
+<img src="docs/screenshots/demo.gif" alt="typemark demo: switch to edit mode with one click, edit a paragraph in place, type a formula, continue a task list with Enter, back to the typeset preview, scroll to a built-in Mermaid diagram" width="100%">
 
 Most Markdown tools compromise in one of two directions: split-pane editors keep
 "source" and "preview" as two separate panes that jump around as you edit, while
