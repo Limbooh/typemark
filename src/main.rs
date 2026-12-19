@@ -285,7 +285,7 @@ fn main() {
 
     // SVG 资源从本地文件系统读取(gpui 默认 AssetSource 只认打包资源,
     // mermaid 渲染缓存和文档里的 .svg 图片都是绝对/相对文件路径)
-    // Linux 上先筛掉本机不可用的 Vulkan 驱动，gpui 建 Vulkan 实例时才不会白初始化它们
+    // Linux 上先筛掉本机不可用的 NVIDIA 驱动（Vulkan / EGL），gpui 初始化图形栈时才不会白白载入
     #[cfg(target_os = "linux")]
     typemark::vulkan::prefer_icds(&config::load_or_create());
 
@@ -891,6 +891,8 @@ impl Viewer {
         if self.find.is_some() {
             self.run_find(None, cx);
         }
+        // 解析过程的临时分配都已释放，裁一次，常驻内存回到文档本身的占用
+        trim_heap();
     }
 
     /// 采纳一次解析结果:块、块区间、frontmatter 位置、目录。
@@ -1227,6 +1229,15 @@ impl Viewer {
     }
 }
 
+/// 把 glibc 留在 arena 里的空闲内存还给系统。释放掉的内存它不会主动还页，
+/// 大块用完之后裁一次，常驻内存回到实际占用。
+fn trim_heap() {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        libc::malloc_trim(0)
+    };
+}
+
 /// 后台解码一张图片,完成后写回缓存并刷新界面;被淘汰的位图连同窗口图集纹理一起释放。
 fn spawn_image_decode(cx: &mut App, entity: gpui::WeakEntity<Viewer>, key: ImageKey) {
     cx.spawn(async move |cx: &mut AsyncApp| {
@@ -1236,12 +1247,8 @@ fn spawn_image_decode(cx: &mut App, entity: gpui::WeakEntity<Viewer>, key: Image
             .background_executor()
             .spawn(async move {
                 let result = decode_scaled(&path, max);
-                // 解码的瞬时峰值(原图像素 + 缩放副本)用完即释放,glibc 的 arena 不主动
-                // 还页,滚动长文后 RSS 会停在峰值上;主动裁一把,内存回到"几十兆"量级
-                #[cfg(target_os = "linux")]
-                unsafe {
-                    libc::malloc_trim(0)
-                };
+                // 解码的瞬时峰值(原图像素 + 缩放副本)用完即释放,不裁的话滚动长文后 RSS 停在峰值上
+                trim_heap();
                 result
             })
             .await;

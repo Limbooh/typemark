@@ -92,7 +92,8 @@ pub enum Block {
     Quote(Vec<Block>),
     /// `tight`: 项之间没有空行(紧凑列表)。项间距按它区分。
     List { ordered: bool, start: u64, tight: bool, items: Vec<Vec<Block>> },
-    Table { header: Vec<Vec<Inline>>, rows: Vec<Vec<Vec<Inline>>>, cells: TableCells },
+    /// `cells` 装箱：四个 Vec 平铺会把 `Block` 撑到 96 字节，文档里每个块都跟着变大。
+    Table { header: Vec<Vec<Inline>>, rows: Vec<Vec<Vec<Inline>>>, cells: Box<TableCells> },
     Rule,
     /// 块级 HTML 原样保留为灰色等宽文本，不做解析。
     RawHtml(String),
@@ -305,6 +306,10 @@ pub fn parse_document(source: &str) -> Document {
 
     document.extend(drain_frames(&mut stack));
     rewrite_wikilink_embeds(&mut document);
+    // 逐块 push 时容量翻倍增长，尾部多余的部分裁掉
+    let (mut document, mut ranges) = (document, ranges);
+    document.shrink_to_fit();
+    ranges.shrink_to_fit();
     Document { blocks: document, ranges, meta_end }
 }
 
@@ -326,6 +331,10 @@ fn rewrite_wikilink_embeds(blocks: &mut [Block]) {
 }
 
 fn rewrite_wikilink_in_inlines(inlines: &mut Vec<Inline>) {
+    if !may_embed(inlines) {
+        merge_text_in_place(inlines);
+        return;
+    }
     // pulldown 会把 `![[目标]]` 拆成 "!"/"["/"目标"/"]"/"]" 多个文本节点，
     // 先合并相邻 Text 节点才能让 contains 检查命中
     let mut merged: Vec<Inline> = Vec::with_capacity(inlines.len());
@@ -375,6 +384,44 @@ fn rewrite_wikilink_in_inlines(inlines: &mut Vec<Inline>) {
         }
     }
     *inlines = rewritten;
+}
+
+/// 行内树里有没有 `![[` 的起点：只有文本节点带 `[` 才有可能，有的话要沿嵌套继续找。
+fn may_embed(inlines: &[Inline]) -> bool {
+    inlines.iter().any(|inline| match inline {
+        Inline::Text(text) => text.contains('['),
+        Inline::Strong(children) | Inline::Emphasis(children) | Inline::Strikethrough(children) => may_embed(children),
+        Inline::Link { children, .. } => may_embed(children),
+        _ => false,
+    })
+}
+
+/// 原地合并首尾相接的文本节点（沿嵌套递归）并把向量收缩到实际长度，
+/// 结果与下面重建的那条路径相同，只是不重新分配。
+fn merge_text_in_place(inlines: &mut Vec<Inline>) {
+    let mut ix = 0;
+    while ix + 1 < inlines.len() {
+        let (head, tail) = inlines.split_at_mut(ix + 1);
+        let merged = match (head.last_mut(), tail.first()) {
+            (Some(Inline::Text(prev)), Some(Inline::Text(next))) => merge_text(prev, next),
+            _ => false,
+        };
+        if merged {
+            inlines.remove(ix + 1);
+        } else {
+            ix += 1;
+        }
+    }
+    inlines.shrink_to_fit();
+    for inline in inlines.iter_mut() {
+        match inline {
+            Inline::Strong(children) | Inline::Emphasis(children) | Inline::Strikethrough(children) => {
+                merge_text_in_place(children)
+            }
+            Inline::Link { children, .. } => merge_text_in_place(children),
+            _ => {}
+        }
+    }
 }
 
 /// 把后一个文本节点并进前一个，返回是否并入。只有两个节点在源码里首尾相接才并：
@@ -476,12 +523,12 @@ fn finish_tag(tag_end: TagEnd, span: Range<usize>, stack: &mut Vec<Frame>, docum
     match tag_end {
         TagEnd::Paragraph => {
             if let Some(Frame::Paragraph(inlines)) = stack.pop() {
-                push_block(Block::Paragraph(inlines), stack, document);
+                push_block(Block::Paragraph(compact(inlines)), stack, document);
             }
         }
         TagEnd::Heading(_) => {
             if let Some(Frame::Heading { level, inlines }) = stack.pop() {
-                push_block(Block::Heading { level, inlines }, stack, document);
+                push_block(Block::Heading { level, inlines: compact(inlines) }, stack, document);
             }
         }
         TagEnd::BlockQuote(_) => {
@@ -510,7 +557,7 @@ fn finish_tag(tag_end: TagEnd, span: Range<usize>, stack: &mut Vec<Frame>, docum
             if let Some(Frame::Item { mut blocks, inlines }) = stack.pop() {
                 // 先积累的行内文本折叠成段落在前，块级（嵌套列表等）在后
                 if !inlines.is_empty() {
-                    blocks.insert(0, Block::Paragraph(inlines));
+                    blocks.insert(0, Block::Paragraph(compact(inlines)));
                 }
                 match stack.last_mut() {
                     Some(Frame::List { items, .. }) => items.push(blocks),
@@ -548,7 +595,11 @@ fn finish_tag(tag_end: TagEnd, span: Range<usize>, stack: &mut Vec<Frame>, docum
                     }
                 }
                 push_block(
-                    Block::Table { header, rows, cells: TableCells { header: header_spans, rows: row_spans } },
+                    Block::Table {
+                        header: compact(header),
+                        rows: compact(rows),
+                        cells: Box::new(TableCells { header: header_spans, rows: row_spans }),
+                    },
                     stack,
                     document,
                 );
@@ -571,27 +622,27 @@ fn finish_tag(tag_end: TagEnd, span: Range<usize>, stack: &mut Vec<Frame>, docum
         }
         TagEnd::TableCell => {
             if let Some(Frame::Table { row, cell, .. }) = stack.last_mut() {
-                row.push(std::mem::take(cell));
+                row.push(compact(std::mem::take(cell)));
             }
         }
         TagEnd::Emphasis => {
             if let Some(Frame::Emphasis(children)) = stack.pop() {
-                push_inline(Inline::Emphasis(children), stack);
+                push_inline(Inline::Emphasis(compact(children)), stack);
             }
         }
         TagEnd::Strong => {
             if let Some(Frame::Strong(children)) = stack.pop() {
-                push_inline(Inline::Strong(children), stack);
+                push_inline(Inline::Strong(compact(children)), stack);
             }
         }
         TagEnd::Strikethrough => {
             if let Some(Frame::Strikethrough(children)) = stack.pop() {
-                push_inline(Inline::Strikethrough(children), stack);
+                push_inline(Inline::Strikethrough(compact(children)), stack);
             }
         }
         TagEnd::Link { .. } => {
             if let Some(Frame::Link { url, children }) = stack.pop() {
-                push_inline(Inline::Link { url, children }, stack);
+                push_inline(Inline::Link { url, children: compact(children) }, stack);
             }
         }
         TagEnd::Image => {
@@ -610,6 +661,13 @@ fn finish_tag(tag_end: TagEnd, span: Range<usize>, stack: &mut Vec<Frame>, docum
         }
         _ => {}
     }
+}
+
+/// 向量按实际长度收尾。解析时逐个 push，首个容量就是 4：单行内的段落、单元格、链接文字
+/// 白占几倍内存，长文档里这样的向量有几万个。
+fn compact<T>(mut items: Vec<T>) -> Vec<T> {
+    items.shrink_to_fit();
+    items
 }
 
 /// 行内内容放入最内层的行内容器（含兼任行内容器的列表项）。
@@ -709,7 +767,11 @@ fn drain_frames(stack: &mut Vec<Frame>) -> Vec<Block> {
                     rows.push(row);
                     row_spans.push(spans);
                 }
-                blocks.push(Block::Table { header, rows, cells: TableCells { header: header_spans, rows: row_spans } });
+                blocks.push(Block::Table {
+                    header: compact(header),
+                    rows: compact(rows),
+                    cells: Box::new(TableCells { header: header_spans, rows: row_spans }),
+                });
             }
             Frame::Emphasis(c) => blocks.push(Block::Paragraph(vec![Inline::Emphasis(c)])),
             Frame::Strong(c) => blocks.push(Block::Paragraph(vec![Inline::Strong(c)])),
@@ -1260,18 +1322,14 @@ pub struct TocEntry {
 /// 收集文档顶层的标题（引用/列表内嵌套标题不进目录）。
 /// block_ix 是该标题在 `Vec<Block>` 里的下标，与滚动容器直接子元素一一对应。
 pub fn collect_headings(blocks: &[Block]) -> Vec<TocEntry> {
-    blocks
-        .iter()
-        .enumerate()
-        .filter_map(|(block_ix, block)| match block {
-            Block::Heading { level, inlines } => Some(TocEntry {
-                block_ix,
-                level: *level,
-                text: flatten_inlines(inlines),
-            }),
-            _ => None,
-        })
-        .collect()
+    let is_heading = |block: &&Block| matches!(block, Block::Heading { .. });
+    let mut toc = Vec::with_capacity(blocks.iter().filter(is_heading).count());
+    for (block_ix, block) in blocks.iter().enumerate() {
+        if let Block::Heading { level, inlines } = block {
+            toc.push(TocEntry { block_ix, level: *level, text: flatten_inlines(inlines) });
+        }
+    }
+    toc
 }
 
 /// 把文档导出为纯文本（编辑菜单"复制全文"用）。

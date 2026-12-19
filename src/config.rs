@@ -6,7 +6,7 @@
 //!   附件目录为相对当前文档目录的路径（Obsidian 默认是 `attachments`）；
 //! - `attachments_dir`：粘贴、导入的图片往哪写（相对当前文档目录，也可写绝对路径），
 //!   不写就是 `attachments` 的第一个；
-//! - `vulkan_icd`：Linux 上 `"all"` 关闭"自动跳过不可用 NVIDIA 驱动"的行为；
+//! - `vulkan_icd`：Linux 上 `"all"` 关闭"自动跳过不可用 NVIDIA 驱动（Vulkan / EGL）"的行为；
 //! - `theme`：`"light"` / `"dark"`，设置界面选择后写回；
 //! - `default_mode`：`"preview"` / `"edit"`，打开文档时的初始模式；
 //! - `zoom`：默认缩放，0.7–2.0；
@@ -151,8 +151,8 @@ pub fn default_config_toml() -> String {
          # 例：Obsidian 的默认附件目录就是 attachments。\n\
          attachments = [\"{DEFAULT_ATTACHMENTS}\"]\n\
          \n\
-         # Vulkan 驱动筛选（仅 Linux）。默认在 NVIDIA 内核驱动没有可用的 DRM 卡时\n\
-         # 跳过它的 Vulkan 初始化（没有设备却要几百毫秒）；设 \"all\" 加载全部驱动。\n\
+         # NVIDIA 驱动筛选（仅 Linux）。默认在 NVIDIA 内核驱动没有可用的 DRM 卡时跳过它的\n\
+         # Vulkan / EGL 初始化（没有设备却要几百毫秒，还常驻二十来 MB 内存）；设 \"all\" 加载全部驱动。\n\
          vulkan_icd = \"auto\"\n\
          \n\
          # 下面这些不写就用默认值，都可以在设置界面里改：\n\

@@ -303,7 +303,7 @@ mod tests {
     fn cells_of(source: &str) -> (TableCells, Vec<Range<usize>>) {
         let doc = parse_document(source);
         let Block::Table { cells, .. } = &doc.blocks[0] else { panic!("expected table: {:?}", doc.blocks) };
-        (cells.clone(), doc.ranges.clone())
+        (cells.as_ref().clone(), doc.ranges.clone())
     }
 
     fn cell(c: &TableCells, source: &str, pos: CellPos) -> Range<usize> {

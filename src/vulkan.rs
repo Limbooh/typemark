@@ -1,22 +1,23 @@
-//! Linux 启动时的 Vulkan 驱动（ICD）筛选。
+//! Linux 启动时的 GPU 驱动筛选：没有可用的 NVIDIA 设备时，不让渲染框架初始化它那一套用户态驱动。
 //!
 //! 桌面跑在集显、NVIDIA 内核驱动没有绑定 DRM 卡的机器上（常见于 Optimus 双显卡笔记本
-//! 和装了 nvidia-utils 却只亮集显的台式机），Vulkan 加载器仍会加载 nvidia_icd.json 并
-//! 完整初始化专有驱动——探测整条 PCI 总线、加载它的一堆用户态库——最后却发现没有任何
-//! 可用设备。这段初始化实测要几百毫秒，全部浪费在首帧之前。
+//! 和装了 nvidia-utils 却只亮集显的台式机），驱动装了却没有设备可用：
 //!
-//! 这里在创建 Vulkan 实例之前检查 `/sys/class/drm`：只有能看到 DRM 卡、且没有一张卡
-//! 绑定在 nvidia 驱动上时，才把 nvidia 的 ICD 从 `VK_DRIVER_FILES` / `VK_ICD_FILENAMES`
-//! 里剔除。用户已设置 ICD 环境变量，或配置了 `vulkan_icd = "all"` 时不做任何事。
+//! - Vulkan 加载器仍会加载 nvidia_icd.json 并完整初始化专有驱动——探测整条 PCI 总线、
+//!   加载它的一堆用户态库——实测要几百毫秒，全部浪费在首帧之前；
+//! - 渲染框架初始化 OpenGL 时，glvnd 会把各厂商的 EGL 库全部载入，NVIDIA 那几个库
+//!   常驻二十来 MB 内存。
+//!
+//! 这里在初始化图形栈之前检查 `/sys/class/drm`：只有能看到 DRM 卡、且没有一张卡绑定在
+//! nvidia 驱动上时，才把 nvidia 的清单从加载路径上去掉（Vulkan 改写 `VK_DRIVER_FILES` /
+//! `VK_ICD_FILENAMES`，EGL 改写 `__EGL_VENDOR_LIBRARY_FILENAMES`）。
+//! 用户已设置对应的环境变量，或配置了 `vulkan_icd = "all"` 时不动那一项。
 
 use crate::config::Config;
 use std::path::PathBuf;
 
-/// 在 gpui 初始化 Vulkan 之前调用；此时进程还是单线程，env::set_var 安全。
+/// 在 gpui 初始化图形栈之前调用；此时进程还是单线程，env::set_var 安全。
 pub fn prefer_icds(config: &Config) {
-    if std::env::var_os("VK_DRIVER_FILES").is_some() || std::env::var_os("VK_ICD_FILENAMES").is_some() {
-        return;
-    }
     if config.vulkan_icd.as_deref() == Some("all") {
         return;
     }
@@ -24,23 +25,39 @@ pub fn prefer_icds(config: &Config) {
     if cards.is_empty() || cards.iter().any(|card| card == "nvidia") {
         return;
     }
-    let icds = system_icds();
-    if icds.is_empty() {
-        return;
+    let mut skipped = Vec::new();
+    let vulkan_vars = ["VK_DRIVER_FILES", "VK_ICD_FILENAMES"];
+    if vulkan_vars.iter().all(|var| std::env::var_os(var).is_none())
+        && exclude_nvidia("vulkan/icd.d", &["/etc/vulkan/icd.d", "/usr/share/vulkan/icd.d"], &vulkan_vars)
+    {
+        skipped.push("Vulkan");
     }
-    let kept: Vec<PathBuf> = icds.iter().filter(|(_, vendor)| *vendor != Vendor::Nvidia).map(|(p, _)| p.clone()).collect();
-    if kept.is_empty() || kept.len() == icds.len() {
-        return;
+    let egl_vars = ["__EGL_VENDOR_LIBRARY_FILENAMES", "__EGL_VENDOR_LIBRARY_DIRS"];
+    if egl_vars.iter().all(|var| std::env::var_os(var).is_none())
+        && exclude_nvidia(
+            "egl_vendor.d",
+            &["/etc/glvnd/egl_vendor.d", "/usr/share/glvnd/egl_vendor.d"],
+            &["__EGL_VENDOR_LIBRARY_FILENAMES"],
+        )
+    {
+        skipped.push("EGL");
     }
-    let list = kept
-        .iter()
-        .map(|p| p.to_string_lossy().into_owned())
-        .collect::<Vec<_>>()
-        .join(":");
-    // 新加载器认 VK_DRIVER_FILES；Ubuntu 20.04 的老加载器只认弃用的 VK_ICD_FILENAMES，两个都设
-    unsafe { std::env::set_var("VK_DRIVER_FILES", &list) };
-    unsafe { std::env::set_var("VK_ICD_FILENAMES", &list) };
-    eprintln!("typemark: 本机没有可用的 NVIDIA Vulkan 设备，已跳过其驱动初始化（vulkan_icd = \"all\" 可关闭）");
+    if !skipped.is_empty() {
+        eprintln!(
+            "typemark: 本机没有可用的 NVIDIA 设备，已跳过它的 {} 驱动初始化（vulkan_icd = \"all\" 可关闭）",
+            skipped.join(" / ")
+        );
+    }
+}
+
+/// 从一个清单目录里去掉 nvidia，其余清单的路径写进给定的环境变量（冒号分隔）。返回是否改写了。
+fn exclude_nvidia(xdg_subdir: &str, system_dirs: &[&str], vars: &[&str]) -> bool {
+    let Some(list) = without_nvidia(&manifests(xdg_subdir, system_dirs)) else { return false };
+    // 新 Vulkan 加载器认 VK_DRIVER_FILES；Ubuntu 20.04 的老加载器只认弃用的 VK_ICD_FILENAMES
+    for var in vars {
+        unsafe { std::env::set_var(var, &list) };
+    }
+    true
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,7 +75,7 @@ fn vendor_of(library_path: &str) -> Vendor {
     }
 }
 
-/// ICD 清单 JSON 里取驱动的 library_path（新版规范叫 path），取不到按无驱动处理。
+/// 清单 JSON 里取驱动的 library_path（新版规范叫 path），取不到按无驱动处理。
 fn library_path(manifest: &str) -> Option<String> {
     for key in ["library_path", "path"] {
         let pat = format!("\"{key}\"");
@@ -75,24 +92,38 @@ fn library_path(manifest: &str) -> Option<String> {
     None
 }
 
-/// 加载器默认搜索目录里的全部 ICD 清单（顺序与加载器一致，前面的优先）。
-fn system_icds() -> Vec<(PathBuf, Vendor)> {
+/// 去掉 nvidia 之后的清单路径列表。没有 nvidia、或去掉后什么都不剩时不改，返回 None。
+fn without_nvidia(all: &[(PathBuf, Vendor)]) -> Option<String> {
+    let kept: Vec<&str> = all
+        .iter()
+        .filter(|(_, vendor)| *vendor != Vendor::Nvidia)
+        .map(|(path, _)| path.to_str())
+        .collect::<Option<_>>()?;
+    if kept.is_empty() || kept.len() == all.len() {
+        return None;
+    }
+    Some(kept.join(":"))
+}
+
+/// 加载器默认搜索目录里的全部厂商清单（顺序与加载器一致，前面的优先）。
+/// Vulkan 的清单在 `vulkan/icd.d`，glvnd（EGL）的在 `egl_vendor.d`，两套搜索规则相同；
+/// 读不出驱动路径的清单按"其它厂商"保留，不会被筛掉。
+fn manifests(xdg_subdir: &str, system_dirs: &[&str]) -> Vec<(PathBuf, Vendor)> {
     let mut dirs: Vec<PathBuf> = Vec::new();
     if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
         if !xdg.is_empty() {
-            dirs.push(PathBuf::from(xdg).join("vulkan/icd.d"));
+            dirs.push(PathBuf::from(xdg).join(xdg_subdir));
         }
     }
     if let Ok(home) = std::env::var("HOME") {
         if !home.is_empty() {
-            dirs.push(PathBuf::from(&home).join(".local/share/vulkan/icd.d"));
+            dirs.push(PathBuf::from(&home).join(".local/share").join(xdg_subdir));
         }
     }
-    dirs.push(PathBuf::from("/etc/vulkan/icd.d"));
-    dirs.push(PathBuf::from("/usr/share/vulkan/icd.d"));
+    dirs.extend(system_dirs.iter().map(PathBuf::from));
     if let Ok(xdg_dirs) = std::env::var("XDG_DATA_DIRS") {
         for dir in xdg_dirs.split(':').filter(|d| !d.is_empty()) {
-            dirs.push(PathBuf::from(dir).join("vulkan/icd.d"));
+            dirs.push(PathBuf::from(dir).join(xdg_subdir));
         }
     }
     let mut out = Vec::new();
@@ -109,8 +140,8 @@ fn system_icds() -> Vec<(PathBuf, Vendor)> {
         jsons.sort();
         for path in jsons {
             let Ok(text) = std::fs::read_to_string(&path) else { continue };
-            let Some(lib) = library_path(&text) else { continue };
-            out.push((path, vendor_of(&lib)));
+            let vendor = library_path(&text).map(|lib| vendor_of(&lib)).unwrap_or(Vendor::Other);
+            out.push((path, vendor));
         }
     }
     out
@@ -137,12 +168,18 @@ fn drm_cards() -> Vec<String> {
 mod tests {
     use super::*;
 
+    fn vendors(list: &[(&str, Vendor)]) -> Vec<(PathBuf, Vendor)> {
+        list.iter().map(|(p, v)| (PathBuf::from(p), *v)).collect()
+    }
+
     #[test]
     fn vendor_classified_from_library_name() {
         assert_eq!(vendor_of("libGLX_nvidia.so.0"), Vendor::Nvidia);
         assert_eq!(vendor_of("/usr/lib/libnvidia-vulkan-producer.so"), Vendor::Nvidia);
+        assert_eq!(vendor_of("libEGL_nvidia.so.0"), Vendor::Nvidia);
         assert_eq!(vendor_of("libvulkan_intel.so"), Vendor::Other);
         assert_eq!(vendor_of("/usr/lib/libvulkan_radeon.so"), Vendor::Other);
+        assert_eq!(vendor_of("libEGL_mesa.so.0"), Vendor::Other);
     }
 
     #[test]
@@ -151,6 +188,23 @@ mod tests {
         assert_eq!(library_path(nvidia).as_deref(), Some("libGLX_nvidia.so.0"));
         let intel = r#"{"ICD":{"path":"/usr/lib/libvulkan_intel.so","api_version":"1.3.281"}}"#;
         assert_eq!(library_path(intel).as_deref(), Some("/usr/lib/libvulkan_intel.so"));
+        let egl = "{\n    \"file_format_version\" : \"1.0.0\",\n    \"ICD\" : {\n        \"library_path\" : \"libEGL_nvidia.so.0\"\n    }\n}";
+        assert_eq!(library_path(egl).as_deref(), Some("libEGL_nvidia.so.0"));
         assert_eq!(library_path("{}", ), None);
+    }
+
+    #[test]
+    fn nvidia_dropped_when_another_vendor_remains() {
+        let all = vendors(&[("/a/10_nvidia.json", Vendor::Nvidia), ("/b/50_mesa.json", Vendor::Other), ("/c/20_intel.json", Vendor::Other)]);
+        assert_eq!(without_nvidia(&all).as_deref(), Some("/b/50_mesa.json:/c/20_intel.json"));
+    }
+
+    #[test]
+    fn list_untouched_without_nvidia_or_without_alternative() {
+        let mesa_only = vendors(&[("/b/50_mesa.json", Vendor::Other)]);
+        assert_eq!(without_nvidia(&mesa_only), None);
+        let nvidia_only = vendors(&[("/a/10_nvidia.json", Vendor::Nvidia)]);
+        assert_eq!(without_nvidia(&nvidia_only), None);
+        assert_eq!(without_nvidia(&[]), None);
     }
 }

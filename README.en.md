@@ -130,13 +130,13 @@ A single binary, a native window, rendered directly on the GPU.
   Vulkan (Wayland / X11);
 - **Smooth on large documents**: the body and the outline are fully virtualized —
   only visible elements are built, so memory and smoothness don't grow with the
-  document (a 0.9 MB / 12,420-block document measured about 133 MB of memory (PSS) with
-  flat scroll performance);
-- **Light and fast**: about 0.23 s from launch to the window appearing (about 0.30 s for the
-  1 MB document; on hybrid-GPU machines the unusable NVIDIA Vulkan driver is skipped
-  automatically; set `vulkan_icd = "all"` to disable), ~123 MB idle memory (PSS — only about
-  17 MB of it is private to the process; the rest is file-backed pages of the binary, system
-  libraries and font files, shared between windows), near-zero idle CPU;
+  document (a 0.9 MB / 12,420-block document measured about 79 MB of memory (PSS), of which
+  about 34 MB is private to the process, with flat scroll performance);
+- **Light and fast**: about 0.23 s from launch to the window appearing (about 0.29 s for the
+  1 MB document; on hybrid-GPU machines the unusable NVIDIA driver is skipped automatically,
+  Vulkan and EGL alike; set `vulkan_icd = "all"` to disable), ~72 MB idle memory (PSS — only
+  about 22 MB of it is private to the process; the rest is file-backed pages of the binary,
+  system libraries and font files, shared between windows), near-zero idle CPU;
 - **Zero runtime dependencies**: a single 55 MB binary (optimised for size, stripped), Mermaid
   without Node, the math typesetting engine (typst, the mitex spec and the math font) compiled
   in — no TeX distribution, no browser; built-in image decoding; syntax highlighting is a
@@ -160,10 +160,10 @@ integrated graphics, typmark 0.1.5 vs Typora 1.14.9 (Electron 42).
 | --- | --- | --- |
 | Install size | 55 MB (one executable) | 405 MB |
 | Processes | 1 | 7–8 |
-| Launch to window shown: README (18 KB, with a table, code blocks and 4 images) | 0.23 s | 0.70 s |
-| Launch to window shown: 0.94 MB / 12,420-block document | 0.30 s | 0.69 s |
-| Memory (PSS): README (18 KB) | ~123 MB | ~700 MB |
-| Memory (PSS): 0.94 MB / 12,420-block document | ~133 MB | ~1.1 GB |
+| Launch to window shown: README (18 KB, with a table, code blocks and 4 images) | 0.23 s | 0.67 s |
+| Launch to window shown: 0.94 MB / 12,420-block document | 0.29 s | 0.67 s |
+| Memory (PSS): README (18 KB) | ~72 MB | ~700 MB |
+| Memory (PSS): 0.94 MB / 12,420-block document | ~79 MB | ~1.1 GB |
 
 - **Launch**: from process start until the compositor shows the window, with a warm file cache;
   median of 10 runs (5 for the large document). typmark's window comes up with the document
@@ -171,9 +171,13 @@ integrated graphics, typmark 0.1.5 vs Typora 1.14.9 (Electron 42).
   (CPU about 180%, 115% and 59% in the first three seconds), dropping below 10% only after about
   6 seconds (7–10 seconds in the previous measurement).
 - **Memory**: PSS summed over the process tree once the window has been left idle, with shared
-  libraries split proportionally between processes. About 17 MB of typmark's PSS is private
-  memory; the rest is file-backed pages — the binary (about 33 MB), system shared libraries
-  (about 55 MB) and font files — shared by all typmark windows.
+  libraries split proportionally between processes. About 22 MB of typmark's PSS is private
+  memory (about 34 MB with the large document); the rest is file-backed pages — the binary
+  (about 33 MB), the Mesa / Vulkan driver stack (about 14 MB) and font files (about 8 MB) —
+  shared by all typmark windows. Shared pages are split between the processes mapping them, so
+  typmark's PSS moves by 10–25 MB depending on what else is running on the machine; to compare
+  two versions, measure them back to back in the same session (the table holds the 7 pm round;
+  half an hour later the same binary read 81 MB / 88 MB).
 - **Idle CPU** (window visible, left alone for 20 s): with the README above, which contains
   screenshots, typmark sits at about 0% and Typora at about 12–15% (measured 2026-12-18); with
   the images removed from the document both are close to 0. When its window is not being
@@ -188,7 +192,13 @@ integrated graphics, typmark 0.1.5 vs Typora 1.14.9 (Electron 42).
   typesetting (typst + mitex), the settings page and import/export; with default optimisation
   settings the binary is 96 MB (79 MB after `strip`). With the release profile switched to
   size optimisation (`opt-level = "z"`, fat LTO, stripped) it is 55 MB, at the cost of a few
-  dozen milliseconds at launch (see "Build notes").
+  dozen milliseconds at launch (see "Build notes"). Memory had climbed to 123 MB / 133 MB along
+  the way: glvnd loaded NVIDIA's EGL libraries while gpui initialised OpenGL (this machine has
+  no usable NVIDIA device), and the document model kept the spare capacity its vectors grew
+  during parsing. EGL is now skipped together with Vulkan when no NVIDIA device is usable,
+  the parser's scratch memory is returned to the system once a document is loaded, and the
+  model is tightened to its real length — back to 72 MB / 79 MB (about 25 MB less than the
+  previous 0.1.5 development build when both are measured back to back).
 
 ## Install
 
@@ -336,9 +346,10 @@ block, `Ctrl+click` opens a link.
 # Example: Obsidian's default attachment directory.
 attachments = ["attachments"]
 
-# Vulkan driver filtering (Linux only). By default the NVIDIA driver is skipped
-# when its kernel module has no usable DRM card (it would spend hundreds of
-# milliseconds initializing with no device); set "all" to load every driver.
+# NVIDIA driver filtering (Linux only). By default the driver is skipped, Vulkan and EGL
+# alike, when its kernel module has no usable DRM card (it would spend hundreds of
+# milliseconds initializing with no device and keep some 20 MB resident);
+# set "all" to load every driver.
 vulkan_icd = "auto"
 ```
 
