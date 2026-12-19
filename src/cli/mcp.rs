@@ -186,8 +186,20 @@ fn tools() -> Vec<Value> {
                     "version": { "type": "string" },
                     "executable": { "type": "string" },
                     "conversions": { "type": "array", "items": { "type": "string" } },
-                    "mcp_config": {},
-                    "skill": { "type": "object" }
+                    "mcp_config": {
+                        "type": "object",
+                        "properties": { "mcpServers": { "type": "object", "additionalProperties": true } },
+                        "required": ["mcpServers"]
+                    },
+                    "skill": {
+                        "type": "object",
+                        "properties": {
+                            "name": { "type": "string" },
+                            "default_dir": { "type": "string" },
+                            "install_command": { "type": "string" }
+                        },
+                        "required": ["name", "default_dir", "install_command"]
+                    }
                 },
                 "required": ["version", "executable", "conversions", "mcp_config", "skill"]
             },
@@ -316,6 +328,21 @@ mod tests {
         let reply = send(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#).remove(0);
         let names: Vec<&str> = reply["result"]["tools"].as_array().unwrap().iter().map(|tool| tool["name"].as_str().unwrap()).collect();
         assert_eq!(names, ["convert_document", "url_to_markdown", "typemark_info"]);
+        // schema 里不留没有任何约束的空对象：客户端没法校验，官方检查器也会警告
+        fn bare_schemas(schema: &Value) -> usize {
+            let mut count = usize::from(schema.as_object().is_some_and(|map| map.is_empty()));
+            if let Some(properties) = schema.get("properties").and_then(Value::as_object) {
+                count += properties.values().map(bare_schemas).sum::<usize>();
+            }
+            if let Some(items) = schema.get("items").filter(|items| items.is_object()) {
+                count += bare_schemas(items);
+            }
+            count
+        }
+        for tool in reply["result"]["tools"].as_array().unwrap() {
+            assert_eq!(bare_schemas(&tool["inputSchema"]), 0, "{} 的 inputSchema", tool["name"]);
+            assert_eq!(bare_schemas(&tool["outputSchema"]), 0, "{} 的 outputSchema", tool["name"]);
+        }
         assert_eq!(send(r#"{"jsonrpc":"2.0","id":3,"method":"ping"}"#)[0]["result"], json!({}));
         let unknown = PROTOCOLS[0];
         let reply = send(r#"{"jsonrpc":"2.0","id":4,"method":"initialize","params":{"protocolVersion":"1999-01-01"}}"#).remove(0);
