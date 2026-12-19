@@ -57,7 +57,7 @@ pub fn start_directory(current: Option<&Path>) -> PathBuf {
 }
 
 fn run(program: &str, args: &[String]) -> Option<String> {
-    let output = crate::vulkan::command(program).args(args).output().ok()?;
+    let output = crate::spawn::command(program).args(args).output().ok()?;
     if !output.status.success() {
         return None;
     }

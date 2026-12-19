@@ -16,14 +16,12 @@
 //! 渲染框架起窗口时还会把 Vulkan 和 OpenGL 两路显卡都枚举一遍再挑：OpenGL 那一路会让 glvnd 把 Mesa 的
 //! gallium、LLVM 整个载进来，常驻三十多 MB，而真正用来画的是 Vulkan。所以 `prepare_graphics` 先问 wgpu
 //! 有没有硬件 Vulkan 显卡，有就让 glvnd 找不到任何 EGL 厂商库，OpenGL 那一路枚举不到设备；没有的话
-//! 保持原样，OpenGL 仍是退路。这个变量只对本进程有意义，起子进程时用 `command` 把它去掉。
+//! 保持原样，OpenGL 仍是退路。这个变量只对本进程有意义，起子进程时统一走 `spawn::command`，它会把
+//! 这个值从子进程的环境里摘掉。
 
 use crate::config::Config;
+use crate::spawn::{EGL_VENDORS_VAR, NO_EGL_VENDORS};
 use std::path::PathBuf;
-
-/// glvnd 找 EGL 厂商库用的清单变量；指向一个不存在的文件就等于一个厂商库都不加载。
-const EGL_VENDORS_VAR: &str = "__EGL_VENDOR_LIBRARY_FILENAMES";
-const NO_EGL_VENDORS: &str = "/dev/null/typemark-no-egl-vendors.json";
 
 /// 在 gpui 初始化图形栈之前调用；此时进程还是单线程，env::set_var 安全。
 pub fn prefer_icds(config: &Config) {
@@ -90,21 +88,6 @@ fn has_hardware_vulkan_adapter() -> bool {
     });
     let adapters = gpui::block_on(instance.enumerate_adapters(wgpu::Backends::VULKAN));
     adapters.iter().any(|adapter| adapter.get_info().device_type != wgpu::DeviceType::Cpu)
-}
-
-/// 起子进程用的 Command："跳过 OpenGL"那个变量只对本进程有意义，不带给浏览器、对话框程序
-/// （它们的 GL 初始化会因此失败）。只摘掉本进程写的那一个值，用户自己设的原样保留。
-pub fn command(program: &str) -> std::process::Command {
-    let mut command = std::process::Command::new(program);
-    if skips_gl(std::env::var_os(EGL_VENDORS_VAR).as_deref()) {
-        command.env_remove(EGL_VENDORS_VAR);
-    }
-    command
-}
-
-/// 这个取值是不是 `prepare_graphics` 写进去的"一个 EGL 厂商库都不加载"。
-fn skips_gl(value: Option<&std::ffi::OsStr>) -> bool {
-    value == Some(std::ffi::OsStr::new(NO_EGL_VENDORS))
 }
 
 /// 从一个清单目录里去掉 nvidia，其余清单的路径写进给定的环境变量（冒号分隔）。返回是否改写了。
@@ -257,25 +240,29 @@ mod tests {
     }
 
     #[test]
-    fn child_commands_drop_only_our_egl_vendor_override() {
-        assert!(skips_gl(Some(std::ffi::OsStr::new(NO_EGL_VENDORS))), "本进程写的那一个值要摘掉");
-        assert!(!skips_gl(None), "没设就不用管");
-        let user_value = std::ffi::OsStr::new("/usr/share/glvnd/egl_vendor.d/50_mesa.json");
-        assert!(!skips_gl(Some(user_value)), "用户自己设的值留给子进程");
-        let untouched: Vec<_> = command("true")
-            .get_envs()
-            .filter(|(_, value)| value.is_none())
-            .map(|(key, _)| key.to_string_lossy().into_owned())
-            .collect();
-        assert!(!untouched.iter().any(|key| key == EGL_VENDORS_VAR), "没改写过就不动子进程的环境");
-    }
-
-    #[test]
     fn list_untouched_without_nvidia_or_without_alternative() {
         let mesa_only = vendors(&[("/b/50_mesa.json", Vendor::Other)]);
         assert_eq!(without_nvidia(&mesa_only), None);
         let nvidia_only = vendors(&[("/a/10_nvidia.json", Vendor::Nvidia)]);
         assert_eq!(without_nvidia(&nvidia_only), None);
         assert_eq!(without_nvidia(&[]), None);
+    }
+
+    /// 平台限定的依赖表只能放它自己那几项：表头插在 [dependencies] 中间的话，后面的跨平台依赖
+    /// 会跟着变成只在这个平台上生效（Windows 交叉编译因此失败过）。这里按文本读清单。
+    #[test]
+    fn platform_specific_tables_hold_only_the_vulkan_probe() {
+        let manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")).unwrap();
+        let mut table = String::new();
+        let mut platform_only = Vec::new();
+        for line in manifest.lines() {
+            let line = line.trim();
+            if line.starts_with('[') {
+                table = line.to_string();
+            } else if table.starts_with("[target.") && !line.is_empty() && !line.starts_with('#') {
+                platform_only.push(line.split('=').next().unwrap_or_default().trim().to_string());
+            }
+        }
+        assert_eq!(platform_only, ["gpui_renderer_wgpu"]);
     }
 }

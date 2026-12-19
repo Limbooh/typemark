@@ -15,6 +15,7 @@ pub mod markdown;
 pub mod mermaid;
 pub mod metrics;
 pub mod render;
+pub mod spawn;
 pub mod table;
 pub mod theme;
 #[cfg(target_os = "linux")]

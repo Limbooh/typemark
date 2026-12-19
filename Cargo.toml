@@ -41,11 +41,6 @@ latex2mathml = "0.2.3"
 # 读 latex2mathml 给出的 MathML(把公式转成可复制的线性文本)
 roxmltree = "0.21"
 
-# Linux：起窗口前先问 wgpu 有没有可用的 Vulkan 显卡，有的话就不再初始化 OpenGL 那一路驱动；
-# 用的是渲染框架自带的那份 wgpu（版本随 gpui），不另外引入
-[target.'cfg(target_os = "linux")'.dependencies]
-gpui_renderer_wgpu = "0.3.0"
-
 # ---- 导入导出（HTML / PDF / Word）----
 # PDF 导出：把 Markdown 转成 Typst 文档后排版，公式沿用 mitex 那一套
 typst-pdf = "0.15.1"
@@ -59,6 +54,13 @@ miniz_oxide = "0.8"
 crc32fast = "1"
 # 导入 HTML 时按 <meta charset> 解码（中文网页常见 GBK）
 encoding_rs = "0.8"
+
+# Linux：起窗口前先问 wgpu 有没有可用的 Vulkan 显卡，有的话就不再初始化 OpenGL 那一路驱动；
+# 用的是渲染框架自带的那份 wgpu（版本随 gpui），不另外引入。
+# 平台限定的依赖表要放在整张 [dependencies] 的后面，否则它后面的依赖也跟着只在这个平台上生效
+[target.'cfg(target_os = "linux")'.dependencies]
+gpui_renderer_wgpu = "0.3.0"
+
 # blade（gpui 的渲染后端）会把 codespan-reporting 的 termcolor 特性 workspace 级统一打开，
 # 体积优先：按体积优化、去符号，fat LTO 把跨 crate 的死代码清干净，二进制比默认设置小四成多。
 # 想要速度优先就把 opt-level 改成 "s" 或 3（热路径快约一成，二进制大 5 MB 左右）。
