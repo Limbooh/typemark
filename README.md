@@ -12,11 +12,11 @@ built with Zed's [GPUI](https://gpui.rs) framework.*
 
 **[English](README.en.md)**
 
-### 下载 v0.1.5
+### 下载 v0.1.6
 
-**[Linux 安装程序（.run）](https://gitee.com/limbooh/typemark/releases/download/v0.1.5/typemark-v0.1.5-linux-x64-setup.run)**
-· [Linux 免安装（.tar.gz）](https://gitee.com/limbooh/typemark/releases/download/v0.1.5/typemark-v0.1.5-linux-x64.tar.gz)
-· **[Windows 安装程序（.exe）](https://gitee.com/limbooh/typemark/releases/download/v0.1.5/typemark-v0.1.5-windows-x64-setup.exe)**
+**[Linux 安装程序（.run）](https://gitee.com/limbooh/typemark/releases/download/v0.1.6/typemark-v0.1.6-linux-x64-setup.run)**
+· [Linux 免安装（.tar.gz）](https://gitee.com/limbooh/typemark/releases/download/v0.1.6/typemark-v0.1.6-linux-x64.tar.gz)
+· **[Windows 安装程序（.exe）](https://gitee.com/limbooh/typemark/releases/download/v0.1.6/typemark-v0.1.6-windows-x64-setup.exe)**
 · [全部版本](https://gitee.com/limbooh/typemark/releases)
 
 </div>
@@ -138,8 +138,8 @@ Typora 闭源、付费；typmark 是 MIT 协议的开源软件，免费使用，
 
 - **Live Preview 原地编辑**：默认是只读的预览模式；Ctrl+E 或右上角的状态图标
   （眼睛 = 预览、铅笔 = 编辑，点一下换到另一边）后，光标所在的块按
-  Markdown 源码形态显示（语法符号淡显、行内样式保留、代码块与阅读态一样按词法上色，
-  排版规格不变），其余块照常渲染；光标移走，该块立刻回到渲染效果；
+  Markdown 源码形态显示（语法符号淡显、行内样式保留，公式显示为 LaTeX 源码，代码块与阅读态一样
+  按词法上色，排版规格不变），其余块照常渲染；光标移走，该块立刻回到渲染效果；
 - **按块结构工作的按键**：段落/标题回车另起一块；列表、引用回车自动续写标记
   （`3. `、`- `、`> `、`- [ ] `），空项再按回车退出列表；敲出 ``` 或 ~~~ 自动补上
   闭合围栏（后面的内容不会被吞进代码块，退格时成对删除）；代码块里回车只换行；
@@ -186,7 +186,7 @@ Typora 闭源、付费；typmark 是 MIT 协议的开源软件，免费使用，
 ## 性能对比：typemark 与 Typora
 
 同一台机器、同一份文档、各自的默认设置和默认窗口大小；Typora 于 2026-12-19、typmark 于 2026-12-20
-实测：Arch Linux（内核 7.3.6）、KDE Plasma 6.8 Wayland、i5-13420H / 32GB / Intel 核显，typmark 0.1.5
+实测：Arch Linux（内核 7.3.6）、KDE Plasma 6.8 Wayland、i5-13420H / 32GB / Intel 核显，typmark 0.1.6
 对 Typora 1.14.9（Electron 42）。
 
 | 指标 | typmark | Typora |
@@ -218,7 +218,7 @@ Typora 闭源、付费；typmark 是 MIT 协议的开源软件，免费使用，
 - **口径**：数据只代表这一台机器和这两个版本。Typora 的功能面宽得多（插件、导出、多标签
   等），这里比的只是"打开并阅读一份 Markdown 文档"。
 - **复现**：测量脚本、样例文档与完整步骤在 [benchmarks/](benchmarks/)，一条命令即可复核。
-- **和 0.1.1 比**：0.1.1 的 typmark 是 42 MB、PSS 约 83 MB。0.1.5 加进了公式排版（typst + mitex）、
+- **和 0.1.1 比**：0.1.1 的 typmark 是 42 MB、PSS 约 83 MB。0.1.2 之后加进了公式排版（typst + mitex）、
   设置页和导入导出，默认优化设置下二进制是 96 MB（去符号后 79 MB）；发布配置改成按体积优化
   （`opt-level = "z"`、fat LTO、去符号）之后是 55 MB，代价是启动慢了几十毫秒（见"构建细节"）。
   内存中途走过一段弯路，分两步降了回来：
@@ -239,9 +239,9 @@ Typora 闭源、付费；typmark 是 MIT 协议的开源软件，免费使用，
 从 [Releases](https://gitee.com/limbooh/typemark/releases) 下载 `typemark-v<版本>-linux-x64-setup.run`：
 
 ```bash
-chmod +x typemark-v0.1.5-linux-x64-setup.run
-./typemark-v0.1.5-linux-x64-setup.run          # 装到 ~/.local，不需要 root
-sudo ./typemark-v0.1.5-linux-x64-setup.run     # 或装到 /usr/local，所有用户可用
+chmod +x typemark-v0.1.6-linux-x64-setup.run
+./typemark-v0.1.6-linux-x64-setup.run          # 装到 ~/.local，不需要 root
+sudo ./typemark-v0.1.6-linux-x64-setup.run     # 或装到 /usr/local，所有用户可用
 ```
 
 安装程序会做这些事：把 `typemark` 放进 PATH（`~/.local/bin` 或 `/usr/local/bin`）；安装桌面入口
@@ -256,8 +256,9 @@ sudo ./typemark-v0.1.5-linux-x64-setup.run     # 或装到 /usr/local，所有�
   会话，Vulkan 驱动（没有独显时装 `mesa-vulkan-drivers` 走软件渲染即可），fontconfig 字体
 - 免安装：下载 `typemark-v<版本>-linux-x64.tar.gz`，解压后直接 `./typemark 文档.md`
 
-安装程序和二进制自检在 0.1.2 时已在 Arch、Ubuntu 22.04、AlmaLinux 9 上实测（0.1.5 的包还没有
-在这些系统上重跑）；图形界面目前只在 Arch（KDE Wayland）上实测。
+安装程序和二进制自检在 0.1.6 上已在 Arch、Ubuntu 20.04（glibc 2.31）、Ubuntu 22.04、AlmaLinux 9 上
+实测（Ubuntu / AlmaLinux 是在临时搭的根文件系统里只跑安装程序和自检，没有图形界面）；图形界面目前
+只在 Arch（KDE Wayland）上实测。
 
 ### Windows
 
@@ -305,7 +306,7 @@ typemark --selfcheck # 不开窗的纯逻辑自检（解析 + 元素树构建）
 ```
 
 - 默认是**预览模式**（只读）：拖选、点链接、目录定位，状态栏显示"预览模式"；
-- 顶栏右侧"预览｜编辑"开关、视图菜单或 `Ctrl+E` 切到**编辑模式**：点一下正文落下
+- 右上角的状态图标（眼睛 / 铅笔）、视图菜单或 `Ctrl+E` 切到**编辑模式**：点一下正文落下
   光标，光标所在块显示源码、其余保持渲染；没落光标时打字不生效，先点一下正文；
 - 表格在编辑模式下不整块变源码，只动光标所在格；一行里比表头少写的格子点进去直接
   打字即可补齐；
@@ -386,10 +387,10 @@ fence_autoclose = true
 caret_blink = true
 # 公式显示成 "typeset" 排版效果（默认），还是 "linear" 线性文本。
 math_display = "typeset"
-# 在设置页"快捷键"里改过的快捷键：动作标识 → 按键（写法同默认值，如 "ctrl-y"）；空串表示解除绑定。
+# 在设置页"快捷键"里改过的快捷键：动作标识 → 按键（写法同默认值，如 "ctrl-t"）；空串表示解除绑定。
 # 没改过的不写，仍用默认；设置页里改过会自动写回这里。
 [keybindings]
-toggle_theme = "ctrl-y"
+toggle_theme = "ctrl-alt-t"
 ```
 
 图片解析顺序：`文档同目录 → attachments 配置的目录（依次）→ 占位框`。
@@ -487,6 +488,7 @@ GPUI 不内置文本输入控件，typemark 自己实现了光标、选区、增
 - 正文里的图片独占一行，不与文字混排；动图只显示第一帧；网络图片不下载，显示说明框；
   代码块语法高亮只覆盖常用语言（SQL / Rust / C / Python / JS / JSON / Bash / TOML），
   其余语言单色显示；
+- 深色主题下 Mermaid 图仍是浅色底（图按固定的配色渲染，不随主题变色）；
 - 文件对话框走系统原生接口：Windows 是系统对话框，Linux 需要 xdg-desktop-portal（主流桌面都带），
   没有时退回 kdialog 或 zenity；两者都没有的话"打开…"没有反应；
 - 导入只取内容和结构，不带版式：Word 里不靠样式做的格式（手工改字号当标题、空行排版）认不出来，

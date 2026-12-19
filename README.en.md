@@ -12,11 +12,11 @@ built with Zed's [GPUI](https://gpui.rs) framework.*
 
 **[简体中文](README.md)**
 
-### Download v0.1.5
+### Download v0.1.6
 
-**[Linux installer (.run)](https://gitee.com/limbooh/typemark/releases/download/v0.1.5/typemark-v0.1.5-linux-x64-setup.run)**
-· [Linux portable (.tar.gz)](https://gitee.com/limbooh/typemark/releases/download/v0.1.5/typemark-v0.1.5-linux-x64.tar.gz)
-· **[Windows installer (.exe)](https://gitee.com/limbooh/typemark/releases/download/v0.1.5/typemark-v0.1.5-windows-x64-setup.exe)**
+**[Linux installer (.run)](https://gitee.com/limbooh/typemark/releases/download/v0.1.6/typemark-v0.1.6-linux-x64-setup.run)**
+· [Linux portable (.tar.gz)](https://gitee.com/limbooh/typemark/releases/download/v0.1.6/typemark-v0.1.6-linux-x64.tar.gz)
+· **[Windows installer (.exe)](https://gitee.com/limbooh/typemark/releases/download/v0.1.6/typemark-v0.1.6-windows-x64-setup.exe)**
 · [All releases](https://gitee.com/limbooh/typemark/releases)
 
 </div>
@@ -172,8 +172,8 @@ still experimental.
 - **Live Preview in-place editing**: read-only preview by default. Press Ctrl+E or
   click the status icon in the top-right corner (eye = preview, pencil = edit — one
   click switches to the other), and the block under the caret is
-  shown as Markdown source (syntax characters dimmed, inline styles kept, code blocks
-  lexically highlighted just like in reading mode) while every other block stays
+  shown as Markdown source (syntax characters dimmed, inline styles kept, formulas as their
+  LaTeX source, code blocks lexically highlighted just like in reading mode) while every other block stays
   rendered; move the caret away and the block snaps back to its rendered form;
 - **Block-aware keys**: Enter in a paragraph or heading starts a new block; lists and
   quotes continue their markers (`3. `, `- `, `> `, `- [ ] `), and Enter on an empty
@@ -237,7 +237,7 @@ still experimental.
 
 Same machine, same documents, default settings and default window size for both; Typora was
 measured on 2026-12-19 and typmark on 2026-12-20: Arch Linux (kernel 7.3.6), KDE Plasma 6.8 on
-Wayland, i5-13420H / 32 GB / Intel integrated graphics, typmark 0.1.5 vs Typora 1.14.9 (Electron 42).
+Wayland, i5-13420H / 32 GB / Intel integrated graphics, typmark 0.1.6 vs Typora 1.14.9 (Electron 42).
 
 | Metric | typmark | Typora |
 | --- | --- | --- |
@@ -276,7 +276,7 @@ Wayland, i5-13420H / 32 GB / Intel integrated graphics, typmark 0.1.5 vs Typora 
   document".
 - **Reproduce**: the scripts, sample documents and full instructions live in
   [benchmarks/](benchmarks/); one command re-runs the whole comparison.
-- **Compared with 0.1.1**: typmark 0.1.1 was 42 MB with about 83 MB of PSS. 0.1.5 adds math
+- **Compared with 0.1.1**: typmark 0.1.1 was 42 MB with about 83 MB of PSS. The releases since 0.1.2 add math
   typesetting (typst + mitex), the settings page and import/export; with default optimisation
   settings the binary is 96 MB (79 MB after `strip`). With the release profile switched to
   size optimisation (`opt-level = "z"`, fat LTO, stripped) it is 55 MB, at the cost of a few
@@ -287,7 +287,7 @@ Wayland, i5-13420H / 32 GB / Intel integrated graphics, typmark 0.1.5 vs Typora 
     the spare capacity its vectors grew during parsing. EGL is now skipped together with Vulkan
     when no NVIDIA device is usable, the parser's scratch memory is returned to the system once
     a document is loaded, and the model is tightened to its real length — about 25 MB less than
-    the previous 0.1.5 development build when both are measured back to back;
+    before these fixes when both are measured back to back;
   - when gpui opens a window it enumerates both the Vulkan and the OpenGL backends before
     picking one; the OpenGL pass makes glvnd load Mesa's gallium and LLVM in full, over 30 MB
     resident, while Vulkan is what actually draws. That pass is now skipped whenever a hardware
@@ -304,9 +304,9 @@ Download `typemark-v<version>-linux-x64-setup.run` from
 [Releases](https://gitee.com/limbooh/typemark/releases):
 
 ```bash
-chmod +x typemark-v0.1.5-linux-x64-setup.run
-./typemark-v0.1.5-linux-x64-setup.run          # install to ~/.local, no root needed
-sudo ./typemark-v0.1.5-linux-x64-setup.run     # or to /usr/local, for all users
+chmod +x typemark-v0.1.6-linux-x64-setup.run
+./typemark-v0.1.6-linux-x64-setup.run          # install to ~/.local, no root needed
+sudo ./typemark-v0.1.6-linux-x64-setup.run     # or to /usr/local, for all users
 ```
 
 The installer puts `typemark` on your PATH (`~/.local/bin` or `/usr/local/bin`),
@@ -328,9 +328,9 @@ desktop caches.
 - Portable: download `typemark-v<version>-linux-x64.tar.gz`, unpack it and run
   `./typemark document.md`
 
-The installer and the binary's self-check were tested on Arch, Ubuntu 22.04 and AlmaLinux 9
-for 0.1.2 (the 0.1.5 packages have not been re-run on those systems yet); the GUI has so far
-only been tested on Arch (KDE Wayland).
+For 0.1.6 the installer and the binary's self-check were run on Arch, Ubuntu 20.04 (glibc 2.31),
+Ubuntu 22.04 and AlmaLinux 9 (on Ubuntu and AlmaLinux only that much, in throwaway root
+filesystems without a GUI session); the GUI has so far only been tested on Arch (KDE Wayland).
 
 ### Windows
 
@@ -385,7 +385,7 @@ typemark --selfcheck # headless logic self-check (parsing + element tree)
 
 - The default is **preview mode** (read-only): select, click links, navigate with the
   outline; the status bar shows "预览模式";
-- Switch to **edit mode** with the "预览｜编辑" switch at the top right, the View menu
+- Switch to **edit mode** with the status icon in the top-right corner (eye = preview, pencil = edit), the View menu
   or `Ctrl+E`: click into the text to place the caret; the block under the caret shows
   its source while everything else stays rendered. Typing does nothing until the caret
   is placed, so click into the text first;
@@ -485,10 +485,10 @@ fence_autoclose = true
 caret_blink = true
 # Show formulas "typeset" (default) or as "linear" text.
 math_display = "typeset"
-# Shortcuts changed in the settings page: action id → key (written like the defaults, e.g. "ctrl-y");
+# Shortcuts changed in the settings page: action id → key (written like the defaults, e.g. "ctrl-t");
 # an empty string unbinds. Unchanged shortcuts are not written and keep their defaults.
 [keybindings]
-toggle_theme = "ctrl-y"
+toggle_theme = "ctrl-alt-t"
 ```
 
 Image lookup order: `document directory → the configured attachment directories (in order) → placeholder`.
@@ -607,6 +607,8 @@ support, …) are listed under [Known limitations](#known-limitations).
   their first frame; remote images are not downloaded and show a notice; code-block
   syntax highlighting covers common languages (SQL / Rust / C / Python / JS / JSON /
   Bash / TOML) and other languages render in a single colour;
+- Mermaid diagrams keep their light background in the dark theme (they are rendered with
+  a fixed palette and are not recoloured);
 - File dialogs use the platform's native dialogs: the system dialog on Windows, and
   xdg-desktop-portal on Linux (every mainstream desktop ships it), falling back to
   `kdialog` or `zenity`; with none of them, "Open…" does nothing;
