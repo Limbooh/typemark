@@ -299,9 +299,9 @@ typemark --selfcheck # headless logic self-check (parsing + element tree)
 - `Ctrl+S` writes back to the file and `Ctrl+Shift+S` saves elsewhere (a document that
   has no file yet asks where to save on the first save); on exit (`Ctrl+Q`, the menu, the
   window close button) unsaved changes are confirmed first.
-- The menu bar's "关于" (About) opens a dialog with the app icon, name and version, a
-  short introduction, runtime, license and project homepage; close it with `Esc`, a
-  click on the dimmed background or the "确定" button.
+- "关于 typemark" (About) at the bottom of the File menu opens a dialog with the app
+  icon, name and version, a short introduction, runtime, license and project homepage;
+  close it with `Esc`, a click on the dimmed background or the "确定" button.
 - Pasting images: in preview mode the image is appended at the end and scrolled into
   view, in edit mode it goes after the block holding the caret; one undo reverts it.
   Screenshots are stored as `image-YYYYMMDD-HHMMSS.ext`, copied or dropped files keep
@@ -310,11 +310,21 @@ typemark --selfcheck # headless logic self-check (parsing + element tree)
   formula. In preview mode click a formula to select it as a whole, `Ctrl+C` copies it as
   linear text, the context menu's "复制 LaTeX" copies the source and "复制为 Word 公式" copies it
   as a Word equation; in edit mode the block under the caret shows the formula source.
-- Import and export live in the File menu: exports go where you save them; an imported HTML / Word /
-  PDF file becomes a Markdown file next to the source (with "（导入）" added if the name is taken)
-  and is opened. On Linux "copy as Word formula" needs `wl-copy` (Wayland) or `xclip` (X11).
+- Import and export live in the "导入…" / "导出…" submenus of the File menu (hover to open):
+  exports go where you save them; an imported HTML / Word / PDF file becomes a Markdown file next to
+  the source (with "（导入）" added if the name is taken) and is opened. On Linux "copy as Word
+  formula" needs `wl-copy` (Wayland) or `xclip` (X11).
 
 ### Shortcuts
+
+The menu bar is File / Edit / View, in that order. These are the default keys; every one of
+them can be changed in **Settings → 快捷键 (Shortcuts)** (search by action name or by key):
+click the key chip on the right, press the new combination and it is recorded, applied at
+once and written to the config file. `Esc` cancels, `Backspace` clears the binding, keys that
+collide with another action are outlined in orange, and a changed row can be reset on its
+own or the whole page with the ↺ button next to the title. Without `Ctrl` / `Alt` / `Win`,
+only function keys (`F3` and the like) can be bound — anything else would get in the way of
+typing.
 
 | Shortcut                     | Action                              |
 | ---------------------------- | ----------------------------------- |
@@ -330,6 +340,7 @@ typemark --selfcheck # headless logic self-check (parsing + element tree)
 | `Ctrl+T`                     | Toggle light / dark theme           |
 | `Ctrl+B`                     | Show / hide the outline sidebar     |
 | `Ctrl+F`                     | Find in document (the selection becomes the search term) |
+| `Tab` / `Shift+Tab`          | Edit mode: indent / outdent (next / previous cell inside a table) |
 | `F3` / `Shift+F3`            | Next / previous match (also while the find bar is closed) |
 | `Ctrl+,`                     | Settings page (searchable)          |
 | `Esc`                        | Cancel quit prompt / close About dialog / close settings / close find bar / clear selection / close menu |
@@ -373,6 +384,10 @@ fence_autoclose = true
 caret_blink = true
 # Show formulas "typeset" (default) or as "linear" text.
 math_display = "typeset"
+# Shortcuts changed in the settings page: action id → key (written like the defaults, e.g. "ctrl-y");
+# an empty string unbinds. Unchanged shortcuts are not written and keep their defaults.
+[keybindings]
+toggle_theme = "ctrl-y"
 ```
 
 Image lookup order: `document directory → the configured attachment directories (in order) → placeholder`.
@@ -460,6 +475,9 @@ Checkboxes mark what the current version already supports.
 - [x] **Settings page** (Zed-style, searchable): theme, default mode, default zoom, fence
   auto-close, caret blink and the default attachments directory changed in the UI and saved
   to the config file;
+- [x] **Customizable shortcuts**: every shortcut (including actions without a default key)
+  can be recorded to your own combination in the settings page, with collision hints and a
+  per-row or whole-page reset;
 - [ ] **Language option in settings** (together with internationalization);
 - [x] **Syntax highlighting in code blocks** (SQL, Rust, C, Python, JavaScript, JSON, Bash,
   TOML and other common languages; identical in reading and editing modes);

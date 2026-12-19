@@ -12,8 +12,10 @@
 //! - `zoom`：默认缩放，0.7–2.0；
 //! - `fence_autoclose`：敲 ``` 时自动补上闭合围栏；
 //! - `caret_blink`：编辑时光标闪烁；
-//! - `math_display`：公式显示成 `"typeset"` 排版效果，还是 `"linear"` 线性文本。
+//! - `math_display`：公式显示成 `"typeset"` 排版效果，还是 `"linear"` 线性文本；
+//! - `keybindings`：在设置页改过的快捷键（动作标识 → 按键，空串表示解除绑定），没写的用默认。
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -55,6 +57,10 @@ pub struct Config {
     /// 公式怎么显示：`"typeset"` 排版效果（默认），`"linear"` 线性文本。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub math_display: Option<String>,
+    /// 在设置页改过的快捷键：动作标识 → 按键（写法同默认值，如 `"ctrl-shift-t"`）；空串表示解除绑定。
+    /// 不认识的动作标识原样留着，只是不生效。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub keybindings: BTreeMap<String, String>,
 }
 
 impl Default for Config {
@@ -69,6 +75,7 @@ impl Default for Config {
             fence_autoclose: true,
             caret_blink: true,
             math_display: None,
+            keybindings: BTreeMap::new(),
         }
     }
 }
@@ -160,7 +167,8 @@ pub fn default_config_toml() -> String {
          # theme / default_mode：\"light\" 或 \"dark\" / \"preview\" 或 \"edit\"\n\
          # zoom：默认缩放 0.7–2.0\n\
          # fence_autoclose / caret_blink：围栏自动闭合、光标闪烁，默认 true\n\
-         # math_display：公式显示成 \"typeset\" 排版效果，还是 \"linear\" 线性文本\n"
+         # math_display：公式显示成 \"typeset\" 排版效果，还是 \"linear\" 线性文本\n\
+         # keybindings：在设置页\"快捷键\"里改过的才写在这里，例如 keybindings.toggle_theme = \"ctrl-y\"\n"
     )
 }
 
@@ -254,6 +262,19 @@ mod tests {
         let text = toml::to_string(&config).unwrap();
         assert!(text.contains("attachments_dir = \"images\""));
         assert!(!text.contains("vulkan_icd"), "没设的可选项不写进文件");
+    }
+
+    #[test]
+    fn keybindings_table_round_trips_and_old_files_still_parse() {
+        let old: Config = toml::from_str("attachments = [\"assets\"]\n").unwrap();
+        assert!(old.keybindings.is_empty(), "老配置没有这一项时按空表");
+        let config = toml::from_str::<Config>("[keybindings]\ntoggle_theme = \"ctrl-y\"\nquit = \"\"\n").unwrap();
+        assert_eq!(config.keybindings.get("toggle_theme").map(String::as_str), Some("ctrl-y"));
+        assert_eq!(config.keybindings.get("quit").map(String::as_str), Some(""), "空串表示解除绑定");
+        let text = toml::to_string_pretty(&config).unwrap();
+        assert!(text.contains("[keybindings]"), "改过的快捷键要写回文件:\n{text}");
+        let empty = toml::to_string_pretty(&Config::default()).unwrap();
+        assert!(!empty.contains("keybindings"), "没改过就不写这一节");
     }
 
     #[test]

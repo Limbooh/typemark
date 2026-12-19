@@ -55,15 +55,16 @@ use typemark::theme::{
 
 mod find;
 mod io;
+mod keybind;
 mod paste;
 mod settings;
 
 use gpui::{
     actions, anchored, canvas, deferred, div, font, list, point, prelude::*, px, relative, size, Anchor, App,
-    Application, AsyncApp, Bounds, ClipboardItem, Context, DispatchPhase, ElementInputHandler,
-    FocusHandle, HitboxBehavior, EntityInputHandler, KeyBinding, KeyDownEvent, ListAlignment, ListOffset,
-    ListState, MouseDownEvent, MouseMoveEvent, MouseUpEvent, MouseButton, Pixels, Point, SharedString,
-    TitlebarOptions, Window, WindowBounds, WindowOptions, UTF16Selection, img,
+    AsyncApp, Bounds, ClipboardItem, Context, DispatchPhase, ElementInputHandler,
+    FocusHandle, HitboxBehavior, EntityInputHandler, KeyDownEvent, ListAlignment, ListOffset, ListState, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, MouseButton, Pixels, Point, SharedString, Size, TitlebarOptions, Window, WindowBounds,
+    WindowOptions, UTF16Selection, img,
 };
 
 use gpui_component::link::Link as UrlLink;
@@ -112,10 +113,11 @@ impl Render for TipView {
 }
 
 /// 挂在元素上的 tooltip:悬停短暂延迟后按主题配色显示 `text`。
-fn tip(text: &'static str, theme: Theme) -> impl Fn(&mut Window, &mut App) -> gpui::AnyView {
+fn tip(text: impl Into<SharedString>, theme: Theme) -> impl Fn(&mut Window, &mut App) -> gpui::AnyView {
+    let text: SharedString = text.into();
     move |_window, cx| {
         let theme = theme.clone();
-        cx.new(|_| TipView { text: text.into(), theme }).into()
+        cx.new(|_| TipView { text: text.clone(), theme }).into()
     }
 }
 
@@ -182,44 +184,10 @@ actions!(
     ]
 );
 
-/// 全部快捷键。窗口打开前和测试里各绑一次。
+/// 按默认快捷键绑定(测试用);正式启动走 `keybind::apply`,带上配置里的改动。
+#[cfg(test)]
 fn bind_keys(cx: &mut App) {
-    cx.bind_keys([
-        KeyBinding::new("tab", InsertTab, Some("TypemarkEditor")),
-        KeyBinding::new("shift-tab", InsertTab, Some("TypemarkEditor")),
-        KeyBinding::new("ctrl-o", OpenFile, None),
-        KeyBinding::new("ctrl-q", Quit, None),
-        KeyBinding::new("cmd-q", Quit, None),
-        KeyBinding::new("ctrl-=", ZoomIn, None),
-        KeyBinding::new("ctrl-+", ZoomIn, None),
-        KeyBinding::new("ctrl--", ZoomOut, None),
-        KeyBinding::new("ctrl-0", ZoomReset, None),
-        KeyBinding::new("ctrl-1", Heading1, None),
-        KeyBinding::new("ctrl-2", Heading2, None),
-        KeyBinding::new("ctrl-3", Heading3, None),
-        KeyBinding::new("ctrl-4", Heading4, None),
-        KeyBinding::new("ctrl-5", Heading5, None),
-        KeyBinding::new("ctrl-6", Heading6, None),
-        KeyBinding::new("ctrl-,", Settings, None),
-        KeyBinding::new("ctrl-f", Find, None),
-        KeyBinding::new("f3", FindNext, None),
-        KeyBinding::new("shift-f3", FindPrev, None),
-        KeyBinding::new("ctrl-t", ToggleTheme, None),
-        KeyBinding::new("ctrl-b", ToggleSidebar, None),
-        KeyBinding::new("ctrl-c", CopySelection, None),
-        KeyBinding::new("ctrl-shift-c", CopyAllText, None),
-        KeyBinding::new("ctrl-alt-c", CopyMarkdown, None),
-        KeyBinding::new("escape", ClearSelection, None),
-        KeyBinding::new("ctrl-e", ToggleEditing, None),
-        KeyBinding::new("ctrl-s", SaveFile, None),
-        KeyBinding::new("ctrl-shift-s", SaveFileAs, None),
-        KeyBinding::new("ctrl-z", Undo, None),
-        KeyBinding::new("ctrl-shift-z", Redo, None),
-        KeyBinding::new("ctrl-y", Redo, None),
-        KeyBinding::new("ctrl-x", Cut, None),
-        KeyBinding::new("ctrl-v", Paste, None),
-        KeyBinding::new("ctrl-a", SelectAll, None),
-    ]);
+    keybind::apply(cx, &keybind::Overrides::new());
 }
 
 /// 本地文件系统 SVG 资源源:gpui 的 svg 元素按路径加载内容。
@@ -337,7 +305,7 @@ fn main() {
         );
         sync_component_theme(&theme, cx);
 
-        bind_keys(cx);
+        keybind::apply(cx, &config.keybindings);
         let bounds = Bounds::centered(None, size(px(1180.), px(780.)), cx);
     cx.open_window(
         WindowOptions {
@@ -363,6 +331,7 @@ fn main() {
             let viewer = cx.new(|cx| {
                 Viewer::new(source, label, title_name, theme, base_dir, attachments.clone(), config, file_path, cx)
             });
+            keybind::install_recorder(cx, &viewer);
             // Wayland 后端开窗时不应用初始标题，打开后立刻补一次（之后标题变了才再设）；
             // app_id 与 .desktop 的 StartupWMClass 保持一致，KDE 才能把窗口归组到启动器；
             // 焦点放到根节点，快捷键动作（on_action）才能被接收；关闭按钮先确认
@@ -430,6 +399,11 @@ enum MenuKind {
     /// 右键弹出的插入菜单（在光标位置弹开）。
     Context,
 }
+
+/// 文件菜单里"导入""导出"两个二级菜单父项和"关于"的元素编号。
+const MENU_IMPORT: usize = 60;
+const MENU_EXPORT: usize = 61;
+const MENU_ABOUT: usize = 70;
 
 /// 开发自检:调试构建下设 `TYPEMARK_DEBUG_ACTION=open|save-as|settings|find|paste`,启动一秒半后自动派发一次
 /// 该动作,用来手工检查原生文件对话框、设置页、查找栏和粘贴(`paste` 读的是系统剪贴板;
@@ -559,6 +533,13 @@ struct Viewer {
     open_menu: Option<MenuKind>,
     /// 打开中的菜单弹窗位置:判断"点击是否落在菜单外"。
     menu_bounds: Rc<Cell<Option<Bounds<gpui::Pixels>>>>,
+    /// 文件菜单里展开着的二级菜单(父项的编号);主菜单一关它也关。
+    submenu_open: Option<usize>,
+    /// 二级菜单弹层和它各个父项的位置:弹层记给"点外面关菜单"用,父项位置用来决定弹层画在哪。
+    submenu_bounds: Rc<Cell<Option<Bounds<gpui::Pixels>>>>,
+    submenu_anchors: Rc<RefCell<std::collections::BTreeMap<usize, Bounds<gpui::Pixels>>>>,
+    /// 窗口内容区的大小(二级菜单贴边时要往回翻)。
+    window_size: Size<Pixels>,
     /// 右键菜单的弹出位置（窗口坐标）。
     context_menu_point: Option<Point<Pixels>>,
     /// 点击放大的弹框内容（预览模式点图片 / Mermaid 图）；None = 关闭。
@@ -689,6 +670,10 @@ struct Viewer {
     quit_prompt: bool,
     /// "关于"对话框开着:盖住正文,Esc、点遮罩或"确定"关闭。
     about_open: bool,
+    /// 设置页里正在录制哪条快捷键;录制期间按键先被拦截,不触发任何动作。
+    recording_key: Option<&'static str>,
+    /// 录制中被拒绝的按键的原因,显示在那一条快捷键旁边。
+    key_hint: Option<String>,
     /// "保存并退出"要等另存为对话框回来:保存成功才退,取消或失败就留在确认层里。
     quit_after_save: bool,
 }
@@ -747,6 +732,10 @@ impl Viewer {
             last_click: Rc::new(RefCell::new(None)),
             open_menu: None,
             menu_bounds: Rc::new(Cell::new(None)),
+            submenu_open: None,
+            submenu_bounds: Rc::new(Cell::new(None)),
+            submenu_anchors: Rc::new(RefCell::new(std::collections::BTreeMap::new())),
+            window_size: size(px(1180.), px(780.)),
             context_menu_point: None,
             zoom: None,
             zoom_queue: Rc::new(RefCell::new(Vec::new())),
@@ -813,6 +802,8 @@ impl Viewer {
             quit_prompt: false,
             quit_after_save: false,
             about_open: false,
+            recording_key: None,
+            key_hint: None,
         };
         viewer.load_source(source, cx);
         viewer
@@ -2601,6 +2592,7 @@ impl Viewer {
     fn zoom_overlay(&mut self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         let state = self.zoom.clone()?;
         let mono = self.theme.mono_font.clone();
+        let close_key = keybind::text("clear_selection", &self.config.keybindings);
         let (bitmap, notice): (Option<Arc<gpui::RenderImage>>, Option<String>) = match &state {
             ZoomView::Image(key) => match self.images.borrow_mut().get_or_request(key.clone()) {
                 image::ImageState::Ready(bitmap) => (Some(bitmap), None),
@@ -2637,7 +2629,11 @@ impl Viewer {
                 .mt(px(12.))
                 .text_size(px(11.5))
                 .text_color(gpui::white().opacity(0.7))
-                .child("Esc 或点击空白处关闭")
+                .child(if close_key.is_empty() {
+                    "点击空白处关闭".to_string()
+                } else {
+                    format!("{close_key} 或点击空白处关闭")
+                })
                 .into_any_element(),
         );
         Some(
@@ -2691,6 +2687,8 @@ impl Viewer {
         }
         self.show_settings = false;
         self.settings_state = None;
+        self.recording_key = None;
+        self.key_hint = None;
         // 焦点还给编辑器,快捷键照常生效
         self.focus_handle.focus(window, cx);
         cx.notify();
@@ -3601,6 +3599,15 @@ impl Render for Viewer {
         };
         let view_id = cx.entity().entity_id();
         let entity = cx.entity();
+        self.window_size = window.viewport_size();
+        // 二级菜单只属于文件菜单;主菜单换了或关了,它跟着收起。
+        // 没在显示就把它的区域记录清掉,否则关菜单的守卫会把那块地方当成二级菜单内部
+        if self.open_menu != Some(MenuKind::File) {
+            self.submenu_open = None;
+        }
+        if self.submenu_open.is_none() {
+            self.submenu_bounds.set(None);
+        }
         let m = self.metrics();
         // 阅读列上下的内边距。正文可视区 = 列表视口 + 这两段,滚动条的轨道按整个可视区铺
         let (column_pt, column_pb) = (px(m.gap()), px(m.em(3.0)));
@@ -3686,6 +3693,8 @@ impl Render for Viewer {
             )
             .with_priority(1)
         });
+        // 文件菜单的二级菜单:和右键菜单一样挂在窗口根上,不被主菜单的裁切挡住,也盖在主菜单上面
+        let submenu_popup = self.submenu_open.map(|id| self.submenu_popup(id, cx));
         if self.toc_w <= 0.0 {
             self.toc_w = toc_content_width(&self.toc, &self.theme, Some(window.text_system().clone()));
         }
@@ -3778,6 +3787,7 @@ impl Render for Viewer {
             }))
             // 输入法接口(文字输入 + IME),每帧登记
             .child(self.input_canvas(cx))
+            .children(submenu_popup)
             .child(self.menu_dismiss_guard(cx))
             // 顶部菜单栏
             .child(self.render_menu_bar(cx))
@@ -4138,7 +4148,10 @@ impl Viewer {
                                 )
                             }))
                             .child(
+                                // flex_1 + min_w_0:文字列按卡片剩下的宽度收缩,长句子才会折行,不会顶出卡片
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .flex()
                                     .flex_col()
                                     .gap(px(2.))
@@ -4164,7 +4177,7 @@ impl Viewer {
                                                     .child(format!("版本 {}", env!("CARGO_PKG_VERSION"))),
                                             ),
                                     )
-                                    .child(div().text_size(px(13.)).child("用 GPU 渲染的 Markdown 编辑器与阅读器，带 Live Preview 原地编辑。")),
+                                    .child(div().text_size(px(13.)).child("用 GPU 渲染的 Markdown 编辑器与阅读器，带 Live\u{00A0}Preview 原地编辑。")),
                             ),
                     )
                     .child(div().text_size(px(12.5)).text_color(muted).child(
@@ -4287,6 +4300,7 @@ impl Viewer {
     /// 菜单打开时,落在菜单栏和弹窗之外的按下只关菜单,不传给下面的内容。
     fn menu_dismiss_guard(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let bounds = self.menu_bounds.clone();
+        let submenu_bounds = self.submenu_bounds.clone();
         let entity = cx.entity();
         canvas(
             |_, _, _| (),
@@ -4297,7 +4311,8 @@ impl Viewer {
                             return;
                         }
                         let Some(popup) = bounds.get() else { return };
-                        if event.position.y < px(MENU_BAR_H) || popup.contains(&event.position) {
+                        let in_submenu = submenu_bounds.get().is_some_and(|submenu| submenu.contains(&event.position));
+                        if event.position.y < px(MENU_BAR_H) || popup.contains(&event.position) || in_submenu {
                             return;
                         }
                         let closed = entity.update(cx, |viewer, cx| {
@@ -4329,9 +4344,8 @@ impl Viewer {
             .border_b_1()
             .border_color(self.theme.chrome_border)
             .child(self.menu_button("文件", MenuKind::File, cx))
-            .child(self.menu_button("视图", MenuKind::View, cx))
             .child(self.menu_button("编辑", MenuKind::Edit, cx))
-            .child(self.about_button(cx))
+            .child(self.menu_button("视图", MenuKind::View, cx))
             // 查找栏开在菜单栏右侧的空位上,不盖正文
             .child(
                 div()
@@ -4372,24 +4386,7 @@ impl Viewer {
             .into_any_element()
     }
 
-    /// 菜单栏的"关于":点一下直接弹出关于对话框,没有下拉。
-    fn about_button(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let (hover_bg, fg) = (self.theme.chrome_hover_bg, self.theme.chrome_fg);
-        div()
-            .id("about-button")
-            .px(px(10.))
-            .py(px(4.))
-            .rounded(px(5.))
-            .text_size(px(13.5))
-            .text_color(fg)
-            .cursor_pointer()
-            .hover(move |style| style.bg(hover_bg).cursor_pointer())
-            .on_click(cx.listener(|viewer, _event: &gpui::ClickEvent, _window, cx| viewer.open_about(cx)))
-            .child("关于")
-            .into_any_element()
-    }
-
-    /// 打开关于对话框(菜单栏的"关于";也可以用动作派发,测试和调试钩子走这条)。
+    /// 文件菜单的"关于"打开关于对话框(动作派发也走这条,测试和调试钩子用它)。
     fn show_about(&mut self, _action: &ShowAbout, _window: &mut Window, cx: &mut Context<Self>) {
         self.open_about(cx);
     }
@@ -4406,6 +4403,12 @@ impl Viewer {
         cx.notify();
     }
 
+    /// 提示文字后面带上某条快捷键当前的按键,例如"放大（Ctrl+=）";这条绑定解除了就只有文字。
+    fn with_key(&self, label: &str, id: &str) -> String {
+        let keys = keybind::text(id, &self.config.keybindings);
+        if keys.is_empty() { label.to_string() } else { format!("{label}（{keys}）") }
+    }
+
     /// 底部状态栏右侧:模式与统计文字,以及主题切换(日/月图标)与缩放控制(−/百分比/+)
     /// ——原先显示在顶栏右侧的那两项搬到了这里;百分比点击复位,与 Ctrl+0 同一个动作。
     fn status_controls(&self, cx: &mut Context<Self>) -> gpui::Div {
@@ -4415,7 +4418,7 @@ impl Viewer {
         let theme_icon = if self.theme.name == ThemeName::Light { ICON_SUN } else { ICON_MOON };
         let zoom_button = |id: &'static str,
                            icon: &'static [u8],
-                           tip_text: &'static str,
+                           tip_text: String,
                            delta: f32,
                            cx: &mut Context<Self>| {
             let theme = t.clone();
@@ -4426,7 +4429,7 @@ impl Viewer {
                 .cursor_pointer()
                 .hover(move |style| style.bg(hover))
                 .on_click(cx.listener(move |viewer, _event, _window, cx| viewer.zoom(delta, cx)))
-                .tooltip(tip(tip_text, theme))
+                .tooltip(tip(tip_text.clone(), theme))
                 .child(gpui::svg().data(icon).size(px(13.)).text_color(muted))
                 .into_any_element()
         };
@@ -4461,7 +4464,7 @@ impl Viewer {
                     .on_click(cx.listener(|viewer, _event, _window, cx| {
                         viewer.set_theme(viewer.theme.name.toggled(), cx)
                     }))
-                    .tooltip(tip("切换明暗主题", t.clone()))
+                    .tooltip(tip(self.with_key("切换明暗主题", "toggle_theme"), t.clone()))
                     .child(gpui::svg().data(theme_icon).size(px(13.)).text_color(muted))
                     .child(div().text_size(px(12.)).text_color(muted).child(self.theme.name.label())),
             )
@@ -4471,7 +4474,7 @@ impl Viewer {
                     .flex_row()
                     .items_center()
                     .gap(px(1.))
-                    .child(zoom_button("status-zoom-out", ICON_MINUS, "缩小（Ctrl+-）", -0.1, cx))
+                    .child(zoom_button("status-zoom-out", ICON_MINUS, self.with_key("缩小", "zoom_out"), -0.1, cx))
                     .child(
                         div()
                             .id("status-zoom-reset")
@@ -4483,10 +4486,10 @@ impl Viewer {
                             .on_click(cx.listener(|viewer, _event, window, cx| {
                                 viewer.zoom_reset(&ZoomReset, window, cx)
                             }))
-                            .tooltip(tip("恢复 100%（Ctrl+0）", reset_theme))
+                            .tooltip(tip(self.with_key("恢复 100%", "zoom_reset"), reset_theme))
                             .child(div().text_size(px(12.)).text_color(muted).child(format!("{zoom_percent}%"))),
                     )
-                    .child(zoom_button("status-zoom-in", ICON_PLUS, "放大（Ctrl+=）", 0.1, cx)),
+                    .child(zoom_button("status-zoom-in", ICON_PLUS, self.with_key("放大", "zoom_in"), 0.1, cx)),
             )
     }
 
@@ -4588,38 +4591,38 @@ impl Viewer {
 
         match menu {
             MenuKind::File => vec![
-                self.menu_item_action(1, "打开...", "Ctrl+O", Viewer::open_file_dialog, Box::new(OpenFile), cx),
-                self.menu_item_action(60, "导入 HTML...", "", Viewer::import_html, Box::new(ImportHtml), cx),
-                self.menu_item_action(61, "导入 Word...", "", Viewer::import_word, Box::new(ImportWord), cx),
-                self.menu_item_action(62, "导入 PDF...", "", Viewer::import_pdf, Box::new(ImportPdf), cx),
-                self.menu_item_action(2, "另存为...", "Ctrl+Shift+S", Viewer::save_file_as, Box::new(SaveFileAs), cx),
-                self.menu_item_action(63, "导出 HTML...", "", Viewer::export_html, Box::new(ExportHtml), cx),
-                self.menu_item_action(64, "导出 PDF...", "", Viewer::export_pdf, Box::new(ExportPdf), cx),
-                self.menu_item_action(65, "导出 Word...", "", Viewer::export_word, Box::new(ExportWord), cx),
-                self.menu_item_action(3, "重新载入示例", "", Viewer::reload_sample, Box::new(ReloadSample), cx),
+                self.menu_item_action(1, "打开...", &["open_file"], Viewer::open_file_dialog, Box::new(OpenFile), cx),
                 sep(),
-                self.menu_item_action(4, "退出", "Ctrl+Q", Viewer::quit_app, Box::new(Quit), cx),
+                self.menu_submenu(MENU_IMPORT, "导入...", cx),
+                self.menu_submenu(MENU_EXPORT, "导出...", cx),
                 sep(),
-                self.menu_item_action(5, "设置...", "Ctrl+,", Viewer::open_settings, Box::new(Settings), cx),
+                self.menu_item_action(2, "另存为...", &["save_as"], Viewer::save_file_as, Box::new(SaveFileAs), cx),
+                self.menu_item_action(3, "重新载入示例", &["reload_sample"], Viewer::reload_sample, Box::new(ReloadSample), cx),
+                sep(),
+                self.menu_item_action(5, "设置...", &["settings"], Viewer::open_settings, Box::new(Settings), cx),
+                sep(),
+                self.menu_item_action(4, "退出", &["quit"], Viewer::quit_app, Box::new(Quit), cx),
+                sep(),
+                self.menu_item_action(MENU_ABOUT, "关于 typemark", &[], Viewer::show_about, Box::new(ShowAbout), cx),
             ],
             MenuKind::View => vec![
                 self.menu_item_action(
                     0,
                     if self.edit_mode { "切换到预览模式（只读）" } else { "切换到编辑模式" },
-                    "Ctrl+E",
+                    &["toggle_editing"],
                     Viewer::toggle_editing,
                     Box::new(ToggleEditing),
                     cx,
                 ),
                 sep(),
-                self.menu_item_action(1, "放大", "Ctrl+=", Viewer::zoom_in, Box::new(ZoomIn), cx),
-                self.menu_item_action(2, "缩小", "Ctrl+-", Viewer::zoom_out, Box::new(ZoomOut), cx),
-                self.menu_item_action(3, "重置缩放", "Ctrl+0", Viewer::zoom_reset, Box::new(ZoomReset), cx),
+                self.menu_item_action(1, "放大", &["zoom_in", "zoom_in_plus"], Viewer::zoom_in, Box::new(ZoomIn), cx),
+                self.menu_item_action(2, "缩小", &["zoom_out"], Viewer::zoom_out, Box::new(ZoomOut), cx),
+                self.menu_item_action(3, "重置缩放", &["zoom_reset"], Viewer::zoom_reset, Box::new(ZoomReset), cx),
                 sep(),
                 self.menu_item_action(
                     4,
                     if is_dark { "切换到浅色主题" } else { "切换到深色主题" },
-                    "Ctrl+T",
+                    &["toggle_theme"],
                     Viewer::toggle_theme,
                     Box::new(ToggleTheme),
                     cx,
@@ -4627,79 +4630,184 @@ impl Viewer {
                 self.menu_item_action(
                     5,
                     if sidebar_visible { "隐藏目录侧边栏" } else { "显示目录侧边栏" },
-                    "Ctrl+B",
+                    &["toggle_sidebar"],
                     Viewer::toggle_sidebar,
                     Box::new(ToggleSidebar),
                     cx,
                 ),
             ],
             MenuKind::Edit => vec![
-                self.menu_item_action(2, "保存", "Ctrl+S", Viewer::save_file, Box::new(SaveFile), cx),
+                self.menu_item_action(2, "保存", &["save_file"], Viewer::save_file, Box::new(SaveFile), cx),
                 sep(),
-                self.menu_item_action(3, "撤销", "Ctrl+Z", Viewer::undo, Box::new(Undo), cx),
-                self.menu_item_action(4, "重做", "Ctrl+Y", Viewer::redo, Box::new(Redo), cx),
+                self.menu_item_action(3, "撤销", &["undo"], Viewer::undo, Box::new(Undo), cx),
+                self.menu_item_action(4, "重做", &["redo", "redo_y"], Viewer::redo, Box::new(Redo), cx),
                 sep(),
-                self.menu_item_action(5, "剪切", "Ctrl+X", Viewer::cut, Box::new(Cut), cx),
-                self.menu_item_action(6, "复制所选", "Ctrl+C", Viewer::copy_selection, Box::new(CopySelection), cx),
-                self.menu_item_action(7, "粘贴", "Ctrl+V", Viewer::paste, Box::new(Paste), cx),
-                self.menu_item_action(9, "全选", "Ctrl+A", Viewer::select_all, Box::new(SelectAll), cx),
+                self.menu_item_action(5, "剪切", &["cut"], Viewer::cut, Box::new(Cut), cx),
+                self.menu_item_action(6, "复制所选", &["copy_selection"], Viewer::copy_selection, Box::new(CopySelection), cx),
+                self.menu_item_action(7, "粘贴", &["paste"], Viewer::paste, Box::new(Paste), cx),
+                self.menu_item_action(9, "全选", &["select_all"], Viewer::select_all, Box::new(SelectAll), cx),
                 sep(),
-                self.menu_item_action(32, "查找...", "Ctrl+F", Viewer::open_find, Box::new(Find), cx),
-                self.menu_item_action(33, "查找下一处", "F3", Viewer::find_next, Box::new(FindNext), cx),
-                self.menu_item_action(34, "查找上一处", "Shift+F3", Viewer::find_prev, Box::new(FindPrev), cx),
+                self.menu_item_action(32, "查找...", &["find"], Viewer::open_find, Box::new(Find), cx),
+                self.menu_item_action(33, "查找下一处", &["find_next"], Viewer::find_next, Box::new(FindNext), cx),
+                self.menu_item_action(34, "查找上一处", &["find_prev"], Viewer::find_prev, Box::new(FindPrev), cx),
                 sep(),
-                self.menu_item_action(10, "复制全文（纯文本）", "Ctrl+Shift+C", Viewer::copy_all_text, Box::new(CopyAllText), cx),
-                self.menu_item_action(11, "复制 Markdown 源码", "Ctrl+Alt+C", Viewer::copy_markdown, Box::new(CopyMarkdown), cx),
+                self.menu_item_action(10, "复制全文（纯文本）", &["copy_all_text"], Viewer::copy_all_text, Box::new(CopyAllText), cx),
+                self.menu_item_action(11, "复制 Markdown 源码", &["copy_markdown"], Viewer::copy_markdown, Box::new(CopyMarkdown), cx),
                 sep(),
-                self.menu_item_action(8, "取消选择", "Esc", Viewer::clear_selection, Box::new(ClearSelection), cx),
+                self.menu_item_action(8, "取消选择", &["clear_selection"], Viewer::clear_selection, Box::new(ClearSelection), cx),
                 sep(),
-                self.menu_item_action(20, "标题 1", "Ctrl+1", Viewer::heading_1, Box::new(Heading1), cx),
-                self.menu_item_action(21, "标题 2", "Ctrl+2", Viewer::heading_2, Box::new(Heading2), cx),
-                self.menu_item_action(22, "标题 3", "Ctrl+3", Viewer::heading_3, Box::new(Heading3), cx),
-                self.menu_item_action(23, "正文", "", Viewer::clear_heading, Box::new(ClearHeading), cx),
-                self.menu_item_action(24, "无序列表", "", Viewer::unordered_list, Box::new(UnorderedList), cx),
-                self.menu_item_action(25, "有序列表", "", Viewer::ordered_list, Box::new(OrderedList), cx),
-                self.menu_item_action(26, "任务列表", "", Viewer::task_list, Box::new(TaskList), cx),
-                self.menu_item_action(27, "引用", "", Viewer::quote_block, Box::new(QuoteBlock), cx),
-                self.menu_item_action(28, "代码块", "", Viewer::code_block, Box::new(CodeBlock), cx),
-                self.menu_item_action(29, "表格", "", Viewer::insert_table_action, Box::new(Table), cx),
-                self.menu_item_action(30, "链接", "", Viewer::insert_link_action, Box::new(Link), cx),
-                self.menu_item_action(31, "图片", "", Viewer::insert_image_action, Box::new(Image), cx),
+                self.menu_item_action(20, "标题 1", &["heading_1"], Viewer::heading_1, Box::new(Heading1), cx),
+                self.menu_item_action(21, "标题 2", &["heading_2"], Viewer::heading_2, Box::new(Heading2), cx),
+                self.menu_item_action(22, "标题 3", &["heading_3"], Viewer::heading_3, Box::new(Heading3), cx),
+                self.menu_item_action(23, "正文", &["clear_heading"], Viewer::clear_heading, Box::new(ClearHeading), cx),
+                self.menu_item_action(24, "无序列表", &["unordered_list"], Viewer::unordered_list, Box::new(UnorderedList), cx),
+                self.menu_item_action(25, "有序列表", &["ordered_list"], Viewer::ordered_list, Box::new(OrderedList), cx),
+                self.menu_item_action(26, "任务列表", &["task_list"], Viewer::task_list, Box::new(TaskList), cx),
+                self.menu_item_action(27, "引用", &["quote_block"], Viewer::quote_block, Box::new(QuoteBlock), cx),
+                self.menu_item_action(28, "代码块", &["code_block"], Viewer::code_block, Box::new(CodeBlock), cx),
+                self.menu_item_action(29, "表格", &["table"], Viewer::insert_table_action, Box::new(Table), cx),
+                self.menu_item_action(30, "链接", &["link"], Viewer::insert_link_action, Box::new(Link), cx),
+                self.menu_item_action(31, "图片", &["image"], Viewer::insert_image_action, Box::new(Image), cx),
             ],
             MenuKind::Context => {
                 let mut items = if self.edit_mode {
                     vec![
-                        self.menu_item_action(40, "标题 1", "Ctrl+1", Viewer::heading_1, Box::new(Heading1), cx),
-                        self.menu_item_action(41, "标题 2", "Ctrl+2", Viewer::heading_2, Box::new(Heading2), cx),
-                        self.menu_item_action(42, "标题 3", "Ctrl+3", Viewer::heading_3, Box::new(Heading3), cx),
-                        self.menu_item_action(43, "正文", "", Viewer::clear_heading, Box::new(ClearHeading), cx),
+                        self.menu_item_action(40, "标题 1", &["heading_1"], Viewer::heading_1, Box::new(Heading1), cx),
+                        self.menu_item_action(41, "标题 2", &["heading_2"], Viewer::heading_2, Box::new(Heading2), cx),
+                        self.menu_item_action(42, "标题 3", &["heading_3"], Viewer::heading_3, Box::new(Heading3), cx),
+                        self.menu_item_action(43, "正文", &["clear_heading"], Viewer::clear_heading, Box::new(ClearHeading), cx),
                         sep(),
-                        self.menu_item_action(44, "无序列表", "", Viewer::unordered_list, Box::new(UnorderedList), cx),
-                        self.menu_item_action(45, "有序列表", "", Viewer::ordered_list, Box::new(OrderedList), cx),
-                        self.menu_item_action(46, "任务列表", "", Viewer::task_list, Box::new(TaskList), cx),
-                        self.menu_item_action(47, "引用", "", Viewer::quote_block, Box::new(QuoteBlock), cx),
+                        self.menu_item_action(44, "无序列表", &["unordered_list"], Viewer::unordered_list, Box::new(UnorderedList), cx),
+                        self.menu_item_action(45, "有序列表", &["ordered_list"], Viewer::ordered_list, Box::new(OrderedList), cx),
+                        self.menu_item_action(46, "任务列表", &["task_list"], Viewer::task_list, Box::new(TaskList), cx),
+                        self.menu_item_action(47, "引用", &["quote_block"], Viewer::quote_block, Box::new(QuoteBlock), cx),
                         sep(),
-                        self.menu_item_action(48, "代码块", "", Viewer::code_block, Box::new(CodeBlock), cx),
-                        self.menu_item_action(49, "表格", "", Viewer::insert_table_action, Box::new(Table), cx),
-                        self.menu_item_action(50, "链接", "", Viewer::insert_link_action, Box::new(Link), cx),
-                        self.menu_item_action(51, "图片", "", Viewer::insert_image_action, Box::new(Image), cx),
+                        self.menu_item_action(48, "代码块", &["code_block"], Viewer::code_block, Box::new(CodeBlock), cx),
+                        self.menu_item_action(49, "表格", &["table"], Viewer::insert_table_action, Box::new(Table), cx),
+                        self.menu_item_action(50, "链接", &["link"], Viewer::insert_link_action, Box::new(Link), cx),
+                        self.menu_item_action(51, "图片", &["image"], Viewer::insert_image_action, Box::new(Image), cx),
                     ]
                 } else {
                     vec![
-                        self.menu_item_action(52, "复制所选", "Ctrl+C", Viewer::copy_selection, Box::new(CopySelection), cx),
-                        self.menu_item_action(53, "复制全文（纯文本）", "Ctrl+Shift+C", Viewer::copy_all_text, Box::new(CopyAllText), cx),
-                        self.menu_item_action(54, "复制 Markdown 源码", "Ctrl+Alt+C", Viewer::copy_markdown, Box::new(CopyMarkdown), cx),
+                        self.menu_item_action(52, "复制所选", &["copy_selection"], Viewer::copy_selection, Box::new(CopySelection), cx),
+                        self.menu_item_action(53, "复制全文（纯文本）", &["copy_all_text"], Viewer::copy_all_text, Box::new(CopyAllText), cx),
+                        self.menu_item_action(54, "复制 Markdown 源码", &["copy_markdown"], Viewer::copy_markdown, Box::new(CopyMarkdown), cx),
                     ]
                 };
                 // 点在公式上：多一项复制这条公式的 LaTeX
                 if self.context_latex.is_some() {
                     items.push(sep());
-                    items.push(self.menu_item_action(55, "复制 LaTeX", "", Viewer::copy_latex, Box::new(CopyLatex), cx));
-                    items.push(self.menu_item_action(56, "复制为 Word 公式", "", Viewer::copy_math_ml, Box::new(CopyMathMl), cx));
+                    items.push(self.menu_item_action(55, "复制 LaTeX", &["copy_latex"], Viewer::copy_latex, Box::new(CopyLatex), cx));
+                    items.push(self.menu_item_action(56, "复制为 Word 公式", &["copy_math_ml"], Viewer::copy_math_ml, Box::new(CopyMathMl), cx));
                 }
                 items
             }
         }
+    }
+
+    /// 文件菜单里二级菜单的内容。
+    fn submenu_items(&mut self, parent: usize, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
+        match parent {
+            MENU_IMPORT => vec![
+                self.menu_item_row(61, "HTML...", &["import_html"], Viewer::import_html, Box::new(ImportHtml), cx).into_any_element(),
+                self.menu_item_row(62, "Word...", &["import_word"], Viewer::import_word, Box::new(ImportWord), cx).into_any_element(),
+                self.menu_item_row(63, "PDF...", &["import_pdf"], Viewer::import_pdf, Box::new(ImportPdf), cx).into_any_element(),
+            ],
+            _ => vec![
+                self.menu_item_row(64, "HTML...", &["export_html"], Viewer::export_html, Box::new(ExportHtml), cx).into_any_element(),
+                self.menu_item_row(65, "PDF...", &["export_pdf"], Viewer::export_pdf, Box::new(ExportPdf), cx).into_any_element(),
+                self.menu_item_row(66, "Word...", &["export_word"], Viewer::export_word, Box::new(ExportWord), cx).into_any_element(),
+            ],
+        }
+    }
+
+    /// 带二级菜单的菜单项:悬停或点击时在右边展开子菜单,自己不触发动作。
+    fn menu_submenu(&mut self, id_ix: usize, label: &'static str, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let is_open = self.submenu_open == Some(id_ix);
+        let (fg, muted, hover_bg) = (self.theme.chrome_fg, self.theme.muted, self.theme.menu_item_hover_bg);
+        let anchors = self.submenu_anchors.clone();
+        div()
+            .id(("menu-item", id_ix))
+            .flex()
+            .flex_row()
+            .items_center()
+            .px(px(12.))
+            .py(px(6.))
+            .text_size(px(13.))
+            .text_color(fg)
+            .when(is_open, |el| el.bg(hover_bg))
+            .hover(move |style| style.bg(hover_bg).cursor_pointer())
+            .cursor_pointer()
+            .on_hover(cx.listener(move |viewer, hovered: &bool, _window, cx| {
+                if *hovered && viewer.submenu_open != Some(id_ix) {
+                    viewer.submenu_open = Some(id_ix);
+                    cx.notify();
+                }
+            }))
+            .on_click(cx.listener(move |viewer, _event: &gpui::ClickEvent, _window, cx| {
+                viewer.submenu_open = if viewer.submenu_open == Some(id_ix) { None } else { Some(id_ix) };
+                cx.notify();
+            }))
+            // 记下这一项的位置:二级菜单贴着它的右缘展开
+            .child(
+                canvas(
+                    move |bounds, _, _| {
+                        anchors.borrow_mut().insert(id_ix, bounds);
+                    },
+                    |_, (), _, _| (),
+                )
+                .absolute()
+                .inset_0(),
+            )
+            .child(div().flex_1().child(label))
+            .child(div().ml(px(24.)).text_size(px(11.)).text_color(muted).child("▸"))
+            .into_any_element()
+    }
+
+    /// 展开着的二级菜单:贴着父项右缘、第一项和父项对齐;右边放不下就翻到左边。
+    /// 父项的位置是上一帧记下的,所以悬停后的下一帧才画出来。
+    fn submenu_popup(&mut self, parent: usize, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let Some(entry) = self.submenu_anchors.borrow().get(&parent).copied() else {
+            return div().into_any_element();
+        };
+        let bounds_cell = self.submenu_bounds.clone();
+        let width = px(200.);
+        let fits_right = entry.right() + px(4.) + width <= self.window_size.width;
+        let origin = point(
+            if fits_right { entry.right() + px(4.) } else { entry.left() - px(4.) - width },
+            // 弹层有 4px 上内边距,抵掉后第一项和父项对齐
+            entry.top() - px(4.),
+        );
+        deferred(
+            anchored()
+                .anchor(Anchor::TopLeft)
+                .position(origin)
+                .child(
+                    div()
+                        .id(("submenu-popup", parent))
+                        .occlude()
+                        .w(width)
+                        .flex()
+                        .flex_col()
+                        .py(px(4.))
+                        .bg(self.theme.menu_bg)
+                        .border_1()
+                        .border_color(self.theme.border)
+                        .rounded(px(8.))
+                        .shadow_lg()
+                        .child(
+                            canvas(
+                                move |bounds, _, _| bounds_cell.set(Some(bounds)),
+                                |_, (), _, _| (),
+                            )
+                            .absolute()
+                            .inset_0(),
+                        )
+                        .children(self.submenu_items(parent, cx)),
+                ),
+        )
+        .with_priority(2)
+        .into_any_element()
     }
 
     /// 菜单项：点击后关闭菜单并**直接调用** Viewer 的动作处理方法。
@@ -4711,12 +4819,34 @@ impl Viewer {
         &mut self,
         id_ix: usize,
         label: impl Into<SharedString>,
-        shortcut: &'static str,
+        keys: &'static [&'static str],
         handler: fn(&mut Viewer, &A, &mut Window, &mut Context<Self>),
         action: Box<A>,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
+        // 悬停到别的项上,已经展开的二级菜单收起
+        self.menu_item_row(id_ix, label, keys, handler, action, cx)
+            .on_hover(cx.listener(|viewer, hovered: &bool, _window, cx| {
+                if *hovered && viewer.submenu_open.take().is_some() {
+                    cx.notify();
+                }
+            }))
+            .into_any_element()
+    }
+
+    /// 一行菜单项。二级菜单里的项用它:不挂"悬停就收起二级菜单",不然鼠标一进二级菜单就把它自己收起了。
+    fn menu_item_row<A: gpui::Action>(
+        &mut self,
+        id_ix: usize,
+        label: impl Into<SharedString>,
+        // 这一项对应的快捷键绑定(一个动作可以有多个按键,显示第一条还绑着的);空切片表示不显示
+        keys: &'static [&'static str],
+        handler: fn(&mut Viewer, &A, &mut Window, &mut Context<Self>),
+        action: Box<A>,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
         let label: SharedString = label.into();
+        let shortcut = keybind::first_text(keys, &self.config.keybindings);
         let (fg, muted, mono, hover_bg) = (
             self.theme.chrome_fg,
             self.theme.muted,
@@ -4740,15 +4870,16 @@ impl Viewer {
                 handler(viewer, action.as_ref(), window, cx);
             }))
             .child(div().flex_1().child(label))
-            .child(
-                div()
-                    .ml(px(24.))
-                    .text_size(px(11.))
-                    .text_color(muted)
-                    .font_family(mono)
-                    .child(shortcut),
-            )
-            .into_any_element()
+            .when(!shortcut.is_empty(), |el| {
+                el.child(
+                    div()
+                        .ml(px(24.))
+                        .text_size(px(11.))
+                        .text_color(muted)
+                        .font_family(mono)
+                        .child(shortcut),
+                )
+            })
     }
 
     /// 自绘滚动条:全部基于静态高度表(恒定坐标系)。
@@ -5288,7 +5419,7 @@ mod tests {
     ) -> (gpui::Entity<Viewer>, &'a mut VisualTestContext) {
         let theme = Theme::new(ThemeName::Light, "Noto Sans".into(), "DejaVu Sans Mono".into(), None);
         cx.update(|cx| {
-            bind_keys(cx);
+            keybind::apply(cx, &config.keybindings);
             gpui_component::init(cx);
             sync_component_theme(&theme, cx);
         });
@@ -5299,6 +5430,7 @@ mod tests {
             gpui_component::Root::new(viewer, window, cx)
         });
         let viewer = root.read_with(cx, |root, _| root.view().clone().downcast::<Viewer>().unwrap());
+        cx.update(|_, cx| keybind::install_recorder(cx, &viewer));
         (viewer, cx)
     }
 
@@ -5391,6 +5523,144 @@ mod tests {
         cx.simulate_input("字");
         cx.run_until_parked();
         assert_eq!(text_of(&viewer, cx), "新字第一段。\n\n第二段。\n", "关闭后输入回到文档");
+    }
+
+    /// 文件菜单的二级菜单:鼠标移进去不会把它自己收起;移到别的项上才收起,区域记录跟着清掉;
+    /// 点里面的项,整个菜单关掉。
+    #[gpui::test]
+    async fn submenu_stays_open_under_the_pointer_and_closes_on_click(cx: &mut TestAppContext) {
+        let (viewer, cx) = viewer_under_component_root(cx, "第一段。\n", config::Config::default());
+        let open_both = |cx: &mut VisualTestContext| {
+            cx.update(|_, cx| {
+                viewer.update(cx, |viewer, cx| {
+                    viewer.open_menu = Some(MenuKind::File);
+                    viewer.submenu_open = Some(MENU_EXPORT);
+                    cx.notify();
+                })
+            });
+            cx.run_until_parked();
+            // 二级菜单贴着上一帧记下的父项位置,要渲染两帧才画出来
+            cx.update(|_, cx| viewer.update(cx, |_, cx| cx.notify()));
+            cx.run_until_parked();
+        };
+        let move_to = |cx: &mut VisualTestContext, at: Point<Pixels>| {
+            cx.simulate_mouse_move(at, None, gpui::Modifiers::default());
+            cx.run_until_parked();
+        };
+        open_both(cx);
+        let popup = viewer.read_with(cx, |viewer, _| viewer.submenu_bounds.get()).expect("二级菜单画出来了");
+        // 鼠标移到二级菜单第一项上
+        let item = point(popup.origin.x + px(80.), popup.top() + px(4.) + px(14.));
+        move_to(cx, item);
+        assert_eq!(viewer.read_with(cx, |viewer, _| viewer.submenu_open), Some(MENU_EXPORT), "鼠标进了二级菜单,它不该被收起");
+
+        // 移到主菜单第一项("打开...")上:二级菜单收起,区域记录清掉
+        let menu = viewer.read_with(cx, |viewer, _| viewer.menu_bounds.get()).expect("文件菜单画出来了");
+        move_to(cx, point(menu.origin.x + px(80.), menu.top() + px(4.) + px(14.)));
+        assert_eq!(viewer.read_with(cx, |viewer, _| viewer.submenu_open), None, "悬停到别的项上,二级菜单收起");
+        assert!(viewer.read_with(cx, |viewer, _| viewer.submenu_bounds.get().is_none()), "收起以后不再把那块地方当成二级菜单");
+
+        // 再展开,点它里面的项
+        open_both(cx);
+        let popup = viewer.read_with(cx, |viewer, _| viewer.submenu_bounds.get()).expect("二级菜单重新画出来");
+        let item = point(popup.origin.x + px(80.), popup.top() + px(4.) + px(14.));
+        move_to(cx, item);
+        cx.simulate_mouse_down(item, MouseButton::Left, Default::default());
+        cx.run_until_parked();
+        assert_eq!(viewer.read_with(cx, |viewer, _| viewer.open_menu), Some(MenuKind::File), "按下时落在二级菜单里面,关菜单的守卫不该动手");
+        cx.simulate_mouse_up(item, MouseButton::Left, Default::default());
+        cx.run_until_parked();
+        assert!(viewer.read_with(cx, |viewer, _| viewer.open_menu.is_none() && viewer.submenu_open.is_none()), "松开后这一项被点中,整个菜单关掉");
+    }
+
+    /// 配置文件里改过的快捷键:新按键触发动作,原来的默认按键不再触发。
+    #[gpui::test]
+    async fn remapped_shortcut_from_config_replaces_the_default(cx: &mut TestAppContext) {
+        let keybindings = [("toggle_theme".to_string(), "ctrl-alt-t".to_string())].into_iter().collect();
+        let (viewer, cx) = viewer_under_component_root(
+            cx,
+            "第一段。\n",
+            config::Config { keybindings, ..Default::default() },
+        );
+        let handle = viewer.read_with(cx, |v, _| v.focus_handle.clone());
+        cx.update(|window, cx| handle.focus(window, cx));
+        let theme = |cx: &mut VisualTestContext| viewer.read_with(cx, |v, _| v.theme.name);
+        let before = theme(cx);
+        cx.simulate_keystrokes("ctrl-alt-t");
+        assert_ne!(theme(cx), before, "改过的按键触发动作");
+        let after = theme(cx);
+        cx.simulate_keystrokes("ctrl-t");
+        assert_eq!(theme(cx), after, "原来的默认按键不再触发");
+        // 没改过的照旧
+        cx.simulate_keystrokes("ctrl-e");
+        assert!(viewer.read_with(cx, |v, _| v.edit_mode), "其它快捷键不受影响");
+    }
+
+    /// 设置页里录制快捷键:录制中的按键只被录下来,不触发别的动作;录完立刻生效并写回配置。
+    #[gpui::test]
+    async fn recording_a_shortcut_captures_keys_without_firing_actions(cx: &mut TestAppContext) {
+        let dir = scratch_dir("keybind");
+        config::override_config_dir(Some(dir.clone()));
+        let (viewer, cx) = viewer_under_component_root(
+            cx,
+            "第一段。\n",
+            config::Config { default_mode: Some("edit".into()), ..Default::default() },
+        );
+        cx.update(|window, cx| viewer.update(cx, |v, cx| v.focus_handle.focus(window, cx)));
+        let theme = |cx: &mut VisualTestContext| viewer.read_with(cx, |v, _| v.theme.name);
+        let font_scale = |cx: &mut VisualTestContext| viewer.read_with(cx, |v, _| v.theme.font_scale);
+        let keys = |cx: &mut VisualTestContext, id: &str| {
+            let overrides = viewer.read_with(cx, |v, _| v.config.keybindings.clone());
+            keybind::text(id, &overrides)
+        };
+        let record = |cx: &mut VisualTestContext, id: &'static str| {
+            cx.update(|_, cx| viewer.update(cx, |v, cx| v.record_key(id, cx)));
+            cx.run_until_parked();
+        };
+
+        // 给"放大"录一个 Ctrl+T:录制中它不会切换主题
+        record(cx, "zoom_in");
+        let before = theme(cx);
+        cx.simulate_keystrokes("ctrl-t");
+        assert_eq!(theme(cx), before, "录制中的按键不触发别的动作");
+        assert!(viewer.read_with(cx, |v, _| v.recording_key.is_none()), "录到按键就结束录制");
+        assert_eq!(keys(cx, "zoom_in"), "Ctrl+T");
+        cx.simulate_keystrokes("ctrl-t");
+        assert!(font_scale(cx) > 1.0, "新按键立刻生效");
+        assert_eq!(theme(cx), before, "和默认按键撞车时,用户改过的那个生效");
+        assert_eq!(config::load_or_create().keybindings.get("zoom_in").map(String::as_str), Some("ctrl-t"), "写回配置文件");
+
+        // 单个字符会被拒绝:提示原因,继续录制,绑定不变
+        record(cx, "undo");
+        cx.simulate_keystrokes("a");
+        assert!(viewer.read_with(cx, |v, _| v.recording_key.is_some()), "被拒绝后还在录制");
+        assert!(viewer.read_with(cx, |v, _| v.key_hint.is_some()), "给出原因");
+        assert_eq!(keys(cx, "undo"), "Ctrl+Z", "绑定没变");
+
+        // Esc 放弃
+        cx.simulate_keystrokes("escape");
+        assert!(viewer.read_with(cx, |v, _| v.recording_key.is_none()), "Esc 结束录制");
+        assert_eq!(keys(cx, "undo"), "Ctrl+Z");
+
+        // Backspace 解除绑定:之后 Ctrl+Z 不再撤销
+        record(cx, "undo");
+        cx.simulate_keystrokes("backspace");
+        assert_eq!(keys(cx, "undo"), "", "Backspace 清除绑定");
+        cx.update(|window, cx| viewer.update(cx, |v, cx| type_at_caret(v, window, cx, "新")));
+        cx.simulate_keystrokes("ctrl-z");
+        assert_eq!(text_of(&viewer, cx), "新第一段。\n", "解绑以后按键不再触发动作");
+
+        // 恢复默认:覆盖项删掉,按键和配置文件都回到默认
+        cx.update(|_, cx| {
+            viewer.update(cx, |v, cx| {
+                v.reset_key("undo", cx);
+                v.reset_key("zoom_in", cx);
+            })
+        });
+        assert_eq!(keys(cx, "undo"), "Ctrl+Z");
+        assert_eq!(keys(cx, "zoom_in"), "Ctrl+=");
+        assert!(config::load_or_create().keybindings.is_empty(), "和默认一样的覆盖不留在配置文件里");
+        config::override_config_dir(None);
     }
 
     /// 设置页的各项改动立即生效并写回配置文件。
@@ -5807,6 +6077,7 @@ mod tests {
             gpui_component::Root::new(viewer, window, cx)
         });
         let viewer = root.read_with(cx, |root, _| root.view().clone().downcast::<Viewer>().unwrap());
+        cx.update(|_, cx| keybind::install_recorder(cx, &viewer));
         (viewer, cx)
     }
 
