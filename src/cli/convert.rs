@@ -197,7 +197,7 @@ fn convert(request: &Request, config: &Config, inline: bool) -> Result<Converted
         let mut stdout = std::io::stdout();
         stdout.write_all(&data).map_err(|err| format!("写标准输出失败：{err}"))?;
         stdout.flush().ok();
-    } else {
+    } else if !text_back {
         write(&output, &data)?;
     }
     Ok(Converted {

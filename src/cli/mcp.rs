@@ -381,9 +381,13 @@ mod tests {
         // 已存在不覆盖；force 才覆盖
         assert!(call(&json!({ "name": "convert_document", "arguments": { "input": input.display().to_string(), "to": "html" } })).is_err());
         assert!(call(&json!({ "name": "convert_document", "arguments": { "input": input.display().to_string(), "to": "html", "force": true } })).is_ok());
+        // output 给 "-" 是内联取文：不能在服务器的当前目录里落一个叫 "-" 的文件（以前会）
+        let stray = std::path::Path::new("-");
+        let stray_before = stray.exists();
         let back = call(&json!({ "name": "convert_document", "arguments": { "input": dir.join("in.html").display().to_string(), "output": "-" } })).unwrap().0;
         assert_eq!(back["output"], "-");
         assert!(back["preview"].as_str().unwrap().contains("标题"));
+        assert_eq!(stray.exists(), stray_before, "output 为 \"-\" 时不该写文件");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
