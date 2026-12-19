@@ -248,21 +248,32 @@ mod tests {
         assert_eq!(without_nvidia(&[]), None);
     }
 
-    /// 平台限定的依赖表只能放它自己那几项：表头插在 [dependencies] 中间的话，后面的跨平台依赖
-    /// 会跟着变成只在这个平台上生效（Windows 交叉编译因此失败过）。这里按文本读清单。
+    /// 平台限定的依赖表只能放它自己那一项，而且要排在整张 [dependencies] 之后：表头插在中间的话，
+    /// 后面的跨平台依赖会跟着变成只在这个平台上生效（Windows 交叉编译因此失败过）。这里按文本读清单。
     #[test]
-    fn platform_specific_tables_hold_only_the_vulkan_probe() {
+    fn platform_specific_tables_come_after_the_shared_dependencies() {
         let manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")).unwrap();
-        let mut table = String::new();
+        let (mut table, mut seen_platform_table) = (String::new(), false);
         let mut platform_only = Vec::new();
         for line in manifest.lines() {
             let line = line.trim();
             if line.starts_with('[') {
                 table = line.to_string();
-            } else if table.starts_with("[target.") && !line.is_empty() && !line.starts_with('#') {
-                platform_only.push(line.split('=').next().unwrap_or_default().trim().to_string());
+                seen_platform_table |= table.starts_with("[target.");
+            } else if !line.is_empty() && !line.starts_with('#') {
+                if table.starts_with("[target.") {
+                    platform_only.push((table.clone(), line.split('=').next().unwrap_or_default().trim().to_string()));
+                } else if table == "[dependencies]" || table.starts_with("[dependencies.") {
+                    assert!(!seen_platform_table, "平台限定的依赖表之后不能再有跨平台依赖：{line}");
+                }
             }
         }
-        assert_eq!(platform_only, ["gpui_renderer_wgpu"]);
+        assert_eq!(
+            platform_only,
+            [
+                ("[target.'cfg(target_os = \"linux\")'.dependencies]".to_string(), "gpui_renderer_wgpu".to_string()),
+                ("[target.'cfg(windows)'.dependencies]".to_string(), "windows-sys".to_string()),
+            ]
+        );
     }
 }

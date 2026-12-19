@@ -3,6 +3,7 @@
 pub mod attachments;
 pub mod math;
 pub mod clipboard;
+pub mod cli;
 pub mod commands;
 pub mod config;
 pub mod dialog;

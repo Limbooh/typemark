@@ -1,4 +1,5 @@
 //! HTML → Markdown，交给 htmd。转之前认准编码，转之后把内嵌的 base64 图片解出来存成附件。
+//! 网页（`typemark url`）走同一个转换器，只是多几条规则：只留正文，页头、侧栏、页脚不要（见 webpage.rs）。
 
 use std::fmt::Write as _;
 
@@ -9,14 +10,26 @@ use htmd::options::{BulletListMarker, HrStyle, Options as ConvertOptions};
 use super::{Document, Options, finish, store_image};
 
 pub(crate) fn import(bytes: &[u8], opts: &Options) -> Result<Document, String> {
-    let text = decode(bytes);
+    import_text(&decode(bytes), opts, false)
+}
+
+/// `text` 是 UTF-8 的 HTML 原文；`web` 为 true 时按网页处理。
+pub(super) fn import_text(text: &str, opts: &Options, web: bool) -> Result<Document, String> {
+    let converter = converter(web);
+    let markdown = converter.convert(text).map_err(|err| format!("HTML 转换失败：{err}"))?;
+    let (markdown, warnings) = detach_images(&markdown, opts);
+    finish(tidy(&markdown), warnings, " HTML")
+}
+
+/// 转换器：两种输入共用一套规则，网页再多几条。
+pub(super) fn converter(web: bool) -> htmd::HtmlToMarkdown {
     let mut options = ConvertOptions::default();
     options.bullet_list_marker = BulletListMarker::Dash;
     options.hr_style = HrStyle::Dashes;
     options.ul_bullet_spacing = 1;
     options.ol_number_spacing = 1;
     options.pad_table_cells = false;
-    let converter = htmd::HtmlToMarkdown::builder()
+    let mut builder = htmd::HtmlToMarkdown::builder()
         .options(options)
         .skip_tags(vec!["head", "nav", "noscript", "template", "iframe", "canvas", "svg", "object", "embed", "script", "style"])
         .add_handler(vec!["sub", "sup", "u"], wrapped)
@@ -29,11 +42,15 @@ pub(crate) fn import(bytes: &[u8], opts: &Options) -> Result<Document, String> {
         .add_handler(vec!["math"], math)
         .add_handler(vec!["pre"], front_matter)
         .add_handler(vec!["a"], anchor)
-        .add_handler(vec!["ol"], note_list)
-        .build();
-    let markdown = converter.convert(text.as_str()).map_err(|err| format!("HTML 转换失败：{err}"))?;
-    let (markdown, warnings) = detach_images(&markdown, opts);
-    finish(tidy(&markdown), warnings, " HTML")
+        .add_handler(vec!["ol"], note_list);
+    if web {
+        builder = builder
+            .skip_tags(vec!["aside", "footer", "form", "select", "button", "dialog"])
+            .add_handler(vec!["body"], super::webpage::main_content)
+            .add_handler(vec!["header"], super::webpage::site_header)
+            .add_handler(vec!["div", "section", "ul", "ol", "dl", "table"], super::webpage::junk);
+    }
+    builder.build()
 }
 
 fn inline(element: &Element) -> Context {
@@ -159,7 +176,7 @@ fn task(line: &str) -> String {
 }
 
 /// 认出 HTML 的编码，转成 UTF-8：先看 BOM，再看 `<meta charset>`，都没有就按 UTF-8 读，读不了按 Windows-1252。
-fn decode(bytes: &[u8]) -> String {
+pub(super) fn decode(bytes: &[u8]) -> String {
     let body = |size: usize| -> &[u8] { &bytes[size.min(bytes.len())..] };
     if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
         return String::from_utf8_lossy(body(3)).into_owned();

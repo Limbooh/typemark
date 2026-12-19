@@ -4,6 +4,8 @@ mod docx;
 mod html;
 pub(crate) mod omml;
 mod pdf;
+mod webpage;
+pub use webpage::refresh_target;
 
 use std::path::Path;
 
@@ -35,6 +37,17 @@ pub fn docx(bytes: &[u8], opts: &Options) -> Result<Document, String> {
 /// PDF → Markdown，只取得到文字：版式、图片、表格都带不过来。
 pub fn pdf(bytes: &[u8]) -> Result<Document, String> {
     pdf::import(bytes)
+}
+
+/// 按网页自己的声明（BOM、`<meta charset>`）把字节解码成文本；没声明就按 UTF-8 读。
+pub fn decode_html(bytes: &[u8]) -> String {
+    html::decode(bytes)
+}
+
+/// 网页 → Markdown（`typemark url`）：`text` 是解码好的 UTF-8 网页原文，`base_url` 是页面的最终地址。
+/// 只留正文，相对地址补全，标题等信息写进文档开头的属性区。
+pub fn webpage(text: &str, base_url: &str, opts: &Options) -> Result<webpage::Page, String> {
+    webpage::convert(text, base_url, opts)
 }
 
 /// 一份图片字节写进附件目录，返回在 Markdown 里引用它的路径；没地方放或者写不进去时返回 None。

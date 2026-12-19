@@ -196,6 +196,12 @@ pub fn load_or_create() -> Config {
     }
 }
 
+/// 只读地读配置：文件不存在或写坏了就用默认值，不往磁盘上写东西。
+/// 命令行转换走这里——跑一次转换不该在用户的主目录里留下配置文件。
+pub fn load() -> Config {
+    std::fs::read_to_string(config_path()).ok().and_then(|text| toml::from_str(&text).ok()).unwrap_or_default()
+}
+
 /// 在"文档目录 → 附件目录（依次）"的顺序里解析相对路径，返回第一个存在的候选。
 pub fn resolve_with_attachments(
     file_name: &str,

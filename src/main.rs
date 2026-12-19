@@ -11,7 +11,8 @@
 //!   通过 `window.dispatch_action` 派发到根节点的 on_action，逻辑只有一份；
 //! - 选区/复制：双击行内代码选中代码段、双击文本选中整段，Ctrl+C 复制（ClipboardItem）；
 //! - 主题：浅色/深色两套配色（theme.rs），视图菜单切换；字号缩放由 theme.font_scale 驱动。
-//! - 运行：`cargo run -- [某个.md]`（无参数用内置示例）；`--selfcheck` 不开窗做纯逻辑自检。
+//! - 运行：`cargo run -- [某个.md]`（无参数用内置示例）；`--selfcheck` 不开窗做纯逻辑自检；
+//!   `convert` / `url` / `mcp` / `skill` 是不开窗的命令行子命令（`cli` 模块），在起图形栈之前分流。
 //! - 打开 / 另存为走平台原生文件对话框（dialog.rs），Linux 没有桌面门户时退回 kdialog / zenity。
 //!
 //! 系统要求（Linux）：Wayland 或 X11 会话 + Vulkan 驱动（blade 渲染）+ fontconfig 字体。
@@ -247,6 +248,10 @@ fn main() {
     if args.iter().any(|a| a == "--selfcheck") {
         selfcheck();
         return;
+    }
+    // 命令行子命令、--help、--version 和不认识的参数都不开窗，在起图形栈之前分流
+    if let Some(code) = typemark::cli::dispatch(&args) {
+        std::process::exit(code);
     }
     let dark = args.iter().any(|a| a == "--dark");
 
