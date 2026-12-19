@@ -238,11 +238,7 @@ impl typst::World for MathWorld {
         if id == self.main {
             return Ok(self.source.clone());
         }
-        self.assets
-            .specs
-            .get(id.vpath())
-            .cloned()
-            .ok_or_else(|| FileError::NotFound(PathBuf::from(id.vpath().get_with_slash())))
+        spec(id).ok_or_else(|| missing(id))
     }
 
     fn file(&self, id: FileId) -> FileResult<Bytes> {
@@ -252,6 +248,92 @@ impl typst::World for MathWorld {
 
     fn font(&self, index: usize) -> Option<Font> {
         self.assets.font(index)
+    }
+
+    fn today(&self, _offset: Option<Duration>) -> Option<Datetime> {
+        None
+    }
+}
+
+fn missing(id: FileId) -> FileError {
+    FileError::NotFound(PathBuf::from(id.vpath().get_with_slash()))
+}
+
+/// 内嵌的 mitex 规范文件；不是规范文件返回 None。
+fn spec(id: FileId) -> Option<Source> {
+    Assets::base().specs.get(id.vpath()).cloned()
+}
+
+/// 整篇文档（PDF 导出）的编译环境：规范文件与公式共用，主文档是一段给定的 Typst 源码，字体另外指定。
+/// 文档里引用的文件先查内存里的资源（图片、Mermaid 图），再把它当磁盘上的绝对路径读。
+pub(crate) struct DocWorld {
+    library: LazyHash<Library>,
+    book: LazyHash<FontBook>,
+    fonts: Vec<Font>,
+    main: FileId,
+    source: Source,
+    assets: HashMap<String, Bytes>,
+}
+
+impl DocWorld {
+    pub(crate) fn new(text: &str, fonts: Vec<Font>) -> Self {
+        let main = FileId::new(RootedPath::new(
+            VirtualRoot::Project,
+            VirtualPath::new("document.typ").expect("主文档路径合法"),
+        ));
+        Self {
+            library: LazyHash::new(Library::default()),
+            book: LazyHash::new(FontBook::from_fonts(&fonts)),
+            fonts,
+            main,
+            source: Source::new(main, text.into()),
+            assets: HashMap::new(),
+        }
+    }
+
+    /// 放一份内存里的资源，返回在 Typst 源码里引用它用的路径。
+    pub(crate) fn add_asset(&mut self, name: &str, bytes: Vec<u8>) -> String {
+        let path = format!("/__typemark__/{name}");
+        self.assets.insert(path.clone(), Bytes::new(bytes));
+        path
+    }
+}
+
+impl typst::World for DocWorld {
+    fn library(&self) -> &LazyHash<Library> {
+        &self.library
+    }
+
+    fn book(&self) -> &LazyHash<FontBook> {
+        &self.book
+    }
+
+    fn main(&self) -> FileId {
+        self.main
+    }
+
+    fn source(&self, id: FileId) -> FileResult<Source> {
+        if id == self.main {
+            return Ok(self.source.clone());
+        }
+        spec(id).ok_or_else(|| missing(id))
+    }
+
+    fn file(&self, id: FileId) -> FileResult<Bytes> {
+        let path = id.vpath().get_with_slash();
+        let path: &str = &path;
+        if let Some(bytes) = self.assets.get(path) {
+            return Ok(bytes.clone());
+        }
+        if let Some(source) = spec(id) {
+            return Ok(Bytes::from_string(source.text().to_string()));
+        }
+        let real = PathBuf::from(path.trim_start_matches('/'));
+        std::fs::read(&real).map(Bytes::new).map_err(|_| missing(id))
+    }
+
+    fn font(&self, index: usize) -> Option<Font> {
+        self.fonts.get(index).cloned()
     }
 
     fn today(&self, _offset: Option<Duration>) -> Option<Datetime> {

@@ -74,6 +74,18 @@ pub struct Theme {
     pub scrollbar_thumb_hover: Hsla,
 }
 
+/// 代码高亮四类 token 的颜色（关键字、字符串、注释、数字），RGB 十六进制，浅色 / 深色各一套。
+const LIGHT_CODE: [u32; 4] = [0xCF222E, 0x0A3069, 0x6E7781, 0x0550AE];
+const DARK_CODE: [u32; 4] = [0xFF7B72, 0xA5D6FF, 0x8B949E, 0x79C0FF];
+
+/// 代码高亮的配色（关键字、字符串、注释、数字），RGB 十六进制。导出 HTML / PDF 时照它写颜色。
+pub fn code_colors(name: ThemeName) -> [u32; 4] {
+    match name {
+        ThemeName::Light => LIGHT_CODE,
+        ThemeName::Dark => DARK_CODE,
+    }
+}
+
 fn rgb(value: u32) -> Hsla {
     gpui_rgb(value).into()
 }
@@ -108,10 +120,10 @@ impl Theme {
             border: rgb(0xD8DEE4),
             code_bg: rgb(0xF6F8FA),
             code_fg: rgb(0x383A42),
-            code_keyword: rgb(0xCF222E),
-            code_string: rgb(0x0A3069),
-            code_comment: rgb(0x6E7781),
-            code_number: rgb(0x0550AE),
+            code_keyword: rgb(LIGHT_CODE[0]),
+            code_string: rgb(LIGHT_CODE[1]),
+            code_comment: rgb(LIGHT_CODE[2]),
+            code_number: rgb(LIGHT_CODE[3]),
             inline_code_fg: hsla(0.95, 0.63, 0.46, 1.0),
             inline_code_bg: hsla(0.04, 0.55, 0.965, 1.0),
             link: rgb(0x0969DA),
@@ -148,10 +160,10 @@ impl Theme {
             border: rgb(0x30363D),
             code_bg: rgb(0x161B22),
             code_fg: rgb(0xE6EDF3),
-            code_keyword: rgb(0xFF7B72),
-            code_string: rgb(0xA5D6FF),
-            code_comment: rgb(0x8B949E),
-            code_number: rgb(0x79C0FF),
+            code_keyword: rgb(DARK_CODE[0]),
+            code_string: rgb(DARK_CODE[1]),
+            code_comment: rgb(DARK_CODE[2]),
+            code_number: rgb(DARK_CODE[3]),
             inline_code_fg: hsla(0.02, 0.85, 0.72, 1.0),
             inline_code_bg: rgb(0x2D333B),
             link: rgb(0x58A6FF),

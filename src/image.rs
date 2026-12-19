@@ -100,7 +100,7 @@ fn is_http_url(url: &str) -> bool {
 }
 
 /// 百分号解码（markdown 图片地址里的空格等会被编码成 %20）。
-fn percent_decode(input: &str) -> String {
+pub(crate) fn percent_decode(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;

@@ -2,12 +2,15 @@
 
 pub mod attachments;
 pub mod math;
+pub mod clipboard;
 pub mod commands;
 pub mod config;
 pub mod dialog;
+pub mod export;
 pub mod search;
 pub mod highlight;
 pub mod image;
+pub mod importers;
 pub mod markdown;
 pub mod mermaid;
 pub mod metrics;
@@ -18,3 +21,4 @@ pub mod theme;
 pub mod vulkan;
 
 pub mod editor;
+pub mod zip;

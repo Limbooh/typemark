@@ -54,6 +54,7 @@ use typemark::theme::{
 };
 
 mod find;
+mod io;
 mod paste;
 mod settings;
 
@@ -153,7 +154,8 @@ actions!(
         CopySelection, CopyAllText, CopyMarkdown, ClearSelection, ToggleEditing, SaveFile, SaveFileAs, Undo,
         Redo, Cut, Paste, SelectAll, Heading1, Heading2, Heading3, Heading4, Heading5, Heading6,
         ClearHeading, UnorderedList, OrderedList, TaskList, QuoteBlock, CodeBlock, Table, Link, Image,
-        Settings, InsertTab, Find, FindNext, FindPrev, CopyLatex
+        Settings, InsertTab, Find, FindNext, FindPrev, CopyLatex, CopyMathMl, ImportHtml, ImportWord, ImportPdf, ExportHtml,
+        ExportPdf, ExportWord
     ]
 );
 
@@ -346,7 +348,7 @@ fn main() {
             window.set_app_id("typemark");
             window.focus(&focus_handle, cx);
             #[cfg(debug_assertions)]
-            if let Some(action) = debug_startup_action() {
+            if debug_startup_action().is_some() || debug_direct().is_some() {
                 let debug_viewer = viewer.clone();
                 let debug_query = std::env::var("TYPEMARK_DEBUG_FIND").ok().filter(|q| !q.is_empty());
                 let debug_image = std::env::var("TYPEMARK_DEBUG_PASTE_IMAGE")
@@ -361,7 +363,23 @@ fn main() {
                                 debug_viewer.update(cx, |viewer, cx| viewer.debug_paste_image(&path, window, cx));
                                 return;
                             }
-                            window.dispatch_action(action, cx);
+                            // 不经对话框直接走一遍导入、导出、复制公式
+                            if let Some((export, out, import, math, display)) = debug_direct() {
+                                debug_viewer.update(cx, |viewer, cx| match (export, import, math) {
+                                    (Some(format), _, _) => viewer.debug_export(&format, &out.unwrap_or_default(), window, cx),
+                                    (_, Some(path), _) => viewer.debug_import(path, window, cx),
+                                    (_, _, Some(latex)) => {
+                                        viewer.context_display = display;
+                                        viewer.context_latex = Some(latex);
+                                        viewer.copy_math_ml(&CopyMathMl, window, cx)
+                                    }
+                                    _ => {}
+                                });
+                                return;
+                            }
+                            if let Some(action) = debug_startup_action() {
+                                window.dispatch_action(action, cx);
+                            }
                             if let Some(query) = debug_query {
                                 debug_viewer.update(cx, |viewer, cx| viewer.debug_find_query(&query, window, cx));
                             }
@@ -402,8 +420,30 @@ fn debug_startup_action() -> Option<Box<dyn gpui::Action>> {
         Ok("settings") => Some(Box::new(Settings)),
         Ok("find") => Some(Box::new(Find)),
         Ok("paste") => Some(Box::new(Paste)),
+        Ok("export-html") => Some(Box::new(ExportHtml)),
+        Ok("export-pdf") => Some(Box::new(ExportPdf)),
+        Ok("export-word") => Some(Box::new(ExportWord)),
+        Ok("import-html") => Some(Box::new(ImportHtml)),
+        Ok("import-word") => Some(Box::new(ImportWord)),
+        Ok("import-pdf") => Some(Box::new(ImportPdf)),
         _ => None,
     }
+}
+
+/// 调试构建：不经对话框直接导入、导出、复制公式用的环境变量。
+/// `TYPEMARK_DEBUG_EXPORT=html|pdf|word` 配 `TYPEMARK_DEBUG_OUT=路径`；`TYPEMARK_DEBUG_IMPORT=路径`；
+/// `TYPEMARK_DEBUG_MATH=LaTeX`（独立成块的加 `TYPEMARK_DEBUG_MATH_DISPLAY=1`）。
+#[cfg(debug_assertions)]
+fn debug_direct() -> Option<(Option<String>, Option<PathBuf>, Option<PathBuf>, Option<String>, bool)> {
+    let var = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
+    let direct = (
+        var("TYPEMARK_DEBUG_EXPORT"),
+        var("TYPEMARK_DEBUG_OUT").map(PathBuf::from),
+        var("TYPEMARK_DEBUG_IMPORT").map(PathBuf::from),
+        var("TYPEMARK_DEBUG_MATH"),
+        var("TYPEMARK_DEBUG_MATH_DISPLAY").is_some(),
+    );
+    (direct.0.is_some() || direct.2.is_some() || direct.3.is_some()).then_some(direct)
 }
 
 /// 把文档主题的配色同步给组件库(设置页的控件都从它取色)。
@@ -565,6 +605,8 @@ struct Viewer {
     math_hits: MathHits,
     /// 右键点在公式上时记下它的 LaTeX，给右键菜单的"复制 LaTeX"用。
     context_latex: Option<String>,
+    /// 右键点中的公式是不是独立成块的（`$$…$$`）。
+    context_display: bool,
     /// 正文拖选手势状态(跨帧持久)
     drag: Rc<DragSelect>,
     /// 指针悬停在链接上的块
@@ -716,6 +758,7 @@ impl Viewer {
             math_dirty: false,
             math_hits: Rc::new(RefCell::new(Vec::new())),
             context_latex: None,
+            context_display: false,
             drag: Rc::new(DragSelect::default()),
             link_hover: Rc::new(Cell::new(None)),
             code_scrolls: Rc::new(RefCell::new(std::collections::HashMap::new())),
@@ -1079,7 +1122,7 @@ impl Viewer {
                 Pick::File(path) => Some(path),
                 Pick::Unavailable => {
                     cx.background_executor()
-                        .spawn(async move { dialog::open_with_desktop_tools(fallback_dir.as_deref()) })
+                        .spawn(async move { dialog::open_with_desktop_tools(fallback_dir.as_deref(), dialog::MARKDOWN_FILTER) })
                         .await
                 }
                 Pick::Cancelled => None,
@@ -1515,7 +1558,7 @@ impl Viewer {
                 Pick::File(path) => Some(path),
                 Pick::Unavailable => {
                     cx.background_executor()
-                        .spawn(async move { dialog::save_with_desktop_tools(Some(&directory), Some(&name)) })
+                        .spawn(async move { dialog::save_with_desktop_tools(Some(&directory), Some(&name), dialog::MARKDOWN_FILTER) })
                         .await
                 }
                 Pick::Cancelled => None,
@@ -2424,6 +2467,7 @@ impl Viewer {
     /// 点在公式上时菜单多一项"复制 LaTeX"。
     fn open_context_menu(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
         self.context_latex = self.formula_at(position);
+        self.context_display = self.formula_displayed(position);
         self.context_menu_point = Some(position);
         self.open_menu = Some(MenuKind::Context);
         cx.notify();
@@ -2646,6 +2690,24 @@ impl Viewer {
         let src = self.math_hits.borrow().iter().rev().find(|hit| hit.bounds.contains(&position)).map(|hit| hit.src.clone())?;
         let source: &str = &self.buf.text;
         Some(source.get(src)?.trim_matches('$').trim().to_string())
+    }
+
+    /// 右键菜单的"复制为 Word 公式"：以 HTML 的形式放进剪贴板，里面是 Word 的原生公式，粘进 Word 就是能编辑的公式。
+    fn copy_math_ml(&mut self, _action: &CopyMathMl, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(latex) = self.context_latex.take() else { return };
+        match typemark::export::omml(&latex, self.context_display) {
+            Some(omml) => match typemark::clipboard::copy_html(&typemark::clipboard::word_math_html(&omml)) {
+                Ok(()) => self.inform("已复制：到 Word 里粘贴就是公式", false, window, cx),
+                Err(message) => self.notify(message, window, cx),
+            },
+            None => self.notify("这条公式转不成 Word 的公式，可以用「复制 LaTeX」", window, cx),
+        }
+    }
+
+    /// 鼠标位置下的公式是不是独立成块的那一种（`$$…$$`）。
+    fn formula_displayed(&self, position: Point<Pixels>) -> bool {
+        let hit = self.math_hits.borrow();
+        hit.iter().rev().find(|hit| hit.bounds.contains(&position)).and_then(|hit| self.buf.text.get(hit.src.clone())).is_some_and(|src| src.starts_with("$$"))
     }
 
     fn set_default_mode(&mut self, edit: bool, cx: &mut Context<Self>) {
@@ -3631,6 +3693,13 @@ impl Render for Viewer {
             .on_action(cx.listener(Viewer::find_prev))
             .on_action(cx.listener(Viewer::copy_all_text))
             .on_action(cx.listener(Viewer::copy_markdown))
+            .on_action(cx.listener(Viewer::copy_math_ml))
+            .on_action(cx.listener(Viewer::import_html))
+            .on_action(cx.listener(Viewer::import_word))
+            .on_action(cx.listener(Viewer::import_pdf))
+            .on_action(cx.listener(Viewer::export_html))
+            .on_action(cx.listener(Viewer::export_pdf))
+            .on_action(cx.listener(Viewer::export_word))
             .on_action(cx.listener(Viewer::clear_selection))
             .on_action(cx.listener(Viewer::quit_app))
             .on_action(cx.listener(Self::editor_only(Viewer::heading_1)))
@@ -4305,7 +4374,13 @@ impl Viewer {
         match menu {
             MenuKind::File => vec![
                 self.menu_item_action(1, "打开...", "Ctrl+O", Viewer::open_file_dialog, Box::new(OpenFile), cx),
+                self.menu_item_action(60, "导入 HTML...", "", Viewer::import_html, Box::new(ImportHtml), cx),
+                self.menu_item_action(61, "导入 Word...", "", Viewer::import_word, Box::new(ImportWord), cx),
+                self.menu_item_action(62, "导入 PDF...", "", Viewer::import_pdf, Box::new(ImportPdf), cx),
                 self.menu_item_action(2, "另存为...", "Ctrl+Shift+S", Viewer::save_file_as, Box::new(SaveFileAs), cx),
+                self.menu_item_action(63, "导出 HTML...", "", Viewer::export_html, Box::new(ExportHtml), cx),
+                self.menu_item_action(64, "导出 PDF...", "", Viewer::export_pdf, Box::new(ExportPdf), cx),
+                self.menu_item_action(65, "导出 Word...", "", Viewer::export_word, Box::new(ExportWord), cx),
                 self.menu_item_action(3, "重新载入示例", "", Viewer::reload_sample, Box::new(ReloadSample), cx),
                 sep(),
                 self.menu_item_action(4, "退出", "Ctrl+Q", Viewer::quit_app, Box::new(Quit), cx),
@@ -4405,6 +4480,7 @@ impl Viewer {
                 if self.context_latex.is_some() {
                     items.push(sep());
                     items.push(self.menu_item_action(55, "复制 LaTeX", "", Viewer::copy_latex, Box::new(CopyLatex), cx));
+                    items.push(self.menu_item_action(56, "复制为 Word 公式", "", Viewer::copy_math_ml, Box::new(CopyMathMl), cx));
                 }
                 items
             }

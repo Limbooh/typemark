@@ -39,8 +39,13 @@ pub fn from_save(answer: Result<Option<PathBuf>, anyhow::Error>) -> Pick {
 
 /// 另存为的结果补上 `.md`：对话框没有类型过滤，用户可能只敲了文件名。
 pub fn with_markdown_ext(path: PathBuf) -> PathBuf {
+    with_ext(path, "md")
+}
+
+/// 另存为的结果补上缺的扩展名；已经带着别的扩展名（比如 `.txt`）的不动。
+pub fn with_ext(path: PathBuf, extension: &str) -> PathBuf {
     let named = path.file_name().is_some_and(|name| !name.to_string_lossy().starts_with('.'));
-    if named && path.extension().is_none() { path.with_extension("md") } else { path }
+    if named && path.extension().is_none() { path.with_extension(extension) } else { path }
 }
 
 /// 对话框的起点目录：当前文档所在目录（相对路径的文档用当前目录），没有文档时用家目录。
@@ -61,11 +66,14 @@ fn run(program: &str, args: &[String]) -> Option<String> {
     (!path.is_empty()).then_some(path)
 }
 
-/// kdialog / zenity 的"打开"对话框。阻塞调用，放后台执行器。
-pub fn open_with_desktop_tools(directory: Option<&Path>) -> Option<PathBuf> {
+/// 打开 Markdown 的对话框里给 kdialog 看的文件过滤。
+pub const MARKDOWN_FILTER: &str = "*.md *.markdown *.txt";
+
+/// kdialog / zenity 的"打开"对话框。阻塞调用，放后台执行器。`filter`：kdialog 的文件过滤。
+pub fn open_with_desktop_tools(directory: Option<&Path>, filter: &str) -> Option<PathBuf> {
     let start = directory.map_or_else(|| ".".into(), |dir| dir.to_string_lossy().into_owned());
     for (program, args) in [
-        ("kdialog", vec!["--getopenfilename".into(), start, "*.md *.markdown *.txt".into()]),
+        ("kdialog", vec!["--getopenfilename".into(), start, filter.to_string()]),
         ("zenity", vec!["--file-selection".into()]),
     ] {
         if let Some(path) = run(program, &args) {
@@ -75,8 +83,8 @@ pub fn open_with_desktop_tools(directory: Option<&Path>) -> Option<PathBuf> {
     None
 }
 
-/// kdialog / zenity 的"另存为"对话框。阻塞调用，放后台执行器。
-pub fn save_with_desktop_tools(directory: Option<&Path>, name: Option<&str>) -> Option<PathBuf> {
+/// kdialog / zenity 的"另存为"对话框。阻塞调用，放后台执行器。`filter`：kdialog 的文件过滤。
+pub fn save_with_desktop_tools(directory: Option<&Path>, name: Option<&str>, filter: &str) -> Option<PathBuf> {
     let suggested = match (directory, name) {
         (Some(dir), Some(name)) => dir.join(name),
         (Some(dir), None) => dir.to_path_buf(),
@@ -85,8 +93,15 @@ pub fn save_with_desktop_tools(directory: Option<&Path>, name: Option<&str>) -> 
     };
     let start = suggested.to_string_lossy().into_owned();
     for (program, args) in [
-        ("kdialog", vec!["--getsavefilename".into(), start.clone(), "*.md *.markdown *.txt".into()]),
-        ("zenity", vec!["--save".into(), "--file-selection".into(), format!("--filename={start}")]),
+        ("kdialog", vec!["--getsavefilename".into(), start.clone(), filter.to_string()]),
+        (
+            "zenity",
+            if filter.contains('|') {
+                vec!["--save".into(), "--file-selection".into(), format!("--file-filter={filter}"), format!("--filename={start}")]
+            } else {
+                vec!["--save".into(), "--file-selection".into(), format!("--filename={start}")]
+            },
+        ),
     ] {
         if let Some(path) = run(program, &args) {
             return Some(PathBuf::from(path));
@@ -117,6 +132,8 @@ mod tests {
         assert_eq!(with_markdown_ext(PathBuf::from("/tmp/notes.txt")), PathBuf::from("/tmp/notes.txt"));
         // 隐藏文件名（只有一个点开头）不是漏写了扩展名
         assert_eq!(with_markdown_ext(PathBuf::from("/tmp/.gitkeep")), PathBuf::from("/tmp/.gitkeep"));
+        assert_eq!(with_ext(PathBuf::from("/tmp/notes"), "html"), PathBuf::from("/tmp/notes.html"));
+        assert_eq!(with_ext(PathBuf::from("/tmp/notes.docx"), "pdf"), PathBuf::from("/tmp/notes.docx"));
     }
 
     #[test]

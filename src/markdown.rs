@@ -122,7 +122,9 @@ pub struct Document {
     pub meta_end: usize,
 }
 
-fn parser_options() -> Options {
+/// 解析 Markdown 时打开的扩展：删除线、表格、任务列表、YAML frontmatter、脚注、公式。
+/// 屏幕渲染与导入导出都用这一份，两边对同一篇文档的理解一致。
+pub fn parser_options() -> Options {
     let mut options = Options::empty();
     options.insert(Options::ENABLE_STRIKETHROUGH);
     options.insert(Options::ENABLE_TABLES);

@@ -1,6 +1,6 @@
 [package]
 name = "typemark"
-version = "0.1.2"
+version = "0.1.5"
 edition = "2024"
 description = "Typemark —— 用 Zed GPUI 渲染的 Typora 风格 Markdown 阅读器与 Live Preview 编辑器"
 publish = false
@@ -40,10 +40,28 @@ typst-layout = "0.15.1"
 latex2mathml = "0.2.3"
 # 读 latex2mathml 给出的 MathML(把公式转成可复制的线性文本)
 roxmltree = "0.21"
+
+# ---- 导入导出（HTML / PDF / Word）----
+# PDF 导出：把 Markdown 转成 Typst 文档后排版，公式沿用 mitex 那一套
+typst-pdf = "0.15.1"
+# HTML 导入：HTML → Markdown
+htmd = "0.8"
+# PDF 导入：只提取文字
+pdf-extract = "0.12"
+# Word 的 .docx 就是一个 ZIP：自写读写，不引入 docx-rs（省体积，也方便直接写原生公式的 XML）。
+# 这两个包依赖树里本来就有
+miniz_oxide = "0.8"
+crc32fast = "1"
+# 导入 HTML 时按 <meta charset> 解码（中文网页常见 GBK）
+encoding_rs = "0.8"
 # blade（gpui 的渲染后端）会把 codespan-reporting 的 termcolor 特性 workspace 级统一打开，
+# 体积优先：按体积优化、去符号，fat LTO 把跨 crate 的死代码清干净，二进制比默认设置小四成多。
+# 想要速度优先就把 opt-level 改成 "s" 或 3（热路径快约一成，二进制大 5 MB 左右）。
 [profile.release]
-lto = "thin"
+opt-level = "z"
+lto = "fat"
 codegen-units = 1
+strip = true
 
 [dev-dependencies]
 # 编辑交互的无头窗口测试(真实布局 + 模拟鼠标)

@@ -3,43 +3,329 @@
 //! `(−b ± √(b^2 − 4ac))/(2a)`、`∑_(i = 1)^(n) i`、`lim_(x → 0) (sin x)/x`。
 //! 转换失败、或遇到 latex2mathml 不认识的命令时，原样返回 LaTeX 源码。
 
+use std::fmt::Write as _;
+
 use roxmltree::Node;
 
-/// latex2mathml 不认的命令先换成它认的等价写法。
-fn prepare(latex: &str) -> String {
-    const ALIASES: &[(&str, &str)] = &[
-        (r"\dfrac", r"\frac"),
-        (r"\tfrac", r"\frac"),
-        (r"\le", r"\leq"),
-        (r"\ge", r"\geq"),
-        (r"\ne", r"\neq"),
-        (r"\to", r"\rightarrow"),
-    ];
-    ALIASES.iter().fold(latex.to_string(), |text, (from, to)| {
-        replace_command(&text, from, to)
+/// latex2mathml 不认的写法先换成它认的等价写法：多行环境折成矩阵，带参数的装饰命令只留内容，
+/// 算子名换成 `\operatorname`，其余查表换成等价的命令；`\text{}` 的内容摘出来单独放。
+fn prepare(latex: &str) -> (String, Vec<String>) {
+    let mut texts = Vec::new();
+    (rewrite(latex, "&", &mut texts), texts)
+}
+
+/// 改写一段 LaTeX。`amp`：这一层的 `&` 换成什么（矩阵的列分隔符、多行环境的对齐点、分段条件的间隔各不相同）。
+/// `texts`：`\text{}` 里的文字摘到这里，输出里留一个占位符（转换器只认纯字母的文字）。
+fn rewrite(latex: &str, amp: &str, texts: &mut Vec<String>) -> String {
+    let mut out = String::with_capacity(latex.len() + 32);
+    let mut rest = latex;
+    while let Some(at) = rest.find(['\\', '&']) {
+        out.push_str(&rest[..at]);
+        if rest[at..].starts_with('&') {
+            out.push_str(amp);
+            rest = &rest[at + 1..];
+            continue;
+        }
+        let (name, after) = command(&rest[at + 1..]);
+        rest = after;
+        let name = name.trim_end_matches('*');
+        match name {
+            "(" | ")" | "[" | "]" => {}
+            "begin" => {
+                let Some((env, after)) = group(rest) else {
+                    out.push_str("\\begin");
+                    continue;
+                };
+                rest = after;
+                let env = env.trim();
+                // array 的列格式、alignat 的列数、带 * 的环境的对齐方式：都是参数，丢掉
+                rest = optional(rest).1;
+                if matches!(env, "array" | "alignat" | "alignedat" | "darray") {
+                    rest = group(rest).map_or(rest, |(_, after)| after);
+                }
+                let Some(shape) = environment(env) else {
+                    // latex2mathml 自己认的环境：原样留着，只处理里面的命令
+                    out.push_str("\\begin{");
+                    out.push_str(env);
+                    out.push('}');
+                    continue;
+                };
+                let Some((body, after)) = until_end(rest, env) else {
+                    out.push_str("\\begin{");
+                    out.push_str(env);
+                    out.push_str("}\\begin{matrix}");
+                    continue;
+                };
+                rest = after;
+                let _ = write!(out, "{}\\begin{{matrix}}{}\\end{{matrix}}{}", shape.open, rewrite(body, shape.amp, texts), shape.close);
+            }
+            "text" => {
+                let Some((text, after)) = group(rest) else {
+                    out.push_str("\\text");
+                    continue;
+                };
+                rest = after;
+                let _ = write!(out, "\\text{{{TEXT_TAG}{}}}", base26(texts.len()));
+                texts.push(plain_text(text));
+            }
+            "set" => {
+                if let Some((inner, after)) = group(rest) {
+                    rest = after;
+                    let _ = write!(out, "\\{{{}\\}}", rewrite(inner, amp, texts));
+                } else {
+                    out.push_str("\\set");
+                }
+            }
+            "substack" => {
+                if let Some((inner, after)) = group(rest) {
+                    rest = after;
+                    let _ = write!(out, "\\begin{{matrix}}{}\\end{{matrix}}", rewrite(inner, "&", texts));
+                } else {
+                    out.push_str("\\substack");
+                }
+            }
+            "xrightarrow" | "xleftarrow" => {
+                let (below, after) = optional(rest);
+                rest = after;
+                if let Some((above, after)) = group(rest) {
+                    rest = after;
+                    let arrow = if name == "xrightarrow" { "\\rightarrow" } else { "\\leftarrow" };
+                    match below {
+                        Some(below) => {
+                            let _ = write!(out, "\\overset{{{}}}{{\\underset{{{}}}{{{}}}}}", rewrite(above, amp, texts), rewrite(below, amp, texts), arrow);
+                        }
+                        None => {
+                            let _ = write!(out, "\\overset{{{}}}{{{}}}", rewrite(above, amp, texts), arrow);
+                        }
+                    }
+                } else {
+                    out.push('\\');
+                    out.push_str(name);
+                }
+            }
+            "stackrel" => out.push_str("\\overset"),
+            "mathring" => out.push_str("\\overset{\\circ}"),
+            "overleftrightarrow" => out.push_str("\\overset{\\leftrightarrow}"),
+            "underrightarrow" => out.push_str("\\underset{\\rightarrow}"),
+            "underleftarrow" => out.push_str("\\overleftarrow"),
+            "textrm" | "textnormal" | "textup" | "textmd" | "textsc" | "textsf" | "textsl" | "textit" | "textbf" | "texttt" => {
+                out.push_str("\\text")
+            }
+            "not" => {
+                let (next, after) = command(rest.trim_start());
+                let (replacement, next) = match next {
+                    "=" => (Some("\\neq"), after),
+                    "in" => (Some("\\notin"), after),
+                    "subset" => (Some("\\nsubseteq"), after),
+                    _ => (None, rest),
+                };
+                match replacement {
+                    Some(replacement) => {
+                        out.push_str(replacement);
+                        rest = next;
+                    }
+                    None => out.push_str("\\not"),
+                }
+            }
+            "bmod" => out.push_str("\\text{mod}"),
+            "pmod" | "mod" => {
+                if let Some((inner, after)) = group(rest) {
+                    rest = after;
+                    if name == "pmod" {
+                        let _ = write!(out, "\\ (\\text{{mod}}\\ {})", rewrite(inner, amp, texts));
+                    } else {
+                        let _ = write!(out, "\\text{{mod}}\\ {}", rewrite(inner, amp, texts));
+                    }
+                } else {
+                    out.push('\\');
+                    out.push_str(name);
+                }
+            }
+            "frac" | "dfrac" | "tfrac" | "cfrac" => {
+                rest = optional(rest).1;
+                out.push_str("\\frac");
+            }
+            name if OPERATORS.contains(&name) => {
+                let _ = write!(out, "\\operatorname{{{name}}}");
+            }
+            name if SIZE.contains(&name) => {
+                // `\Big(` 这类只改定界符的大小：大小丢掉，定界符留着
+                let after = rest.trim_start();
+                if let Some(after) = after.strip_prefix('\\') {
+                    let (delimiter, after) = command(after);
+                    let _ = write!(out, "\\{delimiter}");
+                    rest = after;
+                } else if after.starts_with(['(', '[', '|', '/', '.', '+', '-', '=', '<', '>', '!']) {
+                    out.push_str(&after[..1]);
+                    rest = &after[1..];
+                }
+            }
+            name if DROP.contains(&name) => {}
+            name if ALIASES.iter().any(|(from, _)| *from == name) => {
+                out.push_str(ALIASES.iter().find(|(from, _)| *from == name).map_or(name, |(_, to)| to));
+            }
+            _ => {
+                if let Some((_, count)) = DROP_ARGUMENT.iter().find(|(known, _)| *known == name) {
+                    for _ in 0..*count {
+                        rest = group(rest).map_or(rest, |(_, after)| after);
+                    }
+                } else if let Some((_, keep)) = KEEP_ARGUMENT.iter().find(|(known, _)| *known == name) {
+                    rest = optional(rest).1;
+                    let mut kept = None;
+                    for _ in 0..=*keep {
+                        match group(rest) {
+                            Some((inner, after)) => {
+                                rest = after;
+                                kept = Some(inner);
+                            }
+                            None => {
+                                kept = None;
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(inner) = kept {
+                        out.push_str(&rewrite(inner, amp, texts));
+                    }
+                } else {
+                    out.push('\\');
+                    out.push_str(name);
+                }
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// 命令名（`\` 后面的字母串，或者单个符号）和它后面的内容。
+fn command(rest: &str) -> (&str, &str) {
+    let end = rest.chars().take_while(|c| c.is_ascii_alphabetic()).count();
+    if end == 0 { rest.split_at(1) } else { rest.split_at(end) }
+}
+
+/// 紧跟着的一个花括号组：里面的内容、组后面的内容。
+fn group(rest: &str) -> Option<(&str, &str)> {
+    let inner = rest.trim_start().strip_prefix('{')?;
+    let mut depth = 0usize;
+    let mut chars = inner.char_indices();
+    while let Some((at, c)) = chars.next() {
+        match c {
+            '\\' => {
+                chars.next();
+            }
+            '{' => depth += 1,
+            '}' if depth == 0 => return Some((&inner[..at], &inner[at + 1..])),
+            '}' => depth -= 1,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// 紧跟着的一个方括号组（可有可无）。
+fn optional(rest: &str) -> (Option<&str>, &str) {
+    let trimmed = rest.trim_start();
+    match trimmed.strip_prefix('[').and_then(|inner| inner.find(']').map(|at| (&inner[..at], &inner[at + 1..]))) {
+        Some((inner, after)) => (Some(inner), after),
+        None => (None, rest),
+    }
+}
+
+/// 找到与开着的 `\begin{env}` 配对的 `\end{env}`：中间的内容、`\end{env}` 后面的内容。
+fn until_end<'a>(rest: &'a str, env: &str) -> Option<(&'a str, &'a str)> {
+    let mut depth = 0usize;
+    let mut at = 0;
+    while let Some(start) = rest[at..].find('\\') {
+        let start = at + start;
+        let (name, after) = command(&rest[start + 1..]);
+        if matches!(name, "begin" | "end") {
+            if let Some((inner, after)) = group(after) {
+                if name == "begin" {
+                    depth += 1;
+                } else if depth == 0 && inner.trim() == env {
+                    return Some((&rest[..start], after));
+                } else {
+                    depth = depth.saturating_sub(1);
+                }
+            }
+        }
+        at = start + 1;
+    }
+    None
+}
+
+struct Shape {
+    open: &'static str,
+    close: &'static str,
+    amp: &'static str,
+}
+
+/// latex2mathml 只认 `matrix` 和几个带定界符的矩阵环境，其它的多行环境按形状折成「定界符 + 矩阵」。
+fn environment(name: &str) -> Option<Shape> {
+    Some(match name {
+        "matrix" | "smallmatrix" => Shape { open: "", close: "", amp: "&" },
+        "pmatrix" => Shape { open: "\\left(", close: "\\right)", amp: "&" },
+        "bmatrix" => Shape { open: "\\left[", close: "\\right]", amp: "&" },
+        "Bmatrix" => Shape { open: "\\left\\{", close: "\\right\\}", amp: "&" },
+        "vmatrix" => Shape { open: "\\left|", close: "\\right|", amp: "&" },
+        "Vmatrix" => Shape { open: "\\left\\|", close: "\\right\\|", amp: "&" },
+        "cases" | "dcases" => Shape { open: "\\left\\{", close: "\\right.", amp: "&" },
+        "rcases" | "drcases" => Shape { open: "\\left.", close: "\\right\\}", amp: "&" },
+        // 对齐点记成一个 5/18 em 的空格：折出来是单列矩阵，导出 Word 时按这个记号写成公式数组
+        "aligned" | "align" | "alignat" | "alignedat" | "split" | "flalign" | "gathered" | "gather" | "equation" | "eqnarray" | "multline" | "array" | "darray" => {
+            Shape { open: "", close: "", amp: "\\;" }
+        }
+        _ => return None,
     })
 }
 
-/// 替换一条命令；命令名后面不能再接字母（`\le` 不能吃掉 `\left` 的开头）。
-fn replace_command(text: &str, from: &str, to: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut cursor = 0;
-    for (at, _) in text.match_indices(from) {
-        if at < cursor
-            || text[at + from.len()..]
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_ascii_alphabetic())
-        {
-            continue;
-        }
-        out.push_str(&text[cursor..at]);
-        out.push_str(to);
-        cursor = at + from.len();
-    }
-    out.push_str(&text[cursor..]);
-    out
-}
+/// 这些算子名 latex2mathml 不认，换成 `\operatorname`。
+const OPERATORS: &[&str] = &["argmin", "argmax", "sgn", "deg", "hom", "lg", "tr", "rank", "Pr", "gcd"];
+
+/// 只改定界符大小的前缀。
+const SIZE: &[&str] = &[
+    "big", "Big", "bigg", "Bigg", "bigl", "bigr", "Bigl", "Bigr", "biggl", "biggr", "Biggl", "Biggr", "bigm", "Bigm", "biggm", "Biggm",
+];
+
+/// 不影响内容、直接丢掉的命令。
+const DROP: &[&str] = &[
+    "notag", "nonumber", "qedhere", "displaystyle", "textstyle", "scriptstyle", "scriptscriptstyle", "limits", "nolimits", "small",
+    "tiny", "footnotesize", "scriptsize", "normalsize", "large", "huge", "Huge", "bigskip", "medskip", "smallskip", "newline", "noindent",
+];
+
+/// 连着几个参数一起丢掉的命令。
+const DROP_ARGUMENT: &[(&str, usize)] =
+    &[("label", 1), ("tag", 1), ("phantom", 1), ("hphantom", 1), ("vphantom", 1), ("pdfsave", 0), ("pdfrestore", 0)];
+
+/// 只留某一个参数内容的命令：`\boxed{x}`、`\color{red}{x}`、`\raisebox{1em}{x}`。
+const KEEP_ARGUMENT: &[(&str, usize)] = &[
+    ("color", 1), ("textcolor", 1), ("boxed", 0), ("cancel", 0), ("bcancel", 0), ("xcancel", 0), ("fbox", 0), ("slashed", 0),
+    ("mathllap", 0), ("mathrlap", 0), ("mathclap", 0), ("resizebox", 2), ("scalebox", 1), ("rotatebox", 1), ("raisebox", 1),
+    ("parbox", 1), ("makebox", 0),
+];
+
+/// 换成等价的命令。
+const ALIASES: &[(&str, &str)] = &[
+    ("le", r"\leq"),
+    ("ge", r"\geq"),
+    ("ne", r"\neq"),
+    ("to", r"\rightarrow"),
+    ("varnothing", r"\emptyset"),
+    ("lVert", r"\|"),
+    ("rVert", r"\|"),
+    ("lvert", r"|"),
+    ("rvert", r"|"),
+    ("vert", r"|"),
+    ("dots", r"\ldots"),
+    ("dotsb", r"\cdots"),
+    ("dotsc", r"\ldots"),
+    ("dotsi", r"\ldots"),
+    ("dotsm", r"\cdots"),
+    ("oiint", r"\oint\oint"),
+    ("oiiint", r"\oint\oint\oint"),
+    ("bigotimes", r"\otimes"),
+];
 
 /// latex2mathml 把 `<`、`>` 原样写进文本节点，尖括号写成 HTML 实体，都不是合法的 XML；整理后再解析。
 fn sanitize(xml: &str) -> String {
@@ -62,20 +348,104 @@ fn sanitize(xml: &str) -> String {
     out
 }
 
+/// LaTeX 公式（不带 `$`）→ MathML：转换器报错、输出不是合法 XML 都返回 `None`，调用方退回源码。
+/// `display`：块级公式。
+pub(crate) fn mathml(latex: &str, display: bool) -> Option<String> {
+    let style = if display { latex2mathml::DisplayStyle::Block } else { latex2mathml::DisplayStyle::Inline };
+    let xml = convert(latex.trim(), style)?;
+    if roxmltree::Document::parse(&xml).is_err() {
+        return None;
+    }
+    // 内容整个由可丢掉的命令组成（`$\displaystyle$`）：什么都不剩，按转换失败处理
+    let spoken: String = xml.split('<').filter_map(|part| part.split_once('>').map(|(_, text)| text)).collect();
+    (!spoken.trim().is_empty()).then_some(xml)
+}
+
+/// LaTeX → MathML：改写、转换、把摘出来的文字放回去。转换器报错或者输出里留着它的报错标记都返回 `None`。
+fn convert(latex: &str, style: latex2mathml::DisplayStyle) -> Option<String> {
+    let (prepared, texts) = prepare(latex);
+    let xml = sanitize(&latex2mathml::latex_to_mathml(&prepared, style).ok()?);
+    if xml.contains("[PARSE ERROR") {
+        return None;
+    }
+    Some(texts.iter().enumerate().fold(xml, |xml, (index, text)| {
+        let tag = format!("{TEXT_TAG}{}", base26(index));
+        let mut escaped = String::new();
+        for c in text.chars() {
+            match c {
+                '&' => escaped.push_str("&amp;"),
+                '<' => escaped.push_str("&lt;"),
+                '>' => escaped.push_str("&gt;"),
+                c if c.is_control() && c != '\n' => {}
+                c => escaped.push(c),
+            }
+        }
+        xml.replace(&format!(">{tag}<"), &format!(">{escaped}<"))
+    }))
+}
+
 /// LaTeX 公式（不带 `$`）→ 线性文本。
 pub fn linear(latex: &str) -> String {
-    let prepared = prepare(latex.trim());
-    let Ok(xml) = latex2mathml::latex_to_mathml(&prepared, latex2mathml::DisplayStyle::Inline)
-    else {
+    let Some(xml) = convert(latex.trim(), latex2mathml::DisplayStyle::Inline) else {
         return latex.trim().to_string();
     };
-    let sanitized = sanitize(&xml);
-    let Ok(doc) = roxmltree::Document::parse(&sanitized) else {
+    let Ok(doc) = roxmltree::Document::parse(&xml) else {
         return latex.trim().to_string();
     };
     let out = sequence(doc.root_element().children().collect());
-    if out.is_empty() || out.contains("[PARSE ERROR") {
+    if out.is_empty() {
         return latex.trim().to_string();
+    }
+    out
+}
+
+/// `\text{}` 占位符的前缀，后面接序号（字母编码）。
+const TEXT_TAG: &str = "TMTEXT";
+
+fn base26(mut index: usize) -> String {
+    let mut out = String::from("aaaa");
+    for at in (0..4).rev() {
+        let digit = char::from(b'a' + (index % 26) as u8);
+        out.replace_range(at..at + 1, &digit.to_string());
+        index /= 26;
+    }
+    out
+}
+
+/// `\text{}` 里的内容写成纯文字：转义还原，小间距换成空格，嵌套的花括号去掉，行内公式的定界符去掉。
+fn plain_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => match chars.next() {
+                Some(c @ ('&' | '%' | '_' | '#' | '{' | '}' | '$')) => out.push(c),
+                Some(',') => out.push('\u{2009}'),
+                Some(';') => out.push('\u{2005}'),
+                Some(' ') | Some('\\') => out.push(' '),
+                Some('(') | Some(')') => {}
+                Some(c) if c.is_ascii_alphabetic() => {
+                    let mut name = c.to_string();
+                    while chars.peek().is_some_and(char::is_ascii_alphabetic) {
+                        name.push(chars.next().unwrap_or_default());
+                    }
+                    out.push_str(match name.as_str() {
+                        "textless" => "<",
+                        "textgreater" => ">",
+                        "textbackslash" => "\\",
+                        "textasciitilde" => "~",
+                        "textasciicircum" => "^",
+                        "textendash" => "\u{2013}",
+                        "textemdash" => "\u{2014}",
+                        _ => "",
+                    });
+                }
+                _ => {}
+            },
+            '{' | '}' => {}
+            '~' => out.push('\u{A0}'),
+            c => out.push(c),
+        }
     }
     out
 }
@@ -453,12 +823,29 @@ mod tests {
 
     /// 不认识的命令、转不了的语法：原样返回 LaTeX。
     #[test]
+    fn unsupported_forms_are_rewritten() {
+        for latex in [
+            r"\begin{cases} a & p \\ b & q \end{cases}",
+            r"\begin{aligned} a &= b \\ c &= d \end{aligned}",
+            r"f(x)=\begin{cases} 1 & x>0 \\ 0 & \text{否则} \end{cases}",
+            r"\xrightarrow[a]{b}", r"a \Big( b \bigr)", r"\boxed{x}", r"\color{red}{x}", r"x \tag{1}", r"\varnothing",
+            r"\deg x", r"1, \dots, n", r"\begin{pmatrix} a & b \\ c & d \end{pmatrix}", r"\sum_{\substack{i<j \\ k}} a",
+            r"\left( \frac{a}{b} \right.", r"a \pmod{n}", r"\text{当 \(x>0\)时}", r"\begin{vmatrix} a \end{vmatrix}",
+        ] {
+            assert!(mathml(latex, false).is_some(), "{latex} => {:?}", prepare(latex));
+        }
+        assert!(mathml(r"\begin{nosuchenv} a \end{nosuchenv}", false).is_none());
+        assert!(mathml(r"\left( \frac{a}{b", false).is_none());
+    }
+
+    #[test]
     fn unknown_input_falls_back_to_the_source() {
         assert_eq!(linear(r"\unknowncmd{x}"), r"\unknowncmd{x}");
         assert_eq!(
-            linear(r"\begin{cases} x \end{cases}"),
-            r"\begin{cases} x \end{cases}"
+            linear(r"\begin{nosuchenv} x \end{nosuchenv}"),
+            r"\begin{nosuchenv} x \end{nosuchenv}"
         );
         assert_eq!(linear("  x^2  "), "x^2");
     }
 }
+

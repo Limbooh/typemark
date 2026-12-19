@@ -5,6 +5,8 @@
 mod linear;
 mod world;
 
+pub(crate) use world::DocWorld;
+
 use std::sync::Arc;
 
 use typst::layout::{Frame, FrameItem, Point, Transform};
@@ -13,6 +15,16 @@ use typst_layout::PagedDocument;
 
 pub use linear::linear;
 pub use world::MATH_FONT;
+
+/// LaTeX 公式（不带 `$`）→ MathML，导出 HTML 和复制到 Word 用。转换器不认识的写法返回 `None`，调用方退回源码。
+pub fn mathml(latex: &str, display: bool) -> Option<String> {
+    linear::mathml(latex, display)
+}
+
+/// LaTeX → Typst 的数学源码，PDF 导出把它写进整篇文档里排版。命令名已按 typst 当前版本的符号名替换。
+pub(crate) fn typst_math(latex: &str) -> Result<String, MathError> {
+    convert(&with_current_symbols(latex))
+}
 
 /// 内嵌数学字体在 typst 里的族名。gpui 登记的族名不一样，要用 `gpui_family` 查。
 pub const MATH_FAMILY: &str = "New Computer Modern Math";
@@ -300,13 +312,15 @@ fn document(code: &str, display: bool, fallback_families: &[String]) -> String {
     )
 }
 
-/// 写成 Typst 的字符串字面量。
-fn typst_string(text: &str) -> String {
+/// 写成 Typst 的字符串字面量。花括号在字符串里会开启插值，也要转义。
+pub(crate) fn typst_string(text: &str) -> String {
     let mut out = String::from("\"");
     for c in text.chars() {
         match c {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
+            '{' => out.push_str("\\{"),
+            '}' => out.push_str("\\}"),
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),

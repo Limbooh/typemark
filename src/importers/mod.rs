@@ -1,0 +1,54 @@
+//! 导入：把 HTML、Word、PDF 转成 Markdown，在编辑器里接着写。只取内容和结构，版式不带过来。
+
+mod docx;
+mod html;
+pub(crate) mod omml;
+mod pdf;
+
+use std::path::Path;
+
+/// 导入时要知道的环境：解出来的图片写进文档的附件目录。
+pub struct Options<'a> {
+    /// 文档所在目录；没有打开文档时是 None，图片就没地方放。
+    pub base_dir: Option<&'a Path>,
+    /// 附件目录，相对文档目录，也可以是绝对路径。
+    pub attachments_dir: &'a str,
+}
+
+#[derive(Debug)]
+pub struct Document {
+    pub markdown: String,
+    /// 导入时丢掉的、转不动的东西，给用户看。
+    pub warnings: Vec<String>,
+}
+
+/// HTML → Markdown。
+pub fn html(bytes: &[u8], opts: &Options) -> Result<Document, String> {
+    html::import(bytes, opts)
+}
+
+/// Word → Markdown。公式转回 LaTeX，图片解出来存成附件。
+pub fn docx(bytes: &[u8], opts: &Options) -> Result<Document, String> {
+    docx::import(bytes, opts)
+}
+
+/// PDF → Markdown，只取得到文字：版式、图片、表格都带不过来。
+pub fn pdf(bytes: &[u8]) -> Result<Document, String> {
+    pdf::import(bytes)
+}
+
+/// 一份图片字节写进附件目录，返回在 Markdown 里引用它的路径；没地方放或者写不进去时返回 None。
+fn store_image(opts: &Options, bytes: &[u8], extension: &str) -> Option<String> {
+    let root = crate::attachments::attachments_root(opts.base_dir, opts.attachments_dir)?;
+    let path = crate::attachments::write_image(&root, bytes, extension).ok()?;
+    let name = path.file_name()?.to_str()?;
+    Some(crate::attachments::link_path(opts.attachments_dir, name))
+}
+
+/// 读出来的东西是不是空的；空的导入不算成功。
+fn finish(markdown: String, warnings: Vec<String>, what: &str) -> Result<Document, String> {
+    if markdown.trim().is_empty() {
+        return Err(format!("这份{what}里没有可导入的文字"));
+    }
+    Ok(Document { markdown, warnings })
+}

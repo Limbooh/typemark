@@ -289,7 +289,7 @@ impl Viewer {
     }
 
     /// 右上角弹出一条提示。
-    fn notify(&mut self, message: impl Into<SharedString>, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn notify(&mut self, message: impl Into<SharedString>, window: &mut Window, cx: &mut Context<Self>) {
         window.push_notification(Notification::error(message), cx);
     }
 

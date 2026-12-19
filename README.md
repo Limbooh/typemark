@@ -12,11 +12,11 @@ built with Zed's [GPUI](https://gpui.rs) framework.*
 
 **[English](README.en.md)**
 
-### 下载 v0.1.2
+### 下载 v0.1.5
 
-**[Linux 安装程序（.run）](https://gitee.com/limbooh/typemark/releases/download/v0.1.2/typemark-v0.1.2-linux-x64-setup.run)**
-· [Linux 免安装（.tar.gz）](https://gitee.com/limbooh/typemark/releases/download/v0.1.2/typemark-v0.1.2-linux-x64.tar.gz)
-· **[Windows 安装程序（.exe）](https://gitee.com/limbooh/typemark/releases/download/v0.1.2/typemark-v0.1.2-windows-x64-setup.exe)**
+**[Linux 安装程序（.run）](https://gitee.com/limbooh/typemark/releases/download/v0.1.5/typemark-v0.1.5-linux-x64-setup.run)**
+· [Linux 免安装（.tar.gz）](https://gitee.com/limbooh/typemark/releases/download/v0.1.5/typemark-v0.1.5-linux-x64.tar.gz)
+· **[Windows 安装程序（.exe）](https://gitee.com/limbooh/typemark/releases/download/v0.1.5/typemark-v0.1.5-windows-x64-setup.exe)**
 · [全部版本](https://gitee.com/limbooh/typemark/releases)
 
 </div>
@@ -48,13 +48,25 @@ typemark 选了第三条路——**默认就是排好版的纸**，想改哪里�
 - **LaTeX 公式排版**：行内 `$…$` 与独占一行的 `$$…$$` 由内置的排版引擎（typst + mitex）在后台
   排好，字形逐个画出——是真实的文字，不生成 SVG、不走位图，随主题变色、缩放清晰；公式里的中文
   自动用系统字体补齐。点一下公式整条选中，复制出来是可读的线性文本（`(−b ± √(b^2 − 4ac))/(2a)`），
-  右键可选"复制 LaTeX"；排不出来的公式原样显示源码（独占一行的还在下方说明原因）；设置里
-  可以把公式切换成"线性文本"显示；
+  右键可选"复制 LaTeX"或"复制为 Word 公式"（粘贴到 Word 里是能接着编辑的原生公式）；排不出来的
+  公式原样显示源码（独占一行的还在下方说明原因）；设置里可以把公式切换成"线性文本"显示；
 - **Mermaid 内置渲染**：纯 Rust 实现（23 种图），不依赖 Node、浏览器或 mmdc；
 - **YAML frontmatter** 自动跳过，Obsidian 笔记直接打开不乱排版；
 - **拖选与复制**：按住拖动逐字选择，单击粗体/斜体/删除线/行内代码自动选中该片段，
   双击整段或整块代码，代码块内可跨行拖选，Ctrl+C 复制所选、Ctrl+Shift+C 复制全文、
   Ctrl+Alt+C 复制源码。
+
+**导入与导出**
+
+- **导出**（文件菜单）：当前文档存成 HTML、PDF 或 Word（`.docx`）。PDF 由内置排版引擎生成，
+  公式、代码高亮、表格、任务列表和阅读时看到的一致；HTML 自带样式，公式同时给出 MathML 和
+  LaTeX 源码；Word 里标题、列表、表格、代码块（带语言）、脚注、图片是 Word 自己的样式，
+  公式是 Word 的原生公式，在 Word 里能接着编辑。转换在后台做，完成后通知；
+- **导入**（文件菜单）：HTML、Word（`.docx`）、PDF 转成 Markdown，写在源文件旁边并打开
+  （已有同名文件不覆盖），图片解出来存进附件目录。Word 文档带得走标题、列表、任务、表格、
+  代码块、公式（转回 LaTeX）、脚注、链接和图片；HTML 还原得最全，上下标、任务列表、脚注和
+  typemark 导出的公式都能回来；PDF 只能取到文字，按版面认出标题层级和段落，版式、图片、
+  表格带不过来，公式是散开的字符。丢掉了什么，导入后的提示里会说。
 
 **编辑**
 
@@ -85,11 +97,13 @@ typemark 选了第三条路——**默认就是排好版的纸**，想改哪里�
 
 - **GPU 渲染**：Zed 官方 GPUI 0.3 框架，wgpu 后端走 Vulkan（Wayland / X11）；
 - **大文档流畅**：正文与目录全部虚拟化，只构建可视区域的元素，内存与流畅度不随文档
-  大小增长——0.9MB / 12420 块的文档实测约 88MB 内存、滚动全程持平；
-- **轻与快**：冷启动到首帧实测约 0.25 秒（双显卡机器上自动跳过不可用的 NVIDIA Vulkan
-  驱动，可用时可配置关闭）、空闲内存约 35MB、空闲 CPU 接近 0；
-- **零运行时依赖**：单二进制，Mermaid 不需要 Node，公式排版引擎（typst、mitex 规范和数学字体）
-  也编在里面，不需要 LaTeX 发行版或浏览器；图片解码自带；语法高亮是内置的
+  大小增长——0.9MB / 12420 块的文档实测约 133MB 内存（PSS）、滚动全程持平；
+- **轻与快**：启动到窗口出现实测约 0.23 秒（1MB 的文档约 0.30 秒；双显卡机器上自动跳过不可用的
+  NVIDIA Vulkan 驱动，可用时可配置关闭）、空闲内存约 123MB（PSS，其中进程私有的只有约 17MB，
+  其余是二进制、系统库和字体文件的映射页，多个窗口之间共享）、空闲 CPU 接近 0；
+- **零运行时依赖**：单个 55MB 的二进制（按体积优化、去符号），Mermaid 不需要 Node，公式排版引擎
+  （typst、mitex 规范和数学字体）也编在里面，不需要 LaTeX 发行版或浏览器；图片解码自带；
+  语法高亮是内置的
   轻量词法分析，不引第三方解析器也不嵌 WebView。
 
 <div align="center">
@@ -102,34 +116,35 @@ typemark 选了第三条路——**默认就是排好版的纸**，想改哪里�
 
 ## 性能对比：typemark 与 Typora
 
-同一台机器、同一份文档、各自的默认设置和默认窗口大小，实测于 2026-12-18：Arch Linux
-（内核 7.3.6）、KDE Plasma 6.8 Wayland、i5-13420H / 32GB / Intel 核显，typemark 0.1.1（实测所用版本）
-对 Typora 1.14.9（Electron 42）。
+同一台机器、同一份文档、各自的默认设置和默认窗口大小，实测于 2026-12-19：Arch Linux
+（内核 7.3.6）、KDE Plasma 6.8 Wayland、i5-13420H / 32GB / Intel 核显，typmark 0.1.5 对 Typora 1.14.9
+（Electron 42）。
 
-| 指标 | typemark | Typora |
+| 指标 | typmark | Typora |
 | --- | --- | --- |
-| 安装体积 | 42 MB（单个可执行文件） | 405 MB |
+| 安装体积 | 55 MB（单个可执行文件） | 405 MB |
 | 进程数 | 1 | 7–8 |
-| 启动到窗口出现：README（18 KB，含表格、代码块和 4 张图片） | 0.20 s | 0.75 s |
-| 启动到窗口出现：0.94 MB / 12,420 块的文档 | 0.25 s | 0.74 s |
-| 内存（PSS）：README（18 KB） | 约 80 MB | 约 640 MB |
-| 内存（PSS）：0.94 MB / 12,420 块的文档 | 约 95 MB | 约 1.1 GB |
+| 启动到窗口出现：README（18 KB，含表格、代码块和 4 张图片） | 0.23 s | 0.70 s |
+| 启动到窗口出现：0.94 MB / 12,420 块的文档 | 0.30 s | 0.69 s |
+| 内存（PSS）：README（18 KB） | 约 123 MB | 约 700 MB |
+| 内存（PSS）：0.94 MB / 12,420 块的文档 | 约 133 MB | 约 1.1 GB |
 
 - **启动**：从进程启动到合成器显示窗口，文件缓存已热，取 10 次（大文档 5 次）的中位数。
-  typemark 窗口出现时文档已经排好版；Typora 打开大文档时窗口先出现，之后还在渲染
-  （头三秒的 CPU 占用约 180%、115%、59%），实测启动后 7–10 秒才降到 10% 以下。
-- **内存**：窗口静置后的进程树 PSS 合计，共享库按比例分摊到各进程。typemark 的 PSS 里
-  约 27 MB 是进程私有内存，其余是二进制和共享库映射的文件页，开多个窗口时共享。
-- **空闲 CPU**（窗口可见、静置 20 秒）：打开上面那份带截图的 README 时 typemark 约 0%，
-  Typora 约 12–15%；把文档里的图片去掉后两者都接近 0。
+  typmark 窗口出现时文档已经排好版；Typora 打开大文档时窗口先出现，之后还在渲染
+  （头三秒的 CPU 占用约 180%、115%、59%），实测启动后约 6 秒才降到 10% 以下（上一次测是 7–10 秒）。
+- **内存**：窗口静置后的进程树 PSS 合计，共享库按比例分摊到各进程。typmark 的 PSS 里约 17 MB
+  是进程私有内存，其余是二进制（约 33 MB）、系统共享库（约 55 MB）和字体等文件的映射页，
+  开多个窗口时共享。
+- **空闲 CPU**（窗口可见、静置 20 秒）：打开上面那份带截图的 README 时 typmark 约 0%，
+  Typora 约 12–15%（2026-12-18 实测）；把文档里的图片去掉后两者都接近 0。窗口不在屏幕上合成时
+  （比如锁屏）Typora 也会降到 1% 以下——2026-12-19 这次重测就是在锁屏状态下跑的，
+  Typora 读到 0.4%–0.6%。
 - **口径**：数据只代表这一台机器和这两个版本。Typora 的功能面宽得多（插件、导出、多标签
   等），这里比的只是"打开并阅读一份 Markdown 文档"。
 - **复现**：测量脚本、样例文档与完整步骤在 [benchmarks/](benchmarks/)，一条命令即可复核。
-- **0.1.5 开发版的口径变化**（2026-12-19，同一台机器、同样两份文档，只测了 typemark）：加入设置页
-  （gpui-component）和公式排版（typst）之后，二进制从 42 MB 涨到 96 MB（`strip` 后 79 MB，`xz` 后
-  22 MB）；启动到窗口出现 0.18 s / 0.25 s，没有变慢；内存（PSS）约 113 MB / 125 MB，多出来的约 15 MB
-  全是可执行文件映射进来的页面（代码和只读数据），多个窗口之间共享。发布 0.1.5 时会连同
-  Typora 一起重测整张表。
+- **和 0.1.1 比**：0.1.1 的 typmark 是 42 MB、PSS 约 83 MB。0.1.5 加进了公式排版（typst + mitex）、
+  设置页和导入导出，默认优化设置下二进制是 96 MB（去符号后 79 MB）；发布配置改成按体积优化
+  （`opt-level = "z"`、fat LTO、去符号）之后是 55 MB，代价是启动慢了几十毫秒（见"构建细节"）。
 
 ## 安装
 
@@ -138,9 +153,9 @@ typemark 选了第三条路——**默认就是排好版的纸**，想改哪里�
 从 [Releases](https://gitee.com/limbooh/typemark/releases) 下载 `typemark-v<版本>-linux-x64-setup.run`：
 
 ```bash
-chmod +x typemark-v0.1.2-linux-x64-setup.run
-./typemark-v0.1.2-linux-x64-setup.run          # 装到 ~/.local，不需要 root
-sudo ./typemark-v0.1.2-linux-x64-setup.run     # 或装到 /usr/local，所有用户可用
+chmod +x typemark-v0.1.5-linux-x64-setup.run
+./typemark-v0.1.5-linux-x64-setup.run          # 装到 ~/.local，不需要 root
+sudo ./typemark-v0.1.5-linux-x64-setup.run     # 或装到 /usr/local，所有用户可用
 ```
 
 安装程序会做这些事：把 `typemark` 放进 PATH（`~/.local/bin` 或 `/usr/local/bin`）；安装桌面入口
@@ -155,7 +170,8 @@ sudo ./typemark-v0.1.2-linux-x64-setup.run     # 或装到 /usr/local，所有�
   会话，Vulkan 驱动（没有独显时装 `mesa-vulkan-drivers` 走软件渲染即可），fontconfig 字体
 - 免安装：下载 `typemark-v<版本>-linux-x64.tar.gz`，解压后直接 `./typemark 文档.md`
 
-安装程序和二进制自检已在 Arch、Ubuntu 22.04、AlmaLinux 9 上实测；图形界面目前只在 Arch（KDE Wayland）上实测。
+安装程序和二进制自检在 0.1.2 时已在 Arch、Ubuntu 22.04、AlmaLinux 9 上实测（0.1.5 的包还没有
+在这些系统上重跑）；图形界面目前只在 Arch（KDE Wayland）上实测。
 
 ### Windows
 
@@ -213,7 +229,11 @@ typemark --selfcheck # 不开窗的纯逻辑自检（解析 + 元素树构建）
   截图存成 `image-年月日-时分秒.扩展名`，复制、拖进来的文件保留原名，已有文件不会被覆盖；
   文字照旧按文字粘贴。
 - 公式：`$…$` 是行内公式，`$$…$$` 单独成段时居中独占一行。预览模式下点一下公式整条选中，
-  `Ctrl+C` 复制出来是线性文本，右键选"复制 LaTeX"拿到源码；编辑模式下光标所在的块显示公式源码。
+  `Ctrl+C` 复制出来是线性文本，右键选"复制 LaTeX"拿到源码，或选"复制为 Word 公式"；
+  编辑模式下光标所在的块显示公式源码。
+- 导入、导出都在"文件"菜单里：导出的 HTML / PDF / Word 存到你选的位置；导入的 HTML / Word / PDF
+  转成 Markdown，写在源文件旁边（同名时加"（导入）"）并打开。Linux 上"复制为 Word 公式"需要
+  系统里有 `wl-copy`（Wayland）或 `xclip`（X11）。
 
 ### 快捷键
 
@@ -315,8 +335,9 @@ GPUI 不内置文本输入控件，typemark 自己实现了光标、选区、增
 `gpui_renderer_d3d11`（构建期编译着色器，发行包不再需要携带 HLSL 源码）。
 依赖无需任何 vendored 补丁或本地修正，clone 后直接构建。
 
-发布构建默认开 thin LTO + 单 codegen unit（阅读器每帧都跑热路径，实测能再挤出
-两三成帧耗时）。
+发布配置为体积优先：`opt-level = "z"`、fat LTO、单 codegen unit、`strip = true`，二进制
+55 MB（默认设置是 96 MB）。实测代价是启动到窗口出现慢 25–45 毫秒、大文档里每次击键的 CPU
+时间多约一成；想要速度优先就把 `opt-level` 改成 `"s"`（约 61 MB，比 `"z"` 快一成左右）或 `3`。
 
 ## Roadmap
 
@@ -332,7 +353,7 @@ GPUI 不内置文本输入控件，typemark 自己实现了光标、选区、增
   并在文档里写入相对路径；
 - [x] **明 / 暗两套主题**；
 - [ ] **自定义主题**：用 CSS 文件定义配色与字体；
-- [ ] **导出 PDF / HTML / Word**；
+- [x] **导出 PDF / HTML / Word**，**导入 HTML / Word / PDF**（Word 公式两个方向都是原生公式）；
 - [ ] **多端一致的快捷键与菜单**（Windows 版仍是实验性质，macOS 未适配）；
 - [ ] **界面国际化**（中文 / 英文）；
 - [x] **对不熟悉 Markdown 语法的用户友好的编辑**：右键菜单和"编辑"菜单里直接插入标题级别、
@@ -364,6 +385,14 @@ GPUI 不内置文本输入控件，typemark 自己实现了光标、选区、增
   其余语言单色显示；
 - 文件对话框走系统原生接口：Windows 是系统对话框，Linux 需要 xdg-desktop-portal（主流桌面都带），
   没有时退回 kdialog 或 zenity；两者都没有的话"打开…"没有反应；
+- 导入只取内容和结构，不带版式：Word 里不靠样式做的格式（手工改字号当标题、空行排版）认不出来，
+  艺术字、文本框、批注、修订都丢；PDF 导入拿不到图片和表格，多栏排版的阅读顺序可能乱；
+  导入进来的上下标、下划线写成 `<sub>`、`<sup>`、`<u>` 行内 HTML，typemark 自己的预览按原文
+  显示这些标签（导出和阅读器的显示正常）；
+- 导出 Word 时常见公式都能转，个别命令（`\xrightarrow` 这类带标注的箭头、部分宏包命令）转不成
+  Word 公式时按 LaTeX 源码放进公式；导出的 Word 文档只在 LibreOffice 里实测过，公式结构是按
+  OOXML 规范核对的，还没有在真正的 Word 里验证；
+- "复制为 Word 公式"放进剪贴板的是 Word 的 HTML 片段格式，粘贴效果还没有在真实 Word 上验证过；
 - `[[笔记]]` 双链暂不支持跳转（`![[图片.png]]` 嵌入已支持）；
 - 粘贴、拖入只收 png / jpg / gif / webp / bmp / svg 图片，TIFF 等阅读器显示不了的格式会提示并不插入；
 - 公式在排版里是一个整体：行内公式放不进一行剩余宽度时整个挪到下一行，比一整行还宽时按字形边界

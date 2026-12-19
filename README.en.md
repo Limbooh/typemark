@@ -12,11 +12,11 @@ built with Zed's [GPUI](https://gpui.rs) framework.*
 
 **[简体中文](README.md)**
 
-### Download v0.1.2
+### Download v0.1.5
 
-**[Linux installer (.run)](https://gitee.com/limbooh/typemark/releases/download/v0.1.2/typemark-v0.1.2-linux-x64-setup.run)**
-· [Linux portable (.tar.gz)](https://gitee.com/limbooh/typemark/releases/download/v0.1.2/typemark-v0.1.2-linux-x64.tar.gz)
-· **[Windows installer (.exe)](https://gitee.com/limbooh/typemark/releases/download/v0.1.2/typemark-v0.1.2-windows-x64-setup.exe)**
+**[Linux installer (.run)](https://gitee.com/limbooh/typemark/releases/download/v0.1.5/typemark-v0.1.5-linux-x64-setup.run)**
+· [Linux portable (.tar.gz)](https://gitee.com/limbooh/typemark/releases/download/v0.1.5/typemark-v0.1.5-linux-x64.tar.gz)
+· **[Windows installer (.exe)](https://gitee.com/limbooh/typemark/releases/download/v0.1.5/typemark-v0.1.5-windows-x64-setup.exe)**
 · [All releases](https://gitee.com/limbooh/typemark/releases)
 
 </div>
@@ -59,7 +59,8 @@ A single binary, a native window, rendered directly on the GPU.
   background by a built-in engine (typst + mitex) and drawn glyph by glyph — real text, no
   SVG and no bitmaps, recoloured by the theme and crisp at any zoom; Chinese inside a formula
   falls back to the system fonts. Click a formula to select it as a whole; copying gives readable
-  linear text (`(−b ± √(b^2 − 4ac))/(2a)`), and the context menu offers "复制 LaTeX" (copy LaTeX).
+  linear text (`(−b ± √(b^2 − 4ac))/(2a)`), and the context menu offers "复制 LaTeX" (copy LaTeX)
+  or "复制为 Word 公式" (copy as a Word formula — pasted into Word it is a native, editable equation).
   A formula that cannot be typeset stays as its source (a display formula also prints the reason
   underneath), and a setting switches all formulas to linear text;
 - **Built-in Mermaid rendering**: pure Rust (23 diagram types), no Node, browser or
@@ -70,6 +71,22 @@ A single binary, a native window, rendered directly on the GPU.
   whole code block, drag across lines inside code blocks; Ctrl+C copies the
   selection, Ctrl+Shift+C the plain text of the whole document, Ctrl+Alt+C the
   Markdown source.
+
+**Import and export**
+
+- **Export** (File menu): save the current document as HTML, PDF or Word (`.docx`). The PDF is
+  produced by the built-in typesetting engine — math, syntax highlighting, tables and task lists
+  look as they do on screen; the HTML is self-contained and carries every formula as MathML together
+  with its LaTeX source; in the Word file headings, lists, tables, code blocks (with language),
+  footnotes and images use Word's own styles and every formula is a native Word equation you can keep
+  editing. Conversion runs in the background and notifies when done;
+- **Import** (File menu): turn HTML, Word (`.docx`) or PDF into Markdown, written next to the source
+  file (never over an existing file) and opened; embedded images are extracted into the attachments
+  directory. From Word: headings, lists, tasks, tables, code blocks, equations (back to LaTeX),
+  footnotes, links and images come across; HTML round-trips most completely — sub/superscripts, task
+  lists, footnotes and the formulas typemark exports all come back; PDF yields text only: heading
+  levels and paragraphs are recovered from the layout, but styling, images and tables are left behind
+  and formulas arrive as loose characters. Whatever was dropped is listed in the notice after import.
 
 **Editing**
 
@@ -113,15 +130,17 @@ A single binary, a native window, rendered directly on the GPU.
   Vulkan (Wayland / X11);
 - **Smooth on large documents**: the body and the outline are fully virtualized —
   only visible elements are built, so memory and smoothness don't grow with the
-  document (a 0.9 MB / 12,420-block document measured about 88 MB of memory with
+  document (a 0.9 MB / 12,420-block document measured about 133 MB of memory (PSS) with
   flat scroll performance);
-- **Light and fast**: about 0.25 s cold start to first frame (on hybrid-GPU machines the
-  unusable NVIDIA Vulkan driver is skipped automatically; set `vulkan_icd = "all"` to
-  disable), ~35 MB idle memory, near-zero idle CPU;
-- **Zero runtime dependencies**: a single binary, Mermaid without Node, the math typesetting
-  engine (typst, the mitex spec and the math font) compiled in — no TeX distribution, no
-  browser; built-in image decoding; syntax highlighting is a built-in lightweight lexer — no
-  third-party parser, no WebView.
+- **Light and fast**: about 0.23 s from launch to the window appearing (about 0.30 s for the
+  1 MB document; on hybrid-GPU machines the unusable NVIDIA Vulkan driver is skipped
+  automatically; set `vulkan_icd = "all"` to disable), ~123 MB idle memory (PSS — only about
+  17 MB of it is private to the process; the rest is file-backed pages of the binary, system
+  libraries and font files, shared between windows), near-zero idle CPU;
+- **Zero runtime dependencies**: a single 55 MB binary (optimised for size, stripped), Mermaid
+  without Node, the math typesetting engine (typst, the mitex spec and the math font) compiled
+  in — no TeX distribution, no browser; built-in image decoding; syntax highlighting is a
+  built-in lightweight lexer — no third-party parser, no WebView.
 
 <div align="center">
 
@@ -134,41 +153,42 @@ A single binary, a native window, rendered directly on the GPU.
 ## Performance: typemark vs Typora
 
 Same machine, same documents, default settings and default window size for both, measured on
-2026-12-18: Arch Linux (kernel 7.3.6), KDE Plasma 6.8 on Wayland, i5-13420H / 32 GB / Intel
-integrated graphics, typemark 0.1.1 (the build measured) vs Typora 1.14.9 (Electron 42).
+2026-12-19: Arch Linux (kernel 7.3.6), KDE Plasma 6.8 on Wayland, i5-13420H / 32 GB / Intel
+integrated graphics, typmark 0.1.5 vs Typora 1.14.9 (Electron 42).
 
-| Metric | typemark | Typora |
+| Metric | typmark | Typora |
 | --- | --- | --- |
-| Install size | 42 MB (one executable) | 405 MB |
+| Install size | 55 MB (one executable) | 405 MB |
 | Processes | 1 | 7–8 |
-| Launch to window shown: README (18 KB, with a table, code blocks and 4 images) | 0.20 s | 0.75 s |
-| Launch to window shown: 0.94 MB / 12,420-block document | 0.25 s | 0.74 s |
-| Memory (PSS): README (18 KB) | ~80 MB | ~640 MB |
-| Memory (PSS): 0.94 MB / 12,420-block document | ~95 MB | ~1.1 GB |
+| Launch to window shown: README (18 KB, with a table, code blocks and 4 images) | 0.23 s | 0.70 s |
+| Launch to window shown: 0.94 MB / 12,420-block document | 0.30 s | 0.69 s |
+| Memory (PSS): README (18 KB) | ~123 MB | ~700 MB |
+| Memory (PSS): 0.94 MB / 12,420-block document | ~133 MB | ~1.1 GB |
 
 - **Launch**: from process start until the compositor shows the window, with a warm file cache;
-  median of 10 runs (5 for the large document). typemark's window comes up with the document
+  median of 10 runs (5 for the large document). typmark's window comes up with the document
   already laid out. With the large document Typora shows its window first and keeps rendering
-  (CPU about 180%, 115% and 59% in the first three seconds), dropping below 10% only after 7–10
-  seconds.
+  (CPU about 180%, 115% and 59% in the first three seconds), dropping below 10% only after about
+  6 seconds (7–10 seconds in the previous measurement).
 - **Memory**: PSS summed over the process tree once the window has been left idle, with shared
-  libraries split proportionally between processes. About 27 MB of typemark's PSS is private
-  memory; the rest is file-backed pages of the binary and shared libraries, shared by all
-  typemark windows.
+  libraries split proportionally between processes. About 17 MB of typmark's PSS is private
+  memory; the rest is file-backed pages — the binary (about 33 MB), system shared libraries
+  (about 55 MB) and font files — shared by all typmark windows.
 - **Idle CPU** (window visible, left alone for 20 s): with the README above, which contains
-  screenshots, typemark sits at about 0% and Typora at about 12–15%; with the images removed
-  from the document both are close to 0.
+  screenshots, typmark sits at about 0% and Typora at about 12–15% (measured 2026-12-18); with
+  the images removed from the document both are close to 0. When its window is not being
+  composited on screen (a locked session, for instance) Typora also drops below 1% — the
+  2026-12-19 re-run happened while the screen was locked and read 0.4–0.6% for Typora.
 - **Caveats**: the numbers describe this one machine and these two versions. Typora does far
   more (plugins, export, tabs, …); the only thing compared here is "open and read a Markdown
   document".
 - **Reproduce**: the scripts, sample documents and full instructions live in
   [benchmarks/](benchmarks/); one command re-runs the whole comparison.
-- **What changed in the 0.1.5 development build** (2026-12-19, same machine and documents,
-  typemark only): with the settings page (gpui-component) and math typesetting (typst) added,
-  the binary grew from 42 MB to 96 MB (79 MB after `strip`, 22 MB after `xz`); launch to window
-  shown is 0.18 s / 0.25 s, no slower; memory (PSS) is about 113 MB / 125 MB — the extra 15 MB
-  is pages mapped from the executable (code and read-only data), shared between windows. The whole
-  table, Typora included, will be re-measured for the 0.1.5 release.
+- **Compared with 0.1.1**: typmark 0.1.1 was 42 MB with about 83 MB of PSS. 0.1.5 adds math
+  typesetting (typst + mitex), the settings page and import/export; with default optimisation
+  settings the binary is 96 MB (79 MB after `strip`). With the release profile switched to
+  size optimisation (`opt-level = "z"`, fat LTO, stripped) it is 55 MB, at the cost of a few
+  dozen milliseconds at launch (see "Build notes").
 
 ## Install
 
@@ -178,9 +198,9 @@ Download `typemark-v<version>-linux-x64-setup.run` from
 [Releases](https://gitee.com/limbooh/typemark/releases):
 
 ```bash
-chmod +x typemark-v0.1.2-linux-x64-setup.run
-./typemark-v0.1.2-linux-x64-setup.run          # install to ~/.local, no root needed
-sudo ./typemark-v0.1.2-linux-x64-setup.run     # or to /usr/local, for all users
+chmod +x typemark-v0.1.5-linux-x64-setup.run
+./typemark-v0.1.5-linux-x64-setup.run          # install to ~/.local, no root needed
+sudo ./typemark-v0.1.5-linux-x64-setup.run     # or to /usr/local, for all users
 ```
 
 The installer puts `typemark` on your PATH (`~/.local/bin` or `/usr/local/bin`),
@@ -202,8 +222,9 @@ desktop caches.
 - Portable: download `typemark-v<version>-linux-x64.tar.gz`, unpack it and run
   `./typemark document.md`
 
-The installer and the binary's self-check have been tested on Arch, Ubuntu 22.04 and
-AlmaLinux 9; the GUI has so far only been tested on Arch (KDE Wayland).
+The installer and the binary's self-check were tested on Arch, Ubuntu 22.04 and AlmaLinux 9
+for 0.1.2 (the 0.1.5 packages have not been re-run on those systems yet); the GUI has so far
+only been tested on Arch (KDE Wayland).
 
 ### Windows
 
@@ -274,8 +295,11 @@ typemark --selfcheck # headless logic self-check (parsing + element tree)
   their name, and existing files are never overwritten; text is still pasted as text.
 - Math: `$…$` is an inline formula; `$$…$$` on a line of its own becomes a centred display
   formula. In preview mode click a formula to select it as a whole, `Ctrl+C` copies it as
-  linear text, and the context menu's "复制 LaTeX" copies the source; in edit mode the block
-  under the caret shows the formula source.
+  linear text, the context menu's "复制 LaTeX" copies the source and "复制为 Word 公式" copies it
+  as a Word equation; in edit mode the block under the caret shows the formula source.
+- Import and export live in the File menu: exports go where you save them; an imported HTML / Word /
+  PDF file becomes a Markdown file next to the source (with "（导入）" added if the name is taken)
+  and is opened. On Linux "copy as Word formula" needs `wl-copy` (Wayland) or `xclip` (X11).
 
 ### Shortcuts
 
@@ -390,8 +414,11 @@ runs on Vulkan). Windows uses `gpui_renderer_d3d11` (shaders compiled at build
 time — release packages no longer carry HLSL sources). No vendored patches or
 local fixes are needed; clone and build.
 
-Release builds default to thin LTO + one codegen unit (the reader runs its hot path
-every frame; measured another 20–30% off frame time).
+The release profile is size-first: `opt-level = "z"`, fat LTO, one codegen unit and
+`strip = true`, giving a 55 MB binary (96 MB with default settings). The measured cost is
+25–45 ms more until the window appears and roughly 10% more CPU per keystroke in a large
+document; for speed-first builds set `opt-level` to `"s"` (about 61 MB, roughly 10% faster than
+`"z"`) or `3`.
 
 ## Roadmap
 
@@ -408,7 +435,8 @@ Checkboxes mark what the current version already supports.
   document and referenced with a relative path;
 - [x] **Light / dark themes**;
 - [ ] **Custom themes** defined with a CSS file;
-- [ ] **Export to PDF / HTML / Word**;
+- [x] **Export to PDF / HTML / Word** and **import HTML / Word / PDF** (Word equations are native
+  in both directions);
 - [ ] **Consistent shortcuts and menus across platforms** (the Windows build is still
   experimental, macOS is not supported);
 - [ ] **Internationalization** (Chinese / English UI);
@@ -449,6 +477,18 @@ support, …) are listed under [Known limitations](#known-limitations).
 - File dialogs use the platform's native dialogs: the system dialog on Windows, and
   xdg-desktop-portal on Linux (every mainstream desktop ships it), falling back to
   `kdialog` or `zenity`; with none of them, "Open…" does nothing;
+- import takes content and structure, never styling: Word formatting that isn't done with styles
+  (a heading faked by changing the font size, layout done with blank lines) isn't recognized, and
+  WordArt, text boxes, comments and tracked changes are dropped; PDF import gets neither images nor
+  tables, and the reading order of multi-column pages can come out wrong; imported sub/superscripts
+  and underlines are written as `<sub>`, `<sup>`, `<u>` inline HTML, which typemark's own preview
+  shows as literal tags (exports and other readers display them correctly);
+- most common formulas convert to Word equations; commands that don't convert (`\xrightarrow`-style
+  labelled arrows, some package macros) are placed into the equation as LaTeX source. The exported
+  Word files have only been tested in LibreOffice — their structure was checked against the OOXML
+  specification, not in real Word;
+- "copy as Word formula" puts a Word HTML fragment on the clipboard; the result of pasting into real
+  Word has not been verified yet;
 - `[[note]]` wiki links don't navigate yet (`![[image.png]]` embeds work);
 - pasting and dropping accept png / jpg / gif / webp / bmp / svg images only; formats the
   viewer cannot show, such as TIFF, are reported and not inserted;
