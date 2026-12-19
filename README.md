@@ -173,7 +173,9 @@ Typora 闭源、付费；typmark 是 MIT 协议的开源软件，免费使用，
 - **零运行时依赖**：单个 55MB 的二进制（按体积优化、去符号），Mermaid 不需要 Node，公式排版引擎
   （typst、mitex 规范和数学字体）也编在里面，不需要 LaTeX 发行版或浏览器；图片解码自带；
   语法高亮是内置的
-  轻量词法分析，不引第三方解析器也不嵌 WebView。
+  轻量词法分析，不引第三方解析器也不嵌 WebView；
+- **不开窗口也能用**：命令行转换文档、把网页存成 Markdown，还能当 MCP 服务器、给 AI 助手装技能文件
+  （见[命令行与 AI 助手](#命令行与-ai-助手)）。
 
 <div align="center">
 
@@ -355,6 +357,41 @@ typemark --selfcheck # 不开窗的纯逻辑自检（解析 + 元素树构建）
 编辑模式下的鼠标：单击落光标（行首左侧留白也能落），按住拖动跨块选择，双击选词，
 三击选整块，`Ctrl+点击` 打开链接。
 
+## 命令行与 AI 助手
+
+不开窗口也能用：转换文档、把网页存成 Markdown，都能在终端和脚本里跑，也可以交给 AI 助手调用。
+
+```bash
+typemark convert 笔记.md --to pdf           # Markdown → PDF（也可以 --to html / --to docx）
+typemark convert a.md b.md --to html         # 一次转多个
+typemark convert 报告.docx -o 报告.md         # Word → Markdown（HTML、PDF 同理，只取内容和结构）
+cat a.md | typemark convert - --to html -o -  # 走管道：标准输入进，标准输出出
+typemark url https://example.com/posts/hello -o hello.md   # 网页 → Markdown
+```
+
+- `convert`：Markdown 转 PDF / HTML / Word，HTML / Word / PDF 转回 Markdown，用的就是"文件"菜单里
+  导入、导出的那一套。不给 `-o` 时输出写在输入文件旁边，只换扩展名；已存在的文件要加 `--force` 才覆盖；
+  `--json` 把结果按 JSON 输出，给程序读。
+- `url`：下载网页，只留文章正文（导航、侧栏、页脚、分享、评论都去掉），相对链接补成绝对地址，
+  标题、来源、作者、发布时间写进文档开头的属性区；地址是 PDF 时按 PDF 导入。下载走环境变量里的代理
+  （`HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` / `NO_PROXY`）。网页里的图片不下载，保持绝对地址。
+- 退出码：`0` 成功，`1` 转换或下载失败，`2` 参数写错了；原因写在标准错误输出里。
+  `typemark <子命令> --help` 看全部选项。
+
+给 AI 助手用有两种接法。设置里的"命令行与 AI"页把命令和配置都摆出来了，一键复制：
+
+- **MCP 服务器**：`typemark mcp` 在标准输入输出上跑一个 MCP 服务器，提供三个工具——
+  `convert_document`（文档互转）、`url_to_markdown`（网页存成 Markdown）、`typemark_info`（版本与支持的格式）。
+  在助手的 MCP 配置里登记（以读 `mcpServers` 配置段的客户端为例）：
+
+  ```json
+  { "mcpServers": { "typemark": { "command": "typemark", "args": ["mcp"] } } }
+  ```
+
+- **技能文件**：`typemark skill install` 把一份 SKILL.md 写进 `~/.agents/skills/typemark/`（按 Agent Skills
+  的约定放，支持这个约定的助手会自己发现），里面写明了命令、例子和限制；别的助手用 `--dir` 指到它读技能的
+  目录。`typemark skill show` 直接把文件内容打印出来。
+
 ## 配置
 
 `~/.config/typemark/config.toml`（首次运行自动生成）：
@@ -470,7 +507,9 @@ GPUI 不内置文本输入控件，typemark 自己实现了光标、选区、增
 - [x] **代码块语法高亮**（SQL、Rust、C、Python、JavaScript、JSON、Bash、TOML 等常用语言，
   阅读态与编辑态一致）；
 - [x] **顺手的围栏输入**：敲出 ``` 自动补闭合围栏、退格成对删除，光标闪烁与图标化
-  的模式切换（0.1.2）。
+  的模式切换（0.1.2）；
+- [x] **命令行与 AI 助手**：不开窗口的格式转换、把网页存成 Markdown、MCP 服务器、技能文件，
+  设置页里能一键复制命令和配置。
 
 其余已知短板（表格的行列命令、`[[笔记]]` 双链跳转、macOS 适配等）见[已知限制](#已知限制)。
 
@@ -506,7 +545,10 @@ GPUI 不内置文本输入控件，typemark 自己实现了光标、选区、增
 - 公式在排版里是一个整体：行内公式放不进一行剩余宽度时整个挪到下一行，比一整行还宽时按字形边界
   折到下一行接着画；偏高的行内公式（`\dfrac`、行内的小矩阵）略微缩小，带下括号的这种缩到七成仍
   放不下时显示源码；块级公式比阅读列还宽时等比缩小；`\xrightarrow` 这类带标注的箭头不随标注拉长；
-  不支持的命令（如 `\begin{Vmatrix}`）按源码显示并提示。
+  不支持的命令（如 `\begin{Vmatrix}`）按源码显示并提示；
+- 命令行的网页转 Markdown 靠的是页面结构上的规律：正文容器按 class / id 里的常见词和链接比例来认，
+  版式特别的页面可能多留下一点导航文字；靠脚本生成内容的页面（单页应用）转出来几乎是空的，这时会给出警告。
+  Windows 上的命令行输出（从终端借控制台那一段）没有在真实 Windows 上验证过。
 
 ## 相关项目
 
