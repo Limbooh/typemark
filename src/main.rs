@@ -278,7 +278,7 @@ fn main() {
     // mermaid 渲染缓存和文档里的 .svg 图片都是绝对/相对文件路径)
     // Linux 上先筛掉本机不可用的 NVIDIA 驱动（Vulkan / EGL），gpui 初始化图形栈时才不会白白载入
     #[cfg(target_os = "linux")]
-    typemark::vulkan::prefer_icds(&config::load_or_create());
+    typemark::vulkan::prepare_graphics(&config::load_or_create());
 
     gpui_platform::application().with_assets(FsAssetSource).run(move |cx: &mut App| {
         // 组件库(设置页的控件):窗口根节点要用它的 Root 包一层

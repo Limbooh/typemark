@@ -8420,6 +8420,7 @@ dependencies = [
  "gpui-component",
  "gpui-kit-assets",
  "gpui_platform",
+ "gpui_renderer_wgpu",
  "htmd",
  "image",
  "jiff 0.2.46",

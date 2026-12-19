@@ -6,7 +6,6 @@
 //! 是 [`Pick::Unavailable`] 再把外部程序那一路放到后台执行器上跑。
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 /// 对话框的应答归类后的结果。
 #[derive(Debug, PartialEq, Eq)]
@@ -58,7 +57,7 @@ pub fn start_directory(current: Option<&Path>) -> PathBuf {
 }
 
 fn run(program: &str, args: &[String]) -> Option<String> {
-    let output = Command::new(program).args(args).output().ok()?;
+    let output = crate::vulkan::command(program).args(args).output().ok()?;
     if !output.status.success() {
         return None;
     }

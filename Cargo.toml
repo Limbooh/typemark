@@ -41,6 +41,11 @@ latex2mathml = "0.2.3"
 # 读 latex2mathml 给出的 MathML(把公式转成可复制的线性文本)
 roxmltree = "0.21"
 
+# Linux：起窗口前先问 wgpu 有没有可用的 Vulkan 显卡，有的话就不再初始化 OpenGL 那一路驱动；
+# 用的是渲染框架自带的那份 wgpu（版本随 gpui），不另外引入
+[target.'cfg(target_os = "linux")'.dependencies]
+gpui_renderer_wgpu = "0.3.0"
+
 # ---- 导入导出（HTML / PDF / Word）----
 # PDF 导出：把 Markdown 转成 Typst 文档后排版，公式沿用 mitex 那一套
 typst-pdf = "0.15.1"
