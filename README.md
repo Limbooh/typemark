@@ -28,6 +28,70 @@ built with Zed's [GPUI](https://gpui.rs) framework.*
 typemark 选了第三条路——**默认就是排好版的纸**，想改哪里，点进去直接改，
 其余内容保持渲染不动。单二进制、原生窗口、GPU 直渲。
 
+## 比 Typora 强在哪
+
+typmark 的阅读排版和 Live Preview 交互都学自 Typora；下面这几件事，做得更进一步。
+
+### 公式能原样带进 Word，不用装 Pandoc
+
+公式由内置的排版引擎（typst + mitex）排好，逐个字形画出来——是真正的文字，不是图片或 SVG：
+随主题变色、缩放不糊，复制出来是可读的线性文本。右键一条公式，可以"复制 LaTeX"，也可以
+"复制为 Word 公式"；用"文件 → 导出"存成 Word，文档里的公式是 Word 自己的公式，能接着编辑。
+反过来也行：Word 文档里的公式对象，导入后变回 LaTeX。
+
+Typora 的公式由 MathJax 渲染；要把带公式的文档导出成 Word、或导入 `.docx`，得先装 Pandoc。
+typmark 的 LaTeX ↔ Word 公式转换是自己实现的，单个可执行文件，不需要任何外部程序。
+
+<img src="docs/screenshots/formula.png" alt="公式排版：行内公式、求和、积分、矩阵、分段函数、多行推导" width="100%">
+
+<div align="center"><img src="docs/screenshots/formula-dark.png" alt="深色主题下的公式" width="100%"></div>
+
+<div align="center"><img src="docs/screenshots/formula-menu.png" alt="右键公式：复制 LaTeX、复制为 Word 公式" width="600"></div>
+
+想亲手试：用 typmark 打开 [docs/demo/formulas.md](docs/demo/formulas.md)，导出成 Word 看看。
+Word 里的效果目前只在 LibreOffice 里验证过，见[已知限制](#已知限制)。
+
+### 导入、导出不依赖 Pandoc
+
+- **导出**成 PDF、HTML、Word。PDF 由内置排版引擎生成，公式、代码高亮、表格和阅读时看到的一致；
+  Word 里标题、列表、表格、代码块、脚注、图片是 Word 自己的样式，公式是原生公式。
+- **导入** Word（`.docx`）、HTML、PDF，转成 Markdown 写在源文件旁边并打开。Word 里的标题、列表、
+  表格、公式（转回 LaTeX）、脚注、图片都带得走；PDF 能取到文字，并按版面认出标题层级。
+
+Typora 里 Word 的导入导出都要先装 Pandoc，PDF 只能导出、不能导入。typmark 的转换全在进程内
+完成，装好就能用。
+
+<img src="docs/screenshots/export.png" alt="同一份文档导出的 PDF（左）和 Word（右，在 LibreOffice 里打开）" width="100%">
+
+*同一份文档导出的 PDF（左）和 Word（右，在 LibreOffice 里打开）。*
+
+<img src="docs/screenshots/import.png" alt="Word 文档（左，LibreOffice Writer）导入 typmark 后的 Markdown（右）" width="100%">
+
+*左：`fourier-notes.docx` 在 LibreOffice Writer 里，公式是 Word 的公式对象；右：typmark 导入后生成的
+Markdown，公式变回 LaTeX。*
+
+### 一个进程，常驻内存不到 100 MB
+
+typmark 是原生的单进程程序：打开这份 README，常驻内存约 77 MB（系统监视器里显示的数字），启动
+0.23 秒。Typora 基于 Electron：同一份文档要 7–8 个进程、约 700 MB，启动 0.67 秒。测量方法和完整
+数据见[性能对比](#性能对比typemark-与-typora)——几 MB 的超大文档内存会跟着涨，那里也写了。
+
+### 快捷键在设置页里直接改
+
+每条快捷键——包括导入、导出这些默认没绑键的动作——都能点一下右侧的按键、再按下新的组合键录
+进去，立即生效并写回配置文件；和别的动作撞车的标成橙色，改过的行可以单独或整页恢复默认。
+Typora 也能改菜单栏命令的快捷键，但 Windows / Linux 上要手改 `conf.user.json` 再重启，macOS 上
+走系统的"应用快捷键"，应用里没有录制的界面。
+
+<img src="docs/screenshots/shortcuts.png" alt="设置页的快捷键页：给导入 Word、导出 PDF、导出 Word 录了新的组合键" width="760">
+
+### MIT 开源
+
+Typora 闭源、付费；typmark 是 MIT 协议的开源软件，免费使用，欢迎提 issue 和 PR。
+
+话说回来，Typora 的功能面宽得多（多标签、图片上传、主题和插件生态），三个平台都成熟；typmark
+目前只做 Linux 和 Windows，Windows 版还是实验性质。
+
 ## 特性
 
 **阅读**
@@ -55,6 +119,8 @@ typemark 选了第三条路——**默认就是排好版的纸**，想改哪里�
 - **拖选与复制**：按住拖动逐字选择，单击粗体/斜体/删除线/行内代码自动选中该片段，
   双击整段或整块代码，代码块内可跨行拖选，Ctrl+C 复制所选、Ctrl+Shift+C 复制全文、
   Ctrl+Alt+C 复制源码。
+
+<div align="center"><img src="docs/screenshots/mermaid.png" alt="Mermaid 内置渲染：思维导图、时间线、流程图、时序图" width="92%"></div>
 
 **导入与导出**
 
@@ -96,11 +162,14 @@ typemark 选了第三条路——**默认就是排好版的纸**，想改哪里�
 **底层**
 
 - **GPU 渲染**：Zed 官方 GPUI 0.3 框架，wgpu 后端走 Vulkan（Wayland / X11）；
-- **大文档流畅**：正文与目录全部虚拟化，只构建可视区域的元素，内存与流畅度不随文档
-  大小增长——0.9MB / 12420 块的文档实测约 79MB 内存（PSS，其中进程私有的约 34MB）、滚动全程持平；
-- **轻与快**：启动到窗口出现实测约 0.23 秒（1MB 的文档约 0.29 秒；双显卡机器上自动跳过不可用的
-  NVIDIA 驱动（Vulkan 和 EGL），可用时可配置关闭）、空闲内存约 72MB（PSS，其中进程私有的只有约 22MB，
-  其余是二进制、系统库和字体文件的映射页，多个窗口之间共享）、空闲 CPU 接近 0；
+- **大文档流畅**：正文与目录全部虚拟化，只构建可视区域的元素，滚动全程持平；内存只随文档
+  缓慢增长——0.9MB / 12420 块的文档比 18KB 的 README 只多约 7MB（系统监视器里的常驻内存
+  约 84MB 对 77MB），源文件超过 1MB 以后大约每 MB 多占 10MB；
+- **轻与快**：启动到窗口出现实测约 0.23 秒（1MB 的文档约 0.29 秒）；空闲内存约 77MB（RSS，就是
+  系统监视器里显示的数字；按共享页分摊的 PSS 约 61MB），其中进程私有的匿名内存只有约 16MB，其余是
+  二进制、驱动和字体文件的映射页，多个窗口之间共享；空闲 CPU 接近 0。用不上的显卡驱动会自动跳过：
+  双显卡机器上跳过不可用的 NVIDIA 驱动，有可用的 Vulkan 显卡时连 OpenGL 驱动栈也不加载（它常驻
+  三十多 MB；想保留见[配置](#配置)里的 `TYPEMARK_ALLOW_GL`）；
 - **零运行时依赖**：单个 55MB 的二进制（按体积优化、去符号），Mermaid 不需要 Node，公式排版引擎
   （typst、mitex 规范和数学字体）也编在里面，不需要 LaTeX 发行版或浏览器；图片解码自带；
   语法高亮是内置的
@@ -116,9 +185,9 @@ typemark 选了第三条路——**默认就是排好版的纸**，想改哪里�
 
 ## 性能对比：typemark 与 Typora
 
-同一台机器、同一份文档、各自的默认设置和默认窗口大小，实测于 2026-12-19：Arch Linux
-（内核 7.3.6）、KDE Plasma 6.8 Wayland、i5-13420H / 32GB / Intel 核显，typmark 0.1.5 对 Typora 1.14.9
-（Electron 42）。
+同一台机器、同一份文档、各自的默认设置和默认窗口大小；Typora 于 2026-12-19、typmark 于 2026-12-20
+实测：Arch Linux（内核 7.3.6）、KDE Plasma 6.8 Wayland、i5-13420H / 32GB / Intel 核显，typmark 0.1.5
+对 Typora 1.14.9（Electron 42）。
 
 | 指标 | typmark | Typora |
 | --- | --- | --- |
@@ -126,17 +195,22 @@ typemark 选了第三条路——**默认就是排好版的纸**，想改哪里�
 | 进程数 | 1 | 7–8 |
 | 启动到窗口出现：README（18 KB，含表格、代码块和 4 张图片） | 0.23 s | 0.67 s |
 | 启动到窗口出现：0.94 MB / 12,420 块的文档 | 0.29 s | 0.67 s |
-| 内存（PSS）：README（18 KB） | 约 72 MB | 约 700 MB |
-| 内存（PSS）：0.94 MB / 12,420 块的文档 | 约 79 MB | 约 1.1 GB |
+| 内存（PSS）：README（18 KB） | 约 61 MB | 约 700 MB |
+| 内存（PSS）：0.94 MB / 12,420 块的文档 | 约 70 MB | 约 1.1 GB |
+| 内存（RSS，系统监视器里显示的数字）：README（18 KB） | **约 77 MB** | 未单独记录 |
+| 内存（RSS）：0.94 MB / 12,420 块的文档 | **约 84 MB** | 未单独记录 |
 
 - **启动**：从进程启动到合成器显示窗口，文件缓存已热，取 10 次（大文档 5 次）的中位数。
   typmark 窗口出现时文档已经排好版；Typora 打开大文档时窗口先出现，之后还在渲染
   （头三秒的 CPU 占用约 180%、115%、59%），实测启动后约 6 秒才降到 10% 以下（上一次测是 7–10 秒）。
-- **内存**：窗口静置后的进程树 PSS 合计，共享库按比例分摊到各进程。typmark 的 PSS 里约 22 MB
-  （大文档约 34 MB）是进程私有内存，其余是二进制（约 33 MB）、Mesa / Vulkan 驱动（约 14 MB）和
-  字体文件的映射页（约 8 MB），开多个窗口时共享。共享页按进程数分摊，同一台机器上别的程序开着
-  关着，typmark 的 PSS 会跟着浮动十几到二十几 MB——比较两个版本要在同一时段交替着测（表里是晚上
-  七点那轮的数字；半小时后用同一个二进制重测，读到 81 MB / 88 MB）。
+- **内存**：窗口静置后的进程树 PSS 合计，共享库按比例分摊到各进程。RSS 是系统监视器里显示的
+  常驻内存，共享页整个算进来、不摊派，所以比 PSS 大；Typora 的 RSS 没有单独记录（只会比它的 PSS
+  更大）。typmark 的 PSS 里约 16 MB（大文档约 27 MB）是进程私有的匿名内存，其余是二进制（约 33 MB）、
+  字体文件的映射页（约 7 MB）、Vulkan 驱动（约 4 MB）和少量系统库，开多个窗口时共享。共享页按
+  进程数分摊，同一台机器上别的程序开着关着，typmark 的 PSS 会跟着浮动十几到二十几 MB——比较两个
+  版本要在同一时段交替着测。
+- **内存与文档大小**：源文件超过 1 MB 以后大约每 MB 多占 10 MB（5.66 MB 的文档 RSS 约 132 MB），
+  这部分是文档模型本身，和渲染无关。
 - **空闲 CPU**（窗口可见、静置 20 秒）：打开上面那份带截图的 README 时 typmark 约 0%，
   Typora 约 12–15%（2026-12-18 实测）；把文档里的图片去掉后两者都接近 0。窗口不在屏幕上合成时
   （比如锁屏）Typora 也会降到 1% 以下——2026-12-19 这次重测就是在锁屏状态下跑的，
@@ -147,10 +221,16 @@ typemark 选了第三条路——**默认就是排好版的纸**，想改哪里�
 - **和 0.1.1 比**：0.1.1 的 typmark 是 42 MB、PSS 约 83 MB。0.1.5 加进了公式排版（typst + mitex）、
   设置页和导入导出，默认优化设置下二进制是 96 MB（去符号后 79 MB）；发布配置改成按体积优化
   （`opt-level = "z"`、fat LTO、去符号）之后是 55 MB，代价是启动慢了几十毫秒（见"构建细节"）。
-  内存中途一度涨到 123 MB / 133 MB：gpui 初始化 OpenGL 时 glvnd 把 NVIDIA 的 EGL 库也载入了
-  （这台机器上并没有可用的 NVIDIA 设备），文档模型里的向量也留着解析时的冗余容量。现在没有可用
-  NVIDIA 设备时连 EGL 一起跳过，加载完文档把解析期的空闲内存还给系统，模型按实际长度收紧，
-  回到 72 MB / 79 MB（同一时段新旧对比各降约 25 MB）。
+  内存中途走过一段弯路，分两步降了回来：
+  - 一度涨到 PSS 123 MB / 133 MB：gpui 初始化 OpenGL 时 glvnd 把 NVIDIA 的 EGL 库也载入了
+    （这台机器上并没有可用的 NVIDIA 设备），文档模型里的向量也留着解析时的冗余容量。现在没有可用
+    的 NVIDIA 设备时连 EGL 一起跳过，加载完文档把解析期的空闲内存还给系统，模型按实际长度收紧——
+    同一时段新旧对比各降约 25 MB；
+  - 渲染框架起窗口时会把 Vulkan 和 OpenGL 两路显卡都枚举一遍再挑，OpenGL 那一路让 glvnd 把 Mesa 的
+    gallium 和 LLVM 整个载进来，常驻三十多 MB，而真正用来画的是 Vulkan。现在有可用的 Vulkan 显卡时
+    就跳过这一路：同一时段对比，RSS 从约 112–119 MB 降到 77–84 MB，PSS 从约 78–87 MB 降到 61–70 MB
+    （就是表里的数字）；没有硬件 Vulkan 显卡的机器照旧，OpenGL 仍是退路（`TYPEMARK_ALLOW_GL=1`
+    可以保留）。
 
 ## 安装
 
@@ -288,6 +368,9 @@ attachments = ["attachments"]
 vulkan_icd = "auto"
 ```
 
+Linux 上还有一个环境变量 `TYPEMARK_ALLOW_GL=1`：保留渲染框架的 OpenGL 初始化。默认有可用的 Vulkan
+显卡时就跳过它（省三十多 MB 常驻内存）；万一窗口出不来或渲染异常，设上它再试。
+
 下面这些项都有默认值，不写也行；在设置页（`Ctrl+,`）里改过才会写回来：
 
 ```toml
@@ -413,6 +496,8 @@ GPUI 不内置文本输入控件，typemark 自己实现了光标、选区、增
 - 导出 Word 时常见公式都能转，个别命令（`\xrightarrow` 这类带标注的箭头、部分宏包命令）转不成
   Word 公式时按 LaTeX 源码放进公式；导出的 Word 文档只在 LibreOffice 里实测过，公式结构是按
   OOXML 规范核对的，还没有在真正的 Word 里验证；
+- 导出的 Word 里，多行对齐的推导（`aligned`）在 LibreOffice 中每行 `=` 前面会多出一个 ¿：写法和 Word
+  自己保存的一样，是 LibreOffice 导入公式时的毛病，在 Word 里还没有验证过；
 - "复制为 Word 公式"放进剪贴板的是 Word 的 HTML 片段格式，粘贴效果还没有在真实 Word 上验证过；
 - `[[笔记]]` 双链暂不支持跳转（`![[图片.png]]` 嵌入已支持）；
 - 粘贴、拖入只收 png / jpg / gif / webp / bmp / svg 图片，TIFF 等阅读器显示不了的格式会提示并不插入；

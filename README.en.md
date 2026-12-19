@@ -30,6 +30,83 @@ typemark takes a third path — **by default you are reading a typeset page; to 
 something, click into it and type**, and everything else stays rendered.
 A single binary, a native window, rendered directly on the GPU.
 
+## Why typmark over Typora
+
+typmark learned its reading typography and its Live Preview interaction from Typora; in the
+areas below it goes further.
+
+### Formulas travel to and from Word without Pandoc
+
+Formulas are typeset by the built-in engine (typst + mitex) and drawn glyph by glyph — real text,
+not an image or SVG: recoloured by the theme, crisp at any zoom, and copied as readable linear
+text. Right-click a formula to "复制 LaTeX" (copy LaTeX) or "复制为 Word 公式" (copy as a Word
+formula); export the document to Word and every formula is a native Word equation you can keep
+editing. It works the other way too: the equations in a Word document come back as LaTeX on import.
+
+Typora renders math with MathJax, and exporting a document with formulas to Word — or importing a
+`.docx` — requires Pandoc. typmark's LaTeX ↔ Word equation conversion is its own: one executable,
+no external programs.
+
+<img src="docs/screenshots/formula.png" alt="Typeset formulas: inline math, sums, integrals, a matrix, a piecewise function, a multi-line derivation" width="100%">
+
+<div align="center"><img src="docs/screenshots/formula-dark.png" alt="Formulas in the dark theme" width="100%"></div>
+
+<div align="center"><img src="docs/screenshots/formula-menu.png" alt="Right-clicking a formula: copy LaTeX, copy as a Word formula" width="600"></div>
+
+Try it yourself: open [docs/demo/formulas.md](docs/demo/formulas.md) in typmark and export it to
+Word. The Word side has so far only been verified in LibreOffice — see
+[Known limitations](#known-limitations).
+
+### Import and export without Pandoc
+
+- **Export** to PDF, HTML and Word. The PDF comes from the built-in typesetting engine, so math,
+  syntax highlighting and tables look as they do on screen; in the Word file headings, lists,
+  tables, code blocks, footnotes and images use Word's own styles and formulas are native equations.
+- **Import** Word (`.docx`), HTML and PDF; the Markdown is written next to the source file and
+  opened. From Word, headings, lists, tables, equations (back to LaTeX), footnotes and images come
+  across; from PDF you get the text, with heading levels recovered from the layout.
+
+In Typora both Word directions need Pandoc installed first, and PDF can only be exported, never
+imported. typmark does every conversion in-process — it works as soon as it is installed.
+
+<img src="docs/screenshots/export.png" alt="The same document exported to PDF (left) and Word (right, opened in LibreOffice)" width="100%">
+
+*The same document exported to PDF (left) and Word (right, opened in LibreOffice).*
+
+<img src="docs/screenshots/import.png" alt="A Word document (left, LibreOffice Writer) and the Markdown typmark imported from it (right)" width="100%">
+
+*Left: `fourier-notes.docx` in LibreOffice Writer, its equations are Word equation objects;
+right: the Markdown typmark generated on import, with every equation back as LaTeX.*
+
+### One process, under 100 MB resident
+
+typmark is a native single-process program: with this README open it holds about 77 MB of resident
+memory (the number a system monitor shows) and starts in 0.23 s. Typora is an Electron app: the
+same document takes 7–8 processes and about 700 MB, with a 0.67 s launch. See
+[Performance](#performance-typmark-vs-typora) for the method and the full data — very large
+documents of several MB do use more, and that is covered there too.
+
+### Shortcuts are changed in the settings page
+
+Every shortcut — including actions with no key by default, such as import and export — is changed
+by clicking the key on the right and pressing the new combination. It takes effect at once and is
+written back to the config file; a combination that collides with another action is marked in
+orange, and changed rows can be reset one by one or for the whole page. Typora can also reassign
+the shortcuts of its menu-bar commands, but on Windows / Linux that means editing `conf.user.json`
+by hand and restarting, and on macOS going through the system's App Shortcuts — there is no
+recorder inside the app.
+
+<img src="docs/screenshots/shortcuts.png" alt="The Shortcuts settings page with new combinations recorded for Import Word, Export PDF and Export Word" width="760">
+
+### MIT licensed
+
+Typora is closed source and paid; typmark is MIT-licensed open source, free to use, and issues and
+pull requests are welcome.
+
+To be fair, Typora does far more (tabs, image upload, themes and a plugin ecosystem) and is mature
+on all three platforms; typmark currently targets Linux and Windows only, and the Windows build is
+still experimental.
+
 ## Features
 
 **Reading**
@@ -71,6 +148,8 @@ A single binary, a native window, rendered directly on the GPU.
   whole code block, drag across lines inside code blocks; Ctrl+C copies the
   selection, Ctrl+Shift+C the plain text of the whole document, Ctrl+Alt+C the
   Markdown source.
+
+<div align="center"><img src="docs/screenshots/mermaid.png" alt="Built-in Mermaid rendering: a mind map, a timeline, a flowchart and a sequence diagram" width="92%"></div>
 
 **Import and export**
 
@@ -129,14 +208,18 @@ A single binary, a native window, rendered directly on the GPU.
 - **GPU rendering**: Zed's official GPUI 0.3 framework with the wgpu backend on
   Vulkan (Wayland / X11);
 - **Smooth on large documents**: the body and the outline are fully virtualized —
-  only visible elements are built, so memory and smoothness don't grow with the
-  document (a 0.9 MB / 12,420-block document measured about 79 MB of memory (PSS), of which
-  about 34 MB is private to the process, with flat scroll performance);
+  only visible elements are built, and scrolling stays flat; memory grows only slowly with the
+  document (a 0.9 MB / 12,420-block document takes only about 7 MB more than the 18 KB README —
+  about 84 MB vs 77 MB of resident memory as a system monitor shows it; beyond 1 MB of source
+  it is roughly 10 MB more per MB);
 - **Light and fast**: about 0.23 s from launch to the window appearing (about 0.29 s for the
-  1 MB document; on hybrid-GPU machines the unusable NVIDIA driver is skipped automatically,
-  Vulkan and EGL alike; set `vulkan_icd = "all"` to disable), ~72 MB idle memory (PSS — only
-  about 22 MB of it is private to the process; the rest is file-backed pages of the binary,
-  system libraries and font files, shared between windows), near-zero idle CPU;
+  1 MB document); ~77 MB idle memory (RSS, the number a system monitor shows; about 61 MB as
+  PSS, which splits shared pages) — only about 16 MB of it is private anonymous memory, the rest
+  is file-backed pages of the binary, drivers and font files, shared between windows; near-zero
+  idle CPU. GPU drivers that cannot be used are skipped automatically: the unusable NVIDIA driver
+  on hybrid-GPU machines, and the whole OpenGL driver stack when a hardware Vulkan adapter exists
+  (that one keeps 30-odd MB resident; see `TYPEMARK_ALLOW_GL` under
+  [Configuration](#configuration) to keep it);
 - **Zero runtime dependencies**: a single 55 MB binary (optimised for size, stripped), Mermaid
   without Node, the math typesetting engine (typst, the mitex spec and the math font) compiled
   in — no TeX distribution, no browser; built-in image decoding; syntax highlighting is a
@@ -152,9 +235,9 @@ A single binary, a native window, rendered directly on the GPU.
 
 ## Performance: typemark vs Typora
 
-Same machine, same documents, default settings and default window size for both, measured on
-2026-12-19: Arch Linux (kernel 7.3.6), KDE Plasma 6.8 on Wayland, i5-13420H / 32 GB / Intel
-integrated graphics, typmark 0.1.5 vs Typora 1.14.9 (Electron 42).
+Same machine, same documents, default settings and default window size for both; Typora was
+measured on 2026-12-19 and typmark on 2026-12-20: Arch Linux (kernel 7.3.6), KDE Plasma 6.8 on
+Wayland, i5-13420H / 32 GB / Intel integrated graphics, typmark 0.1.5 vs Typora 1.14.9 (Electron 42).
 
 | Metric | typmark | Typora |
 | --- | --- | --- |
@@ -162,8 +245,10 @@ integrated graphics, typmark 0.1.5 vs Typora 1.14.9 (Electron 42).
 | Processes | 1 | 7–8 |
 | Launch to window shown: README (18 KB, with a table, code blocks and 4 images) | 0.23 s | 0.67 s |
 | Launch to window shown: 0.94 MB / 12,420-block document | 0.29 s | 0.67 s |
-| Memory (PSS): README (18 KB) | ~72 MB | ~700 MB |
-| Memory (PSS): 0.94 MB / 12,420-block document | ~79 MB | ~1.1 GB |
+| Memory (PSS): README (18 KB) | ~61 MB | ~700 MB |
+| Memory (PSS): 0.94 MB / 12,420-block document | ~70 MB | ~1.1 GB |
+| Memory (RSS, what a system monitor shows): README (18 KB) | **~77 MB** | not recorded separately |
+| Memory (RSS): 0.94 MB / 12,420-block document | **~84 MB** | not recorded separately |
 
 - **Launch**: from process start until the compositor shows the window, with a warm file cache;
   median of 10 runs (5 for the large document). typmark's window comes up with the document
@@ -171,13 +256,16 @@ integrated graphics, typmark 0.1.5 vs Typora 1.14.9 (Electron 42).
   (CPU about 180%, 115% and 59% in the first three seconds), dropping below 10% only after about
   6 seconds (7–10 seconds in the previous measurement).
 - **Memory**: PSS summed over the process tree once the window has been left idle, with shared
-  libraries split proportionally between processes. About 22 MB of typmark's PSS is private
-  memory (about 34 MB with the large document); the rest is file-backed pages — the binary
-  (about 33 MB), the Mesa / Vulkan driver stack (about 14 MB) and font files (about 8 MB) —
-  shared by all typmark windows. Shared pages are split between the processes mapping them, so
-  typmark's PSS moves by 10–25 MB depending on what else is running on the machine; to compare
-  two versions, measure them back to back in the same session (the table holds the 7 pm round;
-  half an hour later the same binary read 81 MB / 88 MB).
+  libraries split proportionally between processes. RSS is the resident memory a system monitor
+  shows: shared pages are counted in full rather than split, so it is larger than PSS (Typora's
+  RSS was not recorded separately; it can only be larger than its PSS). About 16 MB of typmark's
+  PSS is private anonymous memory (about 27 MB with the large document); the rest is file-backed
+  pages — the binary (about 33 MB), font files (about 7 MB), the Vulkan driver (about 4 MB) and a
+  few system libraries — shared by all typmark windows. Shared pages are split between the
+  processes mapping them, so typmark's PSS moves by 10–25 MB depending on what else is running
+  on the machine; to compare two versions, measure them back to back in the same session.
+- **Memory vs document size**: beyond 1 MB of source each additional MB costs roughly 10 MB
+  (a 5.66 MB document sits at about 132 MB RSS). That part is the document model itself, not rendering.
 - **Idle CPU** (window visible, left alone for 20 s): with the README above, which contains
   screenshots, typmark sits at about 0% and Typora at about 12–15% (measured 2026-12-18); with
   the images removed from the document both are close to 0. When its window is not being
@@ -192,13 +280,21 @@ integrated graphics, typmark 0.1.5 vs Typora 1.14.9 (Electron 42).
   typesetting (typst + mitex), the settings page and import/export; with default optimisation
   settings the binary is 96 MB (79 MB after `strip`). With the release profile switched to
   size optimisation (`opt-level = "z"`, fat LTO, stripped) it is 55 MB, at the cost of a few
-  dozen milliseconds at launch (see "Build notes"). Memory had climbed to 123 MB / 133 MB along
-  the way: glvnd loaded NVIDIA's EGL libraries while gpui initialised OpenGL (this machine has
-  no usable NVIDIA device), and the document model kept the spare capacity its vectors grew
-  during parsing. EGL is now skipped together with Vulkan when no NVIDIA device is usable,
-  the parser's scratch memory is returned to the system once a document is loaded, and the
-  model is tightened to its real length — back to 72 MB / 79 MB (about 25 MB less than the
-  previous 0.1.5 development build when both are measured back to back).
+  dozen milliseconds at launch (see "Build notes"). Memory took a detour on the way and came
+  back down in two steps:
+  - it had climbed to 123 MB / 133 MB of PSS: glvnd loaded NVIDIA's EGL libraries while gpui
+    initialised OpenGL (this machine has no usable NVIDIA device), and the document model kept
+    the spare capacity its vectors grew during parsing. EGL is now skipped together with Vulkan
+    when no NVIDIA device is usable, the parser's scratch memory is returned to the system once
+    a document is loaded, and the model is tightened to its real length — about 25 MB less than
+    the previous 0.1.5 development build when both are measured back to back;
+  - when gpui opens a window it enumerates both the Vulkan and the OpenGL backends before
+    picking one; the OpenGL pass makes glvnd load Mesa's gallium and LLVM in full, over 30 MB
+    resident, while Vulkan is what actually draws. That pass is now skipped whenever a hardware
+    Vulkan adapter is available: measured back to back, RSS went from about 112–119 MB to
+    77–84 MB and PSS from about 78–87 MB to 61–70 MB (the numbers in the table). Machines
+    without a hardware Vulkan adapter are unchanged and OpenGL remains the fallback
+    (`TYPEMARK_ALLOW_GL=1` keeps it everywhere).
 
 ## Install
 
@@ -367,6 +463,11 @@ attachments = ["attachments"]
 vulkan_icd = "auto"
 ```
 
+On Linux there is also the environment variable `TYPEMARK_ALLOW_GL=1`: it keeps the rendering
+framework's OpenGL initialisation. By default that pass is skipped whenever a hardware Vulkan
+adapter is available (it keeps 30-odd MB resident); if the window ever fails to appear or
+renders incorrectly, set it and try again.
+
 The keys below all have defaults and can be left out; they are written back once
 you change them in the settings page (`Ctrl+,`):
 
@@ -519,6 +620,9 @@ support, …) are listed under [Known limitations](#known-limitations).
   labelled arrows, some package macros) are placed into the equation as LaTeX source. The exported
   Word files have only been tested in LibreOffice — their structure was checked against the OOXML
   specification, not in real Word;
+- in exported Word files a multi-line aligned derivation (`aligned`) shows a stray ¿ before the
+  `=` of every row in LibreOffice; the markup matches what Word itself writes and the artefact is
+  LibreOffice's equation import — it has not been checked in real Word;
 - "copy as Word formula" puts a Word HTML fragment on the clipboard; the result of pasting into real
   Word has not been verified yet;
 - `[[note]]` wiki links don't navigate yet (`![[image.png]]` embeds work);
