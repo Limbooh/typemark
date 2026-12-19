@@ -18,7 +18,7 @@ use crate::{config, Viewer, ThemeName};
 pub use gpui_component::setting::{SelectIndex, SettingsState};
 pub use gpui_component::slider::{SliderEvent, SliderState};
 
-const HOME_URL: &str = "https://gitee.com/limbooh/typemark";
+pub(super) const HOME_URL: &str = "https://gitee.com/limbooh/typemark";
 
 const SHORTCUTS: &[(&str, &str)] = &[
     ("Ctrl + O", "打开文档"),

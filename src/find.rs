@@ -50,8 +50,8 @@ impl Viewer {
     }
 
     fn show_find(&mut self, window: &mut Window, cx: &mut Context<Self>, use_seed: bool) {
-        // 设置页盖在整个窗口上:这时不在它背后开查找栏
-        if self.show_settings {
+        // 设置页或关于对话框盖在整个窗口上:这时不在它背后开查找栏
+        if self.show_settings || self.about_open {
             return;
         }
         if self.find.is_none() {

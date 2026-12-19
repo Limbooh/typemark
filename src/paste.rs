@@ -114,7 +114,7 @@ impl Viewer {
     /// 拖放：拖进来的是 Markdown 文件就打开它；图片文件存进附件目录并插入链接。
     pub(super) fn drop_paths(&mut self, paths: &ExternalPaths, window: &mut Window, cx: &mut Context<Self>) {
         self.drag_hover.set(false);
-        if self.show_settings || self.quit_prompt {
+        if self.show_settings || self.quit_prompt || self.about_open {
             return;
         }
         let files: Vec<&PathBuf> = paths.paths().iter().filter(|path| path.is_file()).collect();
@@ -134,7 +134,7 @@ impl Viewer {
 
     /// 把图片存进附件目录并在正文里插入链接。文档还没有保存路径时先"另存为"，存好了接着做。
     fn import_images(&mut self, images: Vec<PendingImage>, window: &mut Window, cx: &mut Context<Self>) {
-        if self.show_settings || self.quit_prompt {
+        if self.show_settings || self.quit_prompt || self.about_open {
             return;
         }
         if self.file_path.is_none() {

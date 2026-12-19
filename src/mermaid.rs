@@ -65,14 +65,32 @@ pub fn cache_dir() -> PathBuf {
 /// → BGRA 像素交给 gpui。文字由 resvg 的字体栈排版(CJK 走系统字体)。
 pub fn render_to_bitmap(source: &str, max_w: f32, max_h: f32) -> Result<Arc<RenderImage>, String> {
     let svg = mermaid_rs_renderer::render(source).map_err(|e| format!("mermaid 渲染失败:{e}"))?;
+    rasterize(&svg, max_w, max_h, Some(std::sync::Arc::new(system_fontdb())))
+}
+
+/// 光栅化一段现成的 SVG。没有文字的图(应用图标)不走系统字体库,不必扫字体。
+pub fn rasterize_svg(svg: &str, max_w: f32, max_h: f32) -> Result<Arc<RenderImage>, String> {
+    rasterize(svg, max_w, max_h, None)
+}
+
+/// usvg 解析 → resvg 光栅化(不超 max,最多 2x 清晰度)→ BGRA 像素交给 gpui。
+/// 文字按给定的字体库排版(CJK 走系统字体);`fontdb` 为 None 时图里不能有文字。
+fn rasterize(
+    svg: &str,
+    max_w: f32,
+    max_h: f32,
+    fontdb: Option<std::sync::Arc<usvg::fontdb::Database>>,
+) -> Result<Arc<RenderImage>, String> {
     let mut opts = usvg::Options::default();
-    opts.fontdb = std::sync::Arc::new(system_fontdb());
-    opts.font_family = "Noto Sans CJK SC".into();
-    let tree = usvg::Tree::from_str(&svg, &opts).map_err(|e| format!("mermaid SVG 解析失败:{e}"))?;
+    if let Some(fontdb) = fontdb {
+        opts.fontdb = fontdb;
+        opts.font_family = "Noto Sans CJK SC".into();
+    }
+    let tree = usvg::Tree::from_str(svg, &opts).map_err(|e| format!("SVG 解析失败:{e}"))?;
     let size = tree.size();
     let (w, h) = (size.width(), size.height());
     if !(w > 0.0 && h > 0.0) {
-        return Err("mermaid 图尺寸无效".to_string());
+        return Err("SVG 尺寸无效".to_string());
     }
     let scale = (max_w / w).min(max_h / h).clamp(0.1, 2.0);
     let (pw, ph) = ((w * scale).ceil() as u32, (h * scale).ceil() as u32);
@@ -107,6 +125,14 @@ mod probes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// "关于"对话框的应用图标走不带字体库的光栅化:仓库里的图标要能解析出方形位图
+    #[test]
+    fn bundled_app_icon_rasterizes() {
+        let icon = rasterize_svg(include_str!("../docs/typemark.svg"), 128.0, 128.0).unwrap();
+        let size = icon.size(0);
+        assert_eq!((size.width.0, size.height.0), (128, 128));
+    }
 
     #[test]
     fn detects_mermaid_lang_tags() {

@@ -66,10 +66,21 @@ use gpui::{
     TitlebarOptions, Window, WindowBounds, WindowOptions, UTF16Selection, img,
 };
 
+use gpui_component::link::Link as UrlLink;
+
 const SAMPLE_MD: &str = include_str!("sample.md");
 
 /// 光标闪烁周期。光标动一下就亮满一个周期再进入明暗交替。
 const CARET_BLINK: std::time::Duration = std::time::Duration::from_millis(530);
+
+/// 应用图标(与仓库 docs/typemark.svg 同一份),"关于"对话框里按原色光栅化显示。
+const APP_ICON_SVG: &str = include_str!("../docs/typemark.svg");
+static ABOUT_ICON: std::sync::OnceLock<Option<Arc<gpui::RenderImage>>> = std::sync::OnceLock::new();
+
+/// "关于"对话框用的图标位图,只光栅化一次。
+fn about_icon() -> Option<Arc<gpui::RenderImage>> {
+    ABOUT_ICON.get_or_init(|| typemark::mermaid::rasterize_svg(APP_ICON_SVG, 128.0, 128.0).ok()).clone()
+}
 
 /// 菜单栏/状态栏用的内嵌图标(24×24 线条风格,绘制时按文字色染色)。
 const ICON_EYE: &[u8] = include_bytes!("icons/eye.svg");
@@ -107,6 +118,18 @@ fn tip(text: &'static str, theme: Theme) -> impl Fn(&mut Window, &mut App) -> gp
         cx.new(|_| TipView { text: text.into(), theme }).into()
     }
 }
+
+/// 滚动条的几何:轨道铺满 `frame_height`,上下各留 4px。返回滑块顶部的位置和可移动行程;
+/// 行程也是拖动、轨道点击换算百分比的分母。拉到底时滑块下沿贴着可视区底部。
+fn scrollbar_geometry(
+    frame_height: gpui::Pixels,
+    thumb_height: gpui::Pixels,
+    percentage: f32,
+) -> (gpui::Pixels, gpui::Pixels) {
+    let travel = (frame_height - px(8.) - thumb_height).max(px(1.));
+    (px(4.) + travel * percentage.clamp(0., 1.), travel)
+}
+
 const SIDEBAR_WIDTH: f32 = 232.;
 /// 顶部菜单栏高度。
 const MENU_BAR_H: f32 = 36.;
@@ -155,7 +178,7 @@ actions!(
         Redo, Cut, Paste, SelectAll, Heading1, Heading2, Heading3, Heading4, Heading5, Heading6,
         ClearHeading, UnorderedList, OrderedList, TaskList, QuoteBlock, CodeBlock, Table, Link, Image,
         Settings, InsertTab, Find, FindNext, FindPrev, CopyLatex, CopyMathMl, ImportHtml, ImportWord, ImportPdf, ExportHtml,
-        ExportPdf, ExportWord
+        ExportPdf, ExportWord, ShowAbout
     ]
 );
 
@@ -426,6 +449,7 @@ fn debug_startup_action() -> Option<Box<dyn gpui::Action>> {
         Ok("import-html") => Some(Box::new(ImportHtml)),
         Ok("import-word") => Some(Box::new(ImportWord)),
         Ok("import-pdf") => Some(Box::new(ImportPdf)),
+        Ok("about") => Some(Box::new(ShowAbout)),
         _ => None,
     }
 }
@@ -663,6 +687,8 @@ struct Viewer {
     save_error: Option<String>,
     /// 有未保存的修改却要退出:正在窗口里询问(保存并退出 / 不保存 / 取消)。
     quit_prompt: bool,
+    /// "关于"对话框开着:盖住正文,Esc、点遮罩或"确定"关闭。
+    about_open: bool,
     /// "保存并退出"要等另存为对话框回来:保存成功才退,取消或失败就留在确认层里。
     quit_after_save: bool,
 }
@@ -786,6 +812,7 @@ impl Viewer {
             save_error: None,
             quit_prompt: false,
             quit_after_save: false,
+            about_open: false,
         };
         viewer.load_source(source, cx);
         viewer
@@ -924,12 +951,12 @@ impl Viewer {
     }
 
     /// 把动作包成"只在编辑器持有焦点时执行"。设置页的输入框里敲 Ctrl+Z / Ctrl+A,
-    /// 按键沿焦点路径冒泡到根节点,不加这道闸会改到文档。
+    /// 按键沿焦点路径冒泡到根节点,不加这道闸会改到文档。关于对话框开着时也不执行。
     fn editor_only<A: gpui::Action>(
         handler: fn(&mut Self, &A, &mut Window, &mut Context<Self>),
     ) -> impl Fn(&mut Viewer, &A, &mut Window, &mut Context<Viewer>) + 'static {
         move |viewer, action, window, cx| {
-            if viewer.editor_focused(window, cx) {
+            if viewer.editor_focused(window, cx) && !viewer.about_open {
                 handler(viewer, action, window, cx);
             }
         }
@@ -968,6 +995,10 @@ impl Viewer {
         if self.zoom.take().is_some() {
             self.zoom_bitmap = None;
             cx.notify();
+            return;
+        }
+        if self.about_open {
+            self.close_about(cx);
             return;
         }
         if self.show_settings {
@@ -1062,6 +1093,7 @@ impl Viewer {
     fn quit_app(&mut self, _action: &Quit, _window: &mut gpui::Window, cx: &mut Context<Self>) {
         if self.dirty {
             self.quit_prompt = true;
+            self.about_open = false;
             cx.notify();
         } else {
             cx.quit();
@@ -1073,7 +1105,9 @@ impl Viewer {
         if !self.dirty {
             return true;
         }
+        // 退出确认层画在关于对话框下面,要让位给它
         self.quit_prompt = true;
+        self.about_open = false;
         cx.notify();
         false
     }
@@ -1268,7 +1302,7 @@ impl Viewer {
 
     /// 编辑模式且已落下光标:这时键盘/剪贴板操作才生效。
     fn editing(&self) -> bool {
-        self.edit_mode && self.caret_shown && !self.quit_prompt
+        self.edit_mode && self.caret_shown && !self.quit_prompt && !self.about_open
     }
 
     /// 光标可以到达的最小位置:有 frontmatter 时不进入 frontmatter(阅读态不显示它)。
@@ -3568,6 +3602,8 @@ impl Render for Viewer {
         let view_id = cx.entity().entity_id();
         let entity = cx.entity();
         let m = self.metrics();
+        // 阅读列上下的内边距。正文可视区 = 列表视口 + 这两段,滚动条的轨道按整个可视区铺
+        let (column_pt, column_pb) = (px(m.gap()), px(m.em(3.0)));
         // 列表实际文字宽度与建表宽度不一致(首次布局/窗口变窄/缩放)时重建高度表
         let viewport = self.list_state.viewport_bounds().size;
         let text_width = f32::from(viewport.width);
@@ -3725,12 +3761,16 @@ impl Render for Viewer {
             .on_action(cx.listener(Self::editor_only(Viewer::insert_link_action)))
             .on_action(cx.listener(Self::editor_only(Viewer::insert_image_action)))
             .on_action(cx.listener(Viewer::open_settings))
+            .on_action(cx.listener(Viewer::show_about))
             // 编辑模式的按键:方向键/Home/End/翻页/删除/回车/Tab(处理了就不再当成输入字符)
             .on_key_down(cx.listener(|viewer, event: &KeyDownEvent, window, cx| {
                 if viewer.quit_prompt {
                     if matches!(event.keystroke.key.as_str(), "enter" | "return" | "kp-enter") {
                         viewer.save_and_quit(window, cx);
                     }
+                    cx.stop_propagation();
+                } else if viewer.about_open {
+                    // 关于对话框盖在上面:按键(除 Esc,它走 ClearSelection 关对话框)不落到文档
                     cx.stop_propagation();
                 } else if viewer.editor_focused(window, cx) && viewer.edit_mode && viewer.editor_key(event, window, cx) {
                     cx.stop_propagation();
@@ -3840,6 +3880,7 @@ impl Render for Viewer {
                                             "toc",
                                             entity.clone(),
                                             None,
+                                            self.toc_list_state.viewport_bounds().size.height,
                                         )),
                                 ),
                         )
@@ -3870,8 +3911,8 @@ impl Render for Viewer {
                                             .max_w(relative(1.))
                                             .h_full()
                                             .px(px(COLUMN_PAD))
-                                            .pt(px(m.gap()))
-                                            .pb(px(m.em(3.0)))
+                                            .pt(column_pt)
+                                            .pb(column_pb)
                                             .flex()
                                             .flex_col()
                                             .child(
@@ -3914,7 +3955,7 @@ impl Render for Viewer {
                                     // 点在行首左边的留白也要能落下光标
                                     .children(mouse_layer)
             .children(context_popup)
-                                    // 滚动条挂在全宽层,贴窗口右缘
+                                    // 滚动条挂在全宽层,贴窗口右缘;轨道铺满正文可视区(列表视口 + 阅读列的内边距)
                                     .child(self.render_scrollbar(
                                         &self.height_table,
                                         &self.list_state,
@@ -3922,6 +3963,7 @@ impl Render for Viewer {
                                         "doc",
                                         entity.clone(),
                                         Some(self.active_sync()),
+                                        viewport.height + column_pt + column_pb,
                                     )),
                             )
                             // 底部状态栏：来源文件名 + 统计信息
@@ -3957,6 +3999,7 @@ impl Render for Viewer {
             .children(self.show_settings.then(|| self.settings_overlay(cx)))
             .children(self.zoom_overlay(cx))
             .children(self.quit_prompt.then(|| self.quit_prompt_overlay(cx)))
+            .children(self.about_open.then(|| self.about_overlay(cx)))
     }
 }
 
@@ -4033,6 +4076,136 @@ impl Viewer {
                             .child(button("quit-save", primary, true, Viewer::quit_save))
                             .child(button("quit-discard", "不保存", false, Viewer::quit_discard))
                             .child(button("quit-cancel", "取消", false, Viewer::quit_cancel)),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// "关于"对话框:名称与版本、一句话介绍、运行环境、许可证、项目主页。
+    /// Esc、点遮罩或"确定"关闭。
+    fn about_overlay(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let t = &self.theme;
+        let (text, muted, border, accent) = (t.text, t.muted, t.border, t.link);
+        let row = |label: &'static str, value: String| {
+            div()
+                .flex()
+                .flex_row()
+                .text_size(px(12.5))
+                .child(div().w(px(60.)).flex_none().text_color(muted).child(label))
+                .child(div().text_color(text).child(value))
+        };
+        let os = match std::env::consts::OS {
+            "macos" => "macOS",
+            "windows" => "Windows",
+            "linux" => "Linux",
+            other => other,
+        };
+        div()
+            .id("about-scrim")
+            .occlude()
+            .absolute()
+            .inset_0()
+            .bg(gpui::black().opacity(0.35))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_click(cx.listener(|viewer, _event: &gpui::ClickEvent, _window, cx| viewer.close_about(cx)))
+            .child(
+                div()
+                    .occlude()
+                    .w(px(440.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.))
+                    .p(px(24.))
+                    .bg(t.menu_bg)
+                    .text_color(text)
+                    .font_family(t.body_font.clone())
+                    .border_1()
+                    .border_color(border)
+                    .rounded(px(10.))
+                    .shadow_lg()
+                    // 图标 + 名称(排版 type + 标记 mark),右边是版本;名称下面是一句话介绍
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(14.))
+                            .children(about_icon().map(|icon| {
+                                div().flex_none().child(
+                                    img(icon).object_fit(gpui::ObjectFit::Contain).w(px(56.)).h(px(56.)),
+                                )
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_baseline()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .text_size(px(24.))
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .child(div().text_color(text).child("type"))
+                                                    .child(div().text_color(accent).child("mark")),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.5))
+                                                    .text_color(muted)
+                                                    .child(format!("版本 {}", env!("CARGO_PKG_VERSION"))),
+                                            ),
+                                    )
+                                    .child(div().text_size(px(13.)).child("用 GPU 渲染的 Markdown 编辑器与阅读器，带 Live Preview 原地编辑。")),
+                            ),
+                    )
+                    .child(div().text_size(px(12.5)).text_color(muted).child(
+                        "默认就是排好版的纸：想改哪里，点进去直接改，其余内容保持渲染不动。\
+                         单个可执行文件、原生窗口，不依赖浏览器内核。",
+                    ))
+                    .child(div().h(px(1.)).bg(border))
+                    .child(row("运行环境", format!("{os} {} · GPUI + wgpu", std::env::consts::ARCH)))
+                    .child(row("许可证", "MIT".to_string()))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .text_size(px(12.5))
+                            .child(div().w(px(60.)).flex_none().text_color(muted).child("主页"))
+                            .child(
+                                div().text_color(accent).child(
+                                    UrlLink::new("about-home").href(settings::HOME_URL).child(settings::HOME_URL),
+                                ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .justify_end()
+                            .mt(px(4.))
+                            .child(
+                                div()
+                                    .id("about-close")
+                                    .px(px(14.))
+                                    .py(px(7.))
+                                    .rounded(px(6.))
+                                    .text_size(px(13.))
+                                    .cursor_pointer()
+                                    .bg(t.sidebar_active_bg)
+                                    .text_color(t.sidebar_active_fg)
+                                    .hover(|style| style.bg(t.chrome_hover_bg).cursor_pointer())
+                                    .on_click(cx.listener(|viewer, _event: &gpui::ClickEvent, _window, cx| viewer.close_about(cx)))
+                                    .child("确定"),
+                            ),
                     ),
             )
             .into_any_element()
@@ -4158,6 +4331,7 @@ impl Viewer {
             .child(self.menu_button("文件", MenuKind::File, cx))
             .child(self.menu_button("视图", MenuKind::View, cx))
             .child(self.menu_button("编辑", MenuKind::Edit, cx))
+            .child(self.about_button(cx))
             // 查找栏开在菜单栏右侧的空位上,不盖正文
             .child(
                 div()
@@ -4196,6 +4370,40 @@ impl Viewer {
             .tooltip(tip(tip_text, theme))
             .child(gpui::svg().data(icon).size(px(14.)).text_color(fg))
             .into_any_element()
+    }
+
+    /// 菜单栏的"关于":点一下直接弹出关于对话框,没有下拉。
+    fn about_button(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let (hover_bg, fg) = (self.theme.chrome_hover_bg, self.theme.chrome_fg);
+        div()
+            .id("about-button")
+            .px(px(10.))
+            .py(px(4.))
+            .rounded(px(5.))
+            .text_size(px(13.5))
+            .text_color(fg)
+            .cursor_pointer()
+            .hover(move |style| style.bg(hover_bg).cursor_pointer())
+            .on_click(cx.listener(|viewer, _event: &gpui::ClickEvent, _window, cx| viewer.open_about(cx)))
+            .child("关于")
+            .into_any_element()
+    }
+
+    /// 打开关于对话框(菜单栏的"关于";也可以用动作派发,测试和调试钩子走这条)。
+    fn show_about(&mut self, _action: &ShowAbout, _window: &mut Window, cx: &mut Context<Self>) {
+        self.open_about(cx);
+    }
+
+    fn open_about(&mut self, cx: &mut Context<Self>) {
+        self.open_menu = None;
+        self.menu_bounds.set(None);
+        self.about_open = true;
+        cx.notify();
+    }
+
+    fn close_about(&mut self, cx: &mut Context<Self>) {
+        self.about_open = false;
+        cx.notify();
     }
 
     /// 底部状态栏右侧:模式与统计文字,以及主题切换(日/月图标)与缩放控制(−/百分比/+)
@@ -4546,6 +4754,9 @@ impl Viewer {
     /// 自绘滚动条:全部基于静态高度表(恒定坐标系)。
     /// 滑块高度 = 视口²/静态总高(恒定);位置 = 静态坐标当前值;点击/拖拽 =
     /// 百分比 → 静态坐标 → 二分定位条目 → scroll_to。无运行时反馈,不漂移。
+    ///
+    /// `frame_height` 是滚动条铺满的那块可视区的高度:列表视口,加上视口外仍属于可视区的
+    /// 上下内边距。只按列表视口算轨道的话,滑块拉到底会停在内边距上沿,离可视区底边差一截。
     #[allow(clippy::too_many_arguments)]
     fn render_scrollbar(
         &self,
@@ -4555,6 +4766,7 @@ impl Viewer {
         id_suffix: &'static str,
         entity: gpui::Entity<Viewer>,
         sync: Option<std::sync::Arc<dyn Fn(usize)>>,
+        frame_height: gpui::Pixels,
     ) -> gpui::AnyElement {
         let viewport = state.viewport_bounds();
         let view_height = viewport.size.height;
@@ -4576,12 +4788,10 @@ impl Viewer {
             }
         };
 
-        let track_height = view_height - px(8.);
+        let frame_height = frame_height.max(view_height);
         let thumb_height = px(table.thumb_height(f32::from(view_height)));
         let percentage = (current / max_scroll).clamp(0., 1.);
-        // 滑块顶部的可移动行程:拖动、轨道点击都按它换算,滑块才与鼠标 1:1 跟手
-        let travel = (track_height - thumb_height).max(px(1.));
-        let top = px(4.) + travel * percentage;
+        let (top, travel) = scrollbar_geometry(frame_height, thumb_height, percentage);
 
         let entity = entity.clone();
         let list_state = state.clone();
@@ -4623,7 +4833,7 @@ impl Viewer {
                                 let strip = thumb_bounds.origin.x - px(4.)
                                     ..thumb_bounds.right() + px(4.);
                                 let in_track_y = event.position.y >= container_top
-                                    && event.position.y <= container_top + view_height;
+                                    && event.position.y <= container_top + frame_height;
                                 if !strip.contains(&event.position.x) || !in_track_y {
                                     return;
                                 }
@@ -4771,6 +4981,17 @@ fn selfcheck() {
 mod tests {
     use super::*;
     use gpui::{MouseButton, TestAppContext, VisualTestContext};
+
+    /// 滑块拉到底要贴着可视区底部:轨道按整个可视区算,哪怕列表视口比可视区矮一截
+    /// (阅读列上下有内边距)。
+    #[test]
+    fn scrollbar_thumb_reaches_the_bottom_of_its_frame() {
+        let (frame, thumb) = (px(714.), px(40.));
+        let (top, travel) = scrollbar_geometry(frame, thumb, 1.0);
+        assert_eq!(top + thumb, frame - px(4.));
+        assert_eq!(scrollbar_geometry(frame, thumb, 0.0).0, px(4.));
+        assert_eq!(travel, frame - px(8.) - thumb);
+    }
 
     /// 跑完挂起的重绘,取各块条目的实测矩形。
     fn item_rects(viewer: &gpui::Entity<Viewer>, cx: &mut VisualTestContext) -> Vec<Bounds<gpui::Pixels>> {
@@ -5141,6 +5362,35 @@ mod tests {
         // 焦点回来后快捷键照旧作用于文档
         cx.simulate_keystrokes("ctrl-z");
         assert_eq!(text_of(&viewer, cx), "第一段。\n\n第二段。\n", "撤销在设置页关闭后生效");
+    }
+
+    /// "关于"对话框:动作打开后盖住正文,编辑模式下敲字不进文档;Esc 关闭后输入照常进文档。
+    #[gpui::test]
+    async fn about_dialog_blocks_editing_until_closed(cx: &mut TestAppContext) {
+        let (viewer, cx) = viewer_under_component_root(
+            cx,
+            "第一段。\n\n第二段。\n",
+            config::Config { default_mode: Some("edit".into()), ..Default::default() },
+        );
+        cx.update(|window, cx| viewer.update(cx, |v, cx| type_at_caret(v, window, cx, "新")));
+        cx.run_until_parked();
+        let handle = viewer.read_with(cx, |v, _| v.focus_handle.clone());
+        cx.update(|window, cx| handle.focus(window, cx));
+
+        cx.dispatch_action(ShowAbout);
+        cx.run_until_parked();
+        assert!(viewer.read_with(cx, |v, _| v.about_open), "关于对话框已打开");
+        assert!(!viewer.read_with(cx, |v, _| v.editing()), "对话框开着时键盘不落到文档");
+        cx.simulate_input("字");
+        cx.run_until_parked();
+        assert_eq!(text_of(&viewer, cx), "新第一段。\n\n第二段。\n", "对话框开着时输入不改文档");
+
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(!viewer.read_with(cx, |v, _| v.about_open), "Esc 关闭关于对话框");
+        cx.simulate_input("字");
+        cx.run_until_parked();
+        assert_eq!(text_of(&viewer, cx), "新字第一段。\n\n第二段。\n", "关闭后输入回到文档");
     }
 
     /// 设置页的各项改动立即生效并写回配置文件。

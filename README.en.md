@@ -299,6 +299,9 @@ typemark --selfcheck # headless logic self-check (parsing + element tree)
 - `Ctrl+S` writes back to the file and `Ctrl+Shift+S` saves elsewhere (a document that
   has no file yet asks where to save on the first save); on exit (`Ctrl+Q`, the menu, the
   window close button) unsaved changes are confirmed first.
+- The menu bar's "关于" (About) opens a dialog with the app icon, name and version, a
+  short introduction, runtime, license and project homepage; close it with `Esc`, a
+  click on the dimmed background or the "确定" button.
 - Pasting images: in preview mode the image is appended at the end and scrolled into
   view, in edit mode it goes after the block holding the caret; one undo reverts it.
   Screenshots are stored as `image-YYYYMMDD-HHMMSS.ext`, copied or dropped files keep
@@ -329,7 +332,7 @@ typemark --selfcheck # headless logic self-check (parsing + element tree)
 | `Ctrl+F`                     | Find in document (the selection becomes the search term) |
 | `F3` / `Shift+F3`            | Next / previous match (also while the find bar is closed) |
 | `Ctrl+,`                     | Settings page (searchable)          |
-| `Esc`                        | Cancel quit prompt / close settings / close find bar / clear selection / close menu |
+| `Esc`                        | Cancel quit prompt / close About dialog / close settings / close find bar / clear selection / close menu |
 | `Ctrl+Q`                     | Quit (asks first if there are unsaved changes) |
 
 Mouse in edit mode: click places the caret (the left margin of a line works too),
