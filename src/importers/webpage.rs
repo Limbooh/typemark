@@ -1,6 +1,8 @@
 //! 网页 → Markdown：在 HTML 导入之上按网页的特点再收拾一遍。相对地址按页面地址补全，懒加载的图片换回真实地址，
 //! 只留正文（导航、侧栏、页脚不要），标题等信息写进文档开头的属性区。
 
+use std::cell::Cell;
+
 use htmd::element_handler::{Context, Element, HandlerResult, Handlers};
 use htmd::node::Node;
 use url::Url;
@@ -20,7 +22,9 @@ pub fn convert(text: &str, base: &str, opts: &Options) -> Result<Page, String> {
     let tree = html::converter(true).html_to_tree(&text).map_err(|err| format!("HTML 解析失败：{err}"))?;
     let meta = metadata(&tree.root());
     let document = html::import_text(&text, opts, true)?;
-    let markdown = with_front_matter(&prepend_title(&document.markdown, meta.title.as_deref()), &meta, &page);
+    // htmd 把文字里的换行、制表符写成数字实体（链接文字里常见）：在行内它们就是空白
+    let body = document.markdown.replace("&#10;", " ").replace("&#13;", " ").replace("&#9;", " ");
+    let markdown = with_front_matter(&prepend_title(&body, meta.title.as_deref()), &meta, &page);
     Ok(Page { markdown, warnings: document.warnings })
 }
 
@@ -266,10 +270,31 @@ fn words(node: &Node) -> Vec<String> {
 
 /// 导航、分享、评论、推荐这类容器整个不要（只看 class / id 里的单词）。
 pub(super) fn junk(handlers: &dyn Handlers, element: &Element) -> Option<HandlerResult> {
-    if words(&element.node).iter().any(|word| JUNK.contains(&word.as_str()) || word.starts_with("nav") || word.starts_with("breadcrumb")) {
+    let words = words(&element.node);
+    let is_comments = words.iter().any(|word| matches!(word.as_str(), "comment" | "comments"));
+    let junk = words.iter().any(|word| JUNK.contains(&word.as_str()) || word.starts_with("nav") || word.starts_with("breadcrumb"));
+    // 论坛帖子里评论就是正文：这一页的评论区占了文字的大半时留着（见 main_content）
+    if junk && !(is_comments && KEEP_COMMENTS.with(Cell::get)) {
         return Some(String::new().into());
     }
     handlers.fallback(element)
+}
+
+thread_local! {
+    /// 这一页的评论区占了文字的大半（论坛帖子），评论不当零件丢。
+    static KEEP_COMMENTS: Cell<bool> = const { Cell::new(false) };
+}
+
+/// 最大的那块评论容器里有多少字。
+fn largest_comments(root: &Node<'_>) -> usize {
+    let mut largest = 0;
+    visit(root, |node| {
+        let is_block = node.tag_name().is_some_and(|tag| matches!(tag, "div" | "section" | "table" | "ul" | "ol"));
+        if is_block && words(node).iter().any(|word| matches!(word.as_str(), "comment" | "comments")) {
+            largest = largest.max(Stats::of(node).text);
+        }
+    });
+    largest
 }
 
 /// 候选容器的得分；不是候选，或者太小，返回 None。
@@ -302,7 +327,12 @@ fn pick<'a>(root: &Node<'a>, body: &Stats) -> Option<Node<'a>> {
 
 /// `<body>`：找到像正文的容器就只转它；找不到按默认规则转整个页面。
 pub(super) fn main_content(handlers: &dyn Handlers, element: &Element) -> Option<HandlerResult> {
-    match pick(&element.node, &Stats::of(&element.node)) {
+    let body = Stats::of(&element.node);
+    let pick = pick(&element.node, &body);
+    // 论坛帖子里评论就是正文：选中的容器（没选中就按整个页面）有一半以上的字在评论里时，评论不当零件丢
+    let scope = pick.as_ref().map_or(body.text, |node| Stats::of(node).text);
+    KEEP_COMMENTS.with(|flag| flag.set(largest_comments(&element.node) * 2 >= scope));
+    match pick {
         Some(node) => handlers.handle(&node, Context::BLOCK),
         None => handlers.fallback(element),
     }
@@ -667,6 +697,30 @@ mod tests {
         assert_eq!(refresh_target(nested, "https://a.b/").as_deref(), Some("https://a.b/x/?a=1&b=2#top"));
         let titled = convert_html("<head><title> 只有标题 </title></head><body><p>正文</p></body>");
         assert!(titled.contains("title: \"只有标题\"") && titled.ends_with("---\n\n# 只有标题\n\n正文"), "{titled}");
+    }
+
+    #[test]
+    fn forum_threads_keep_their_comments() {
+        // 论坛帖子：评论就是正文（占了页面文字的大半），不能当零件丢
+        let comments = (1..=12).map(|i| format!("<div class=\"comment\"><p>第 {i} 楼：这个说法不太对，实际用下来瓶颈在网络而不是 CPU，附上我的测量数据。</p></div>")).collect::<String>();
+        // 表格结构要写全：单元格外面的内容会被 HTML 解析器挪到表格前面去
+        let html = format!(
+            "<head><title>某个标题</title></head><body><span class=\"pagetop\"><a href=\"/new\">new</a> | <a href=\"/ask\">ask</a></span>\
+            <h1>某个标题</h1><table class=\"comment-tree\"><tr><td>{comments}</td></tr></table><footer>Guidelines | FAQ</footer></body>"
+        );
+        let markdown = convert_html(&html);
+        assert!(markdown.contains("第 12 楼") && markdown.contains("第 1 楼"), "{markdown}");
+        // 博客文章后面的评论区只占一小部分：照旧丢掉
+        let filler = "这是文章正文，讲一件事情的来龙去脉。".repeat(20);
+        let blog = format!("<body><article><p>{filler}</p></article><section class=\"comments\"><p>沙发</p></section></body>");
+        assert!(!convert_html(&blog).contains("沙发"));
+    }
+
+    #[test]
+    fn whitespace_entities_in_link_text_become_spaces() {
+        let markdown = convert_html("<body><p>看<a href=\"/next\">上一页\n\n下一页</a></p></body>");
+        assert!(markdown.ends_with("---\n\n看[上一页 下一页](https://example.com/next)"), "{markdown}");
+        assert!(!markdown.contains("&#10;"), "{markdown}");
     }
 
     #[test]

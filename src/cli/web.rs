@@ -112,10 +112,24 @@ pub fn clip(
         let document = importers::pdf(&page.bytes)?;
         (document.markdown, document.warnings, None)
     } else {
+        let html = importers::decode_html(&page.bytes);
         let opts = importers::Options { base_dir: out_dir.as_deref(), attachments_dir: &attachments_dir };
-        let page_markdown = importers::webpage(&importers::decode_html(&page.bytes), &page.url, &opts)?;
+        let page_markdown = importers::webpage(&html, &page.url, &opts)?;
         let title = page_markdown.markdown.lines().find_map(|line| line.strip_prefix("# ").map(str::to_string));
-        (page_markdown.markdown, page_markdown.warnings, title)
+        let markdown = page_markdown.markdown;
+        let mut warnings = page_markdown.warnings;
+        // 转出来的文字很少时，先看是不是验证页和登录页：这两种情况交出去的文件没有用
+        let letters = markdown.chars().filter(|c| c.is_alphanumeric()).count();
+        if letters < SHORT_PAGE && is_verification_page(&markdown, &page.url) {
+            return Err(format!(
+                "被人机验证拦住了，没有拿到正文：{}。在浏览器里打开一次、过了验证再试；或者把网页另存成 HTML，用 convert 转换",
+                page.url
+            ));
+        }
+        if letters < SHORT_PAGE && has_login_words(&markdown) && has_password_input(&html) {
+            warnings.push("这个页面像是登录页：内容要登录以后才看得到，转出来的多半不是你要的东西".into());
+        }
+        (markdown, warnings, title)
     };
     // 靠脚本生成内容的页面（单页应用）转出来几乎是空的：原文很长、文字很少就是这种情况
     let letters = markdown.chars().filter(|c| c.is_alphanumeric()).count();
@@ -125,6 +139,49 @@ pub fn clip(
     let bytes = markdown.len() as u64;
     write(&output, markdown.as_bytes())?;
     Ok(Clipped { url: page.url, output: output.display().to_string(), title, bytes, warnings })
+}
+
+/// 文字少于这个数的页面才去猜是不是验证页、登录页（正常文章很少这么短）。
+const SHORT_PAGE: usize = 1500;
+
+/// 反爬验证页：地址里有 captcha；或者页面很短，文字就是让人做验证的那几句话
+/// （正常文章也可能提到"验证码"，所以长了就不猜）。
+fn is_verification_page(markdown: &str, url: &str) -> bool {
+    let url = url.to_ascii_lowercase();
+    if ["captcha", "wappoc_", "/challenge"].iter().any(|part| url.contains(part)) {
+        return true;
+    }
+    if markdown.chars().filter(|c| c.is_alphanumeric()).count() >= 300 {
+        return false;
+    }
+    const MARKERS: &[&str] = &[
+        "完成验证", "完成安全验证", "人机验证", "滑动验证", "验证码", "环境异常", "are you a robot", "verify you are human",
+        "unusual traffic", "just a moment", "checking your browser", "access denied", "security check",
+    ];
+    let text = markdown.to_lowercase();
+    MARKERS.iter().any(|marker| text.contains(marker))
+}
+
+fn has_login_words(markdown: &str) -> bool {
+    let text = markdown.to_lowercase();
+    ["sign in", "log in", "login", "登录", "登入"].iter().any(|word| text.contains(word))
+}
+
+/// 页面里有没有密码输入框（`<input … type=password …>`）。
+fn has_password_input(html: &str) -> bool {
+    let html = html.to_ascii_lowercase();
+    let mut rest = html.as_str();
+    while let Some(at) = rest.find("<input") {
+        let tag = &rest[at..];
+        let end = tag.find('>').unwrap_or(tag.len()).min(400);
+        // 只认 type 这一个属性：去掉空白和引号再比，name="password_hint" 这样的不算
+        let normalized: String = tag[..end].chars().filter(|c| !c.is_whitespace() && !matches!(c, '"' | '\'')).collect();
+        if normalized.contains("type=password") {
+            return true;
+        }
+        rest = &tag[6.min(tag.len())..];
+    }
+    false
 }
 
 /// 响应的类型（`; charset=…` 之前的那一段，小写）。
@@ -181,6 +238,25 @@ mod tests {
         assert_eq!(output_of("https://example.com/%E7%AC%94%E8%AE%B0:1"), "笔记_1.md");
         assert_eq!(percent_decode("a%2Fb%zz%c3"), "a/b%zz\u{FFFD}");
         assert_eq!(output_of("https://example.com/notes/2026"), "2026.md");
+    }
+
+    #[test]
+    fn verification_and_login_pages_are_recognised() {
+        let captcha = "---\nsource: \"https://mp.weixin.qq.com/mp/wappoc_appmsgcaptcha?x=1\"\n---\n\n## 环境异常\n\n当前环境异常，完成验证后即可继续访问。";
+        assert!(is_verification_page(captcha, "https://mp.weixin.qq.com/mp/wappoc_appmsgcaptcha?x=1"));
+        assert!(is_verification_page("# Just a moment...\n", "https://a.b/"));
+        assert!(is_verification_page("请输入验证码", "https://a.b/"));
+        // 长一点的文章里提到"验证码"不算（讲短信验证的教程很常见）
+        let article = format!("登录以后才能看评论，验证码图片加载不出来。{}", "这是正文内容。".repeat(200));
+        assert!(!is_verification_page(&article, "https://a.b/post"));
+        assert!(is_verification_page("登录以后才能看评论，验证码图片加载不出来。", "https://a.b/post"));
+        assert!(!is_verification_page("# 欢迎来到我的主页\n\n一些介绍。", "https://a.b/"));
+        assert!(has_login_words("# Sign in to GitHub\n\nPassword"));
+        assert!(has_login_words("请先登录"));
+        assert!(!has_login_words("# 一篇文章\n\n讲的是一个标志（sign）的故事。"));
+        assert!(has_password_input("<form><input type=\"text\" name=\"u\"><INPUT TYPE='password' name=\"p\"></form>"));
+        assert!(!has_password_input("<form><input type=\"text\" name=\"password_hint\"></form>"));
+        assert!(!has_password_input("<p>密码（password）要记牢</p>"));
     }
 
     #[test]
