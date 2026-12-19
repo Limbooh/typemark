@@ -68,9 +68,18 @@ fn shortcut_item(
     .id(id)
     .keywords(words);
     if changed {
-        item = item.description(format!("默认是 {default_keys}"));
+        item = item.description(default_hint(&default_keys));
     }
     item
+}
+
+/// 改过的按键下面那行说明:默认没绑按键的动作(导入、导出)不说"默认是"什么。
+fn default_hint(default_keys: &str) -> String {
+    if default_keys.is_empty() {
+        "默认没有绑定按键".to_string()
+    } else {
+        format!("默认是 {default_keys}")
+    }
 }
 
 /// 快捷键行右侧的按键:点一下开始录制。录制中、被拒绝、和别的动作撞车时描边,没绑定显示成"–"。
@@ -412,5 +421,16 @@ impl Viewer {
                     .child(div().flex_1().min_h_0().child(settings)),
             )
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::default_hint;
+
+    #[test]
+    fn default_hint_covers_actions_without_a_default_key() {
+        assert_eq!(default_hint("Ctrl+X"), "默认是 Ctrl+X");
+        assert_eq!(default_hint(""), "默认没有绑定按键");
     }
 }
