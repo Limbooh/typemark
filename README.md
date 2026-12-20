@@ -196,7 +196,7 @@ Typora 闭源、付费；typemark 是 MIT 协议的开源软件，免费使用�
   二进制、驱动和字体文件的映射页，多个窗口之间共享；空闲 CPU 接近 0。用不上的显卡驱动会自动跳过：
   双显卡机器上跳过不可用的 NVIDIA 驱动，有可用的 Vulkan 显卡时连 OpenGL 驱动栈也不加载（它常驻
   三十多 MB；想保留见[配置](#配置)里的 `TYPEMARK_ALLOW_GL`）；
-- **零运行时依赖**：单个 55MB 的二进制（按体积优化、去符号），Mermaid 不需要 Node，公式排版引擎
+- **零运行时依赖**：单个约 57MB 的二进制（按体积优化、去符号），Mermaid 不需要 Node，公式排版引擎
   （typst、mitex 规范和数学字体）也编在里面，不需要 LaTeX 发行版或浏览器；图片解码自带；
   语法高亮是内置的
   轻量词法分析，不引第三方解析器也不嵌 WebView。
@@ -246,7 +246,7 @@ Typora 闭源、付费；typemark 是 MIT 协议的开源软件，免费使用�
 - **复现**：测量脚本、样例文档与完整步骤在 [benchmarks/](benchmarks/)，一条命令即可复核。
 - **和 0.1.1 比**：0.1.1 的 typemark 是 42 MB、PSS 约 83 MB。0.1.2 之后加进了公式排版（typst + mitex）、
   设置页和导入导出，默认优化设置下二进制是 96 MB（去符号后 79 MB）；发布配置改成按体积优化
-  （`opt-level = "z"`、fat LTO、去符号）之后是 55 MB，代价是启动慢了几十毫秒（见"构建细节"）。
+  （`opt-level = "z"`、fat LTO、去符号）之后是约 57 MB，代价是启动慢了几十毫秒（见"构建细节"）。
   内存中途走过一段弯路，分两步降了回来：
   - 一度涨到 PSS 123 MB / 133 MB：gpui 初始化 OpenGL 时 glvnd 把 NVIDIA 的 EGL 库也载入了
     （这台机器上并没有可用的 NVIDIA 设备），文档模型里的向量也留着解析时的冗余容量。现在没有可用
@@ -282,8 +282,8 @@ sudo ./typemark-v0.1.8-linux-x64-setup.run     # 或装到 /usr/local，所有�
   会话，Vulkan 驱动（没有独显时装 `mesa-vulkan-drivers` 走软件渲染即可），fontconfig 字体
 - 免安装：下载 `typemark-v<版本>-linux-x64.tar.gz`，解压后直接 `./typemark 文档.md`
 
-安装程序和二进制自检在 0.1.6 上已在 Arch、Ubuntu 20.04（glibc 2.31）、Ubuntu 22.04、AlmaLinux 9 上
-实测（Ubuntu / AlmaLinux 是在临时搭的根文件系统里只跑安装程序和自检，没有图形界面）；图形界面目前
+安装程序、自检和命令行在 0.1.8 上已在 Arch、Ubuntu 20.04（glibc 2.31）、Ubuntu 22.04、AlmaLinux 9 上
+实测（Ubuntu / AlmaLinux 是在临时搭的根文件系统里跑安装程序、自检和命令行转换，没有图形界面）；图形界面目前
 只在 Arch（KDE Wayland）上实测。
 
 ### Windows
@@ -553,7 +553,7 @@ GPUI 不内置文本输入控件，typemark 自己实现了光标、选区、增
 依赖无需任何 vendored 补丁或本地修正，clone 后直接构建。
 
 发布配置为体积优先：`opt-level = "z"`、fat LTO、单 codegen unit、`strip = true`，二进制
-55 MB（默认设置是 96 MB）。实测代价是启动到窗口出现慢 25–45 毫秒、大文档里每次击键的 CPU
+约 57 MB（默认设置是 96 MB）。实测代价是启动到窗口出现慢 25–45 毫秒、大文档里每次击键的 CPU
 时间多约一成；想要速度优先就把 `opt-level` 改成 `"s"`（约 61 MB，比 `"z"` 快一成左右）或 `3`。
 
 ## Roadmap

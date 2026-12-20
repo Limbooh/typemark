@@ -251,7 +251,7 @@ still experimental.
   on hybrid-GPU machines, and the whole OpenGL driver stack when a hardware Vulkan adapter exists
   (that one keeps 30-odd MB resident; see `TYPEMARK_ALLOW_GL` under
   [Configuration](#configuration) to keep it);
-- **Zero runtime dependencies**: a single 55 MB binary (optimised for size, stripped), Mermaid
+- **Zero runtime dependencies**: a single ~57 MB binary (optimised for size, stripped), Mermaid
   without Node, the math typesetting engine (typst, the mitex spec and the math font) compiled
   in — no TeX distribution, no browser; built-in image decoding; syntax highlighting is a
   built-in lightweight lexer — no third-party parser, no WebView.
@@ -310,7 +310,7 @@ Wayland, i5-13420H / 32 GB / Intel integrated graphics, typemark 0.1.6 vs Typora
 - **Compared with 0.1.1**: typemark 0.1.1 was 42 MB with about 83 MB of PSS. The releases since 0.1.2 add math
   typesetting (typst + mitex), the settings page and import/export; with default optimisation
   settings the binary is 96 MB (79 MB after `strip`). With the release profile switched to
-  size optimisation (`opt-level = "z"`, fat LTO, stripped) it is 55 MB, at the cost of a few
+  size optimisation (`opt-level = "z"`, fat LTO, stripped) it is ~57 MB, at the cost of a few
   dozen milliseconds at launch (see "Build notes"). Memory took a detour on the way and came
   back down in two steps:
   - it had climbed to 123 MB / 133 MB of PSS: glvnd loaded NVIDIA's EGL libraries while gpui
@@ -359,7 +359,7 @@ desktop caches.
 - Portable: download `typemark-v<version>-linux-x64.tar.gz`, unpack it and run
   `./typemark document.md`
 
-For 0.1.6 the installer and the binary's self-check were run on Arch, Ubuntu 20.04 (glibc 2.31),
+For 0.1.8 the installer, the binary's self-check and the command-line conversions were run on Arch, Ubuntu 20.04 (glibc 2.31),
 Ubuntu 22.04 and AlmaLinux 9 (on Ubuntu and AlmaLinux only that much, in throwaway root
 filesystems without a GUI session); the GUI has so far only been tested on Arch (KDE Wayland).
 
@@ -678,7 +678,7 @@ time — release packages no longer carry HLSL sources). No vendored patches or
 local fixes are needed; clone and build.
 
 The release profile is size-first: `opt-level = "z"`, fat LTO, one codegen unit and
-`strip = true`, giving a 55 MB binary (96 MB with default settings). The measured cost is
+`strip = true`, giving a ~57 MB binary (96 MB with default settings). The measured cost is
 25–45 ms more until the window appears and roughly 10% more CPU per keystroke in a large
 document; for speed-first builds set `opt-level` to `"s"` (about 61 MB, roughly 10% faster than
 `"z"`) or `3`.
