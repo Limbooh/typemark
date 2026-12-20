@@ -48,6 +48,7 @@ use typemark::render::{
     LiveContent, SearchMarks, ShapedText, TextGeom, TOC_ROW_H,
 };
 use typemark::table::{self, CellPos, TableSpot};
+use typemark::tr;
 
 use typemark::theme::{
     body_font_candidates, emoji_font_candidates, mono_font_candidates, pick_font_family,
@@ -71,6 +72,7 @@ use gpui::{
 use gpui_component::link::Link as UrlLink;
 
 const SAMPLE_MD: &str = include_str!("sample.md");
+const SAMPLE_EN: &str = include_str!("sample.en.md");
 
 /// 光标闪烁周期。光标动一下就亮满一个周期再进入明暗交替。
 const CARET_BLINK: std::time::Duration = std::time::Duration::from_millis(530);
@@ -224,6 +226,14 @@ fn file_name_of(path: &Path) -> String {
 }
 
 /// 全文指纹:判断"改完又撤销回原样"之后还有没有未保存的修改。
+/// 不带文件启动时打开的内置示例，按界面语言选中文版或英文版。
+fn sample_text() -> &'static str {
+    match typemark::i18n::current() {
+        typemark::i18n::Locale::En => SAMPLE_EN,
+        typemark::i18n::Locale::ZhCn => SAMPLE_MD,
+    }
+}
+
 fn text_hash(text: &str) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -243,6 +253,9 @@ fn parse_doc(source: &str) -> markdown::Document {
 }
 
 fn main() {
+    // 界面文字按配置的语言来；要在读任何一句文字之前
+    typemark::i18n::init();
+
     let args: Vec<String> = std::env::args().skip(1).collect();
 
     if args.iter().any(|a| a == "--selfcheck") {
@@ -267,12 +280,12 @@ fn main() {
             }
             Err(err) => {
                 eprintln!("读取 {path} 失败：{err}，改用内置示例");
-                (SAMPLE_MD.to_string(), format!("内置示例（读取 {path} 失败）"), None, None, "sample.md".to_string())
+                (sample_text().to_string(), tr!("内置示例（读取 {} 失败）", path), None, None, "sample.md".to_string())
             }
         },
         None => (
-            SAMPLE_MD.to_string(),
-            "内置示例 sample.md".to_string(),
+            sample_text().to_string(),
+            tr!("内置示例 sample.md").to_string(),
             None,
             None,
             "sample.md".to_string(),
@@ -867,7 +880,7 @@ impl Viewer {
     /// 用新的 Markdown 源文本重建文档/目录/统计，清空选区。
     fn load_source(&mut self, source: String, cx: &mut Context<Self>) {
         let doc = parse_doc(&source);
-        self.stats = format!("{} 块 · {} 字符", doc.blocks.len(), source.chars().count()).into();
+        self.stats = tr!("{} 块 · {} 字符", doc.blocks.len(), source.chars().count()).into();
         self.saved_hash = Some(text_hash(&source));
         self.dirty = false;
         self.buf = EditorBuf::new(source);
@@ -1134,11 +1147,11 @@ impl Viewer {
     }
 
     fn reload_sample(&mut self, _action: &ReloadSample, _window: &mut gpui::Window, cx: &mut Context<Self>) {
-        self.source_label = "内置示例 sample.md".into();
+        self.source_label = tr!("内置示例 sample.md").into();
         self.title_name = "sample.md".into();
         self.base_dir = None;
         self.file_path = None;
-        self.load_source(SAMPLE_MD.to_string(), cx);
+        self.load_source(sample_text().to_string(), cx);
         cx.notify();
     }
 
@@ -2779,6 +2792,17 @@ impl Viewer {
     }
 
     /// 设置里改默认附件目录:写回配置,文档里的图片按新的搜索目录重新解析。
+    /// 换界面语言：写回配置，之后取到的文字都是新语言的，存下来的几句重算，界面重画。
+    fn set_language(&mut self, setting: &str, cx: &mut Context<Self>) {
+        self.config.language = (setting != typemark::i18n::SYSTEM).then(|| setting.to_string());
+        self.config.save();
+        typemark::i18n::set(typemark::i18n::resolve(self.config.language.as_deref()));
+        self.stats = tr!("{} 块 · {} 字符", markdown::parse(&self.buf.text).len(), self.buf.text.chars().count()).into();
+        self.save_error = None;
+        self.key_hint = None;
+        cx.notify();
+    }
+
     /// 换"命令行与 AI"页里选中的助手:技能文件的落点、MCP 片段跟着变。只是界面上的选择,不写配置。
     fn set_cli_assistant(&mut self, id: &'static str, cx: &mut Context<Self>) {
         self.cli_assistant = id;

@@ -71,7 +71,7 @@ gpui_renderer_wgpu = "0.3.0"
 
 # Windows 上程序按 GUI 子系统运行：命令行子命令要从父进程借一个控制台，输出才看得见
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_System_Console"] }
 
 # blade（gpui 的渲染后端）会把 codespan-reporting 的 termcolor 特性 workspace 级统一打开，
 # 体积优先：按体积优化、去符号，fat LTO 把跨 crate 的死代码清干净，二进制比默认设置小四成多。

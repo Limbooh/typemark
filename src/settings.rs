@@ -21,6 +21,7 @@ use gpui_component::slider::Slider;
 use gpui_component::ActiveTheme as _;
 
 use crate::{config, keybind, Viewer, ThemeName};
+use typemark::tr;
 
 pub use gpui_component::setting::{SelectIndex, SettingsState};
 pub use gpui_component::slider::{SliderEvent, SliderState};
@@ -405,6 +406,24 @@ impl Viewer {
             shown(&["zoom_in", "zoom_in_plus"])
         );
 
+        let language_field = SettingField::dropdown(
+            vec![
+                (typemark::i18n::SYSTEM.into(), tr!("跟随系统").into()),
+                ("zh-CN".into(), "简体中文".into()),
+                ("en".into(), "English".into()),
+            ],
+            {
+                let v = viewer.clone();
+                move |cx: &App| v.read(cx).config.language.clone().unwrap_or_else(|| typemark::i18n::SYSTEM.to_string()).into()
+            },
+            {
+                let v = viewer.clone();
+                move |value: SharedString, cx: &mut App| {
+                    let _ = v.update(cx, |viewer, cx| viewer.set_language(&value, cx));
+                }
+            },
+        );
+
         let theme_field = SettingField::dropdown(
             vec![("light".into(), "浅色".into()), ("dark".into(), "深色".into())],
             {
@@ -504,6 +523,12 @@ impl Viewer {
 
         vec![
             SettingPage::new("外观").default_open(true).groups([
+                SettingGroup::new().title("通用").item(
+                    SettingItem::new("语言", language_field)
+                        .id("language")
+                        .keywords(["语言", "language", "english", "中文", "简体中文", "locale", "i18n"])
+                        .description("切换后立即生效，并记住这次的选择。"),
+                ),
                 SettingGroup::new().title("配色").item(
                     SettingItem::new("主题", theme_field)
                         .id("theme")

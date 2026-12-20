@@ -13,6 +13,7 @@
 //! - `fence_autoclose`：敲 ``` 时自动补上闭合围栏；
 //! - `caret_blink`：编辑时光标闪烁；
 //! - `math_display`：公式显示成 `"typeset"` 排版效果，还是 `"linear"` 线性文本；
+//! - `language`：界面语言，`"system"` 跟随系统（默认），或 `"zh-CN"` / `"en"`；
 //! - `keybindings`：在设置页改过的快捷键（动作标识 → 按键，空串表示解除绑定），没写的用默认。
 
 use std::collections::BTreeMap;
@@ -57,6 +58,9 @@ pub struct Config {
     /// 公式怎么显示：`"typeset"` 排版效果（默认），`"linear"` 线性文本。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub math_display: Option<String>,
+    /// 界面语言：`"system"` 跟随系统（默认），`"zh-CN"` / `"en"` 指定。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
     /// 在设置页改过的快捷键：动作标识 → 按键（写法同默认值，如 `"ctrl-shift-t"`）；空串表示解除绑定。
     /// 不认识的动作标识原样留着，只是不生效。
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -75,6 +79,7 @@ impl Default for Config {
             fence_autoclose: true,
             caret_blink: true,
             math_display: None,
+            language: None,
             keybindings: BTreeMap::new(),
         }
     }
@@ -168,6 +173,7 @@ pub fn default_config_toml() -> String {
          # zoom：默认缩放 0.7–2.0\n\
          # fence_autoclose / caret_blink：围栏自动闭合、光标闪烁，默认 true\n\
          # math_display：公式显示成 \"typeset\" 排版效果，还是 \"linear\" 线性文本\n\
+         # language：界面语言，\"system\"（默认，跟随系统）/ \"zh-CN\" / \"en\"\n\"
          # keybindings：在设置页\"快捷键\"里改过的才写在这里，例如 keybindings.toggle_theme = \"ctrl-y\"\n"
     )
 }

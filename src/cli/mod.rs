@@ -20,6 +20,8 @@ use args::{Spec, parse, usage};
 /// 处理子命令、`--help`、`--version` 和不认识的参数，返回退出码；`None` 表示要开图形界面。
 pub fn dispatch(args: &[String]) -> Option<i32> {
     let first = args.first()?;
+    // 帮助和报错按配置的语言来
+    crate::i18n::init();
     match first.as_str() {
         "-h" | "--help" | "help" => {
             attach_console();

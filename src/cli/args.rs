@@ -3,6 +3,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::tr;
+
 /// 一个选项的定义。
 pub struct Spec {
     pub name: &'static str,
@@ -35,9 +37,9 @@ impl Parsed {
     /// 带值的选项按数字读，范围外的报错。
     pub fn number(&self, name: &str, min: f64, max: f64) -> Result<Option<f64>, String> {
         let Some(text) = self.value(name) else { return Ok(None) };
-        let value: f64 = text.trim().parse().map_err(|_| format!("--{name} 要写数字：{text}"))?;
+        let value: f64 = text.trim().parse().map_err(|_| tr!("--{} 要写数字：{}", name, text))?;
         if !(min..=max).contains(&value) {
-            return Err(format!("--{name} 要在 {min} 到 {max} 之间：{text}"));
+            return Err(tr!("--{} 要在 {} 到 {} 之间：{}", name, min, max, text));
         }
         Ok(Some(value))
     }
@@ -66,7 +68,7 @@ pub fn parse(args: &[String], specs: &'static [Spec]) -> Result<Parsed, String> 
             };
             match specs.iter().find(|spec| spec.name == name) {
                 Some(spec) => assign(spec, inline, args, &mut index, &mut switches, &mut valued)?,
-                None => return Err(format!("未知的选项：{arg}")),
+                None => return Err(tr!("未知的选项：{}", arg).into()),
             }
         } else {
             let mut rest = &arg[1..];
@@ -79,7 +81,7 @@ pub fn parse(args: &[String], specs: &'static [Spec]) -> Result<Parsed, String> 
                         assign(spec, inline, args, &mut index, &mut switches, &mut valued)?;
                         rest = if spec.value.is_some() { "" } else { tail };
                     }
-                    None => return Err(format!("未知的选项：-{letter}")),
+                    None => return Err(tr!("未知的选项：-{}", letter).into()),
                 }
             }
         }
@@ -104,13 +106,13 @@ fn assign<'a>(
 ) -> Result<(), String> {
     if spec.value.is_none() {
         if inline.is_some() {
-            return Err(format!("--{} 是开关，不带值", spec.name));
+            return Err(tr!("--{} 是开关，不带值", spec.name).into());
         }
         switches.push(spec.name);
         return Ok(());
     }
     if valued.is_some() {
-        return Err(format!("一个参数里写了两个带值的选项（--{}）", spec.name));
+        return Err(tr!("一个参数里写了两个带值的选项（--{}）", spec.name).into());
     }
     let value = match inline {
         Some(value) => value,
@@ -119,7 +121,7 @@ fn assign<'a>(
                 *index += 1;
                 next.clone()
             }
-            None => return Err(format!("--{} 后面要跟一个值（{}）", spec.name, spec.value.unwrap_or_default())),
+            None => return Err(tr!("--{} 后面要跟一个值（{}）", spec.name, spec.value.unwrap_or_default()).into()),
         },
     };
     *valued = Some((spec, value));
@@ -128,7 +130,7 @@ fn assign<'a>(
 
 /// 一个子命令的帮助：说明、用法行、选项表。`usage` 里已经写好子命令名和位置参数的占位。
 pub fn usage(about: &str, usage: &str, specs: &[Spec], examples: &[&str]) -> String {
-    let mut out = format!("{about}\n\n用法：{usage}\n\n选项：\n");
+    let mut out = tr!("{}\n\n用法：{}\n\n选项：\n", about, usage);
     let width = specs.iter().map(|spec| display_width(&option_label(spec))).max().unwrap_or(0);
     for spec in specs {
         let label = option_label(spec);
@@ -139,7 +141,7 @@ pub fn usage(about: &str, usage: &str, specs: &[Spec], examples: &[&str]) -> Str
         out.push('\n');
     }
     if !examples.is_empty() {
-        out.push_str("\n例子：\n");
+        out.push_str(tr!("\n例子：\n"));
         for example in examples {
             out.push_str(&format!("  {example}\n"));
         }
