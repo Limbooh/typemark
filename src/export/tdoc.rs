@@ -31,9 +31,6 @@ pub(crate) struct Fonts {
 /// 任务列表里普通项的圆点：和勾选框同宽，文字才对得齐。
 const BULLET: &str = "#box(width: 9pt, height: 9pt, align(center + horizon, text(size: 7pt, \"•\"))) ";
 
-/// 一行代码超过这个长度就不按 token 着色，改成可在空格处折行的一整段。
-const LONG_LINE: usize = 110;
-
 /// A4 减去页边距后的版心宽度（pt）。图片按屏幕上的像素宽度（96 dpi）印，超过版心就缩到版心宽。
 const TEXT_WIDTH_PT: f32 = (210.0 - 40.0) * 72.0 / 25.4;
 
@@ -376,16 +373,13 @@ impl<'a> Builder<'a> {
                     self.raw(&line[at..]);
                 }
             }
+            // 不着色的代码块逐行写成 raw 文本：过长的行由排版引擎在空格处折行
             None => {
                 for (ix, line) in text.split('\n').enumerate() {
                     if ix > 0 {
                         self.out.push_str("#linebreak()");
                     }
-                    if line.len() > LONG_LINE {
-                        let _ = write!(self.out, "#raw({}, linebreaks: \"simple\")", typst_string(line));
-                    } else {
-                        self.raw(line);
-                    }
+                    self.raw(line);
                 }
             }
         }
@@ -696,6 +690,14 @@ mod tests {
         assert!(out.contains(",[#strong[#\"a\"]],[#strong[#\"b\"]],\n[#\"1\"],[#\"2\"],\n)\n\n"), "{out}");
         assert!(out.contains(concat!(r#"#code-block[#kw[#raw("fn")]#raw(" main() \{\}")]"#, "\n\n")), "{out}");
         assert!(out.contains("#line(length: 100%"), "{out}");
+    }
+
+    #[test]
+    fn a_long_line_in_an_uncolored_code_block_stays_plain_raw_text() {
+        let long = "markdown 源文本 ──editor.rs──▶ EditorBuf（全文 + 光标/选区/撤销栈，纯数据，可单测），这一行比平常代码块里的行都长";
+        let out = body(&format!("```\n{long}\n第二行\n```\n"));
+        assert!(out.contains(&format!("#code-block[#raw(\"{long}\")#linebreak()#raw(\"第二行\")]\n\n")), "{out}");
+        assert!(!out.contains("linebreaks"), "{out}");
     }
 
     #[test]

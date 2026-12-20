@@ -216,6 +216,13 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[test]
+    fn an_uncolored_code_block_with_a_long_line_exports() {
+        let source = "```\nmarkdown 源文本 ──editor.rs──▶ EditorBuf（全文 + 光标/选区/撤销栈，纯数据，可单测），这一行比平常代码块里的行都长\n下一行\n```\n";
+        let bytes = render(source, &options()).unwrap();
+        assert!(bytes.starts_with(b"%PDF-"), "{}", String::from_utf8_lossy(&bytes[..40]));
+    }
+
     fn options() -> Options<'static> {
         Options { base_dir: None, attachments: &[], title: "t", dark: false, out_dir: None, body_font: "Noto Sans" }
     }
