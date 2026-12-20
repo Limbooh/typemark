@@ -13,6 +13,8 @@ use typst::layout::{Frame, FrameItem, Point, Transform};
 use typst::visualize::{CurveItem, Geometry, Shape};
 use typst_layout::PagedDocument;
 
+use crate::tr;
+
 pub use linear::linear;
 pub use world::MATH_FONT;
 
@@ -240,10 +242,8 @@ fn convert(latex: &str) -> Result<String, MathError> {
                 .downcast_ref::<String>()
                 .map(String::as_str)
                 .or_else(|| panic.downcast_ref::<&str>().copied())
-                .unwrap_or("未知原因");
-            Err(MathError::Unsupported(format!(
-                "排版引擎不接受这段写法：{message}"
-            )))
+                .unwrap_or(tr!("未知原因"));
+            Err(MathError::Unsupported(tr!("排版引擎不接受这段写法：{}", message)))
         })
 }
 
@@ -273,7 +273,7 @@ pub fn typeset(
                     .iter()
                     .map(|diag| diag.message.to_string())
                     .collect::<Vec<_>>()
-                    .join("；"),
+                    .join(tr!("；")),
             )
         })?;
     Ok(Formula::extract(&doc.pages()[0].frame))

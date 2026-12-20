@@ -7,6 +7,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::config;
+use crate::tr;
 
 /// 技能名，也是目录名。
 pub const NAME: &str = "typemark";
@@ -289,15 +290,15 @@ impl Assistant {
     /// 一句话说明 MCP 登记在哪。
     pub fn mcp_where(&self) -> String {
         match self.mcp_file {
-            _ if self.id == "generic" => "以读 mcpServers 配置段的客户端为例，别的助手换成它自己的写法".to_string(),
-            Some(file) => format!("写进 ~/{file}；文件里已经有别的内容时，只把 typemark 这一项并进去"),
-            None => format!("在 {} 的 MCP 设置界面里添加", self.name),
+            _ if self.id == "generic" => tr!("以读 mcpServers 配置段的客户端为例，别的助手换成它自己的写法").to_string(),
+            Some(file) => tr!("写进 ~/{}；文件里已经有别的内容时，只把 typemark 这一项并进去", file),
+            None => tr!("在 {} 的 MCP 设置界面里添加", tr!(self.name)),
         }
     }
 
     /// 要额外交代的一句，`{exe}` 换成可执行文件路径。
     pub fn note(&self) -> String {
-        self.note.replace("{exe}", &super::mcp::executable())
+        tr!(self.note).replace("{exe}", &super::mcp::executable())
     }
 }
 
@@ -310,10 +311,11 @@ fn shell_word(text: &str) -> String {
 }
 
 /// 技能文件的内容：可执行文件的绝对路径和版本写死在里面，助手照着抄就能用。
-/// 给了 `assistant`，MCP 那一节就按它登记 MCP 的写法来。
+/// 给了 `assistant`，MCP 那一节就按它登记 MCP 的写法来。英文界面用 `SKILL_EN`。
 pub fn text_for(assistant: Option<&Assistant>) -> String {
     let exe = super::mcp::executable();
-    SKILL.replace("{exe}", &exe)
+    let text = if crate::i18n::current() == crate::i18n::Locale::En { SKILL_EN } else { SKILL };
+    text.replace("{exe}", &exe)
         .replace("{version}", super::mcp::version())
         .replace("{mcp_section}", &mcp_section(assistant, &exe))
 }
@@ -326,16 +328,17 @@ fn text() -> String {
 /// SKILL.md 里"当 MCP 服务器用"后面那一段：怎么登记。
 fn mcp_section(assistant: Option<&Assistant>, exe: &str) -> String {
     let Some(assistant) = assistant else {
-        return format!(
-            "登记方式（以读 `mcpServers` 配置段的客户端为例；别的助手换成它自己的写法，`{exe} skill list` 列了几家常见的）：\n\n```json\n{}\n```",
+        return tr!(
+            "登记方式（以读 `mcpServers` 配置段的客户端为例；别的助手换成它自己的写法，`{} skill list` 列了几家常见的）：\n\n```json\n{}\n```",
+            exe,
             Layout::Servers.snippet(exe)
         );
     };
-    let mut out = format!("在 {} 里登记（{}）：\n\n", assistant.name, assistant.mcp_where());
+    let mut out = tr!("在 {} 里登记（{}）：\n\n", tr!(assistant.name), assistant.mcp_where());
     match (assistant.mcp_snippet(), assistant.mcp_command()) {
         (snippet, Some(command)) if assistant.mcp_file.is_some() => {
             let fence = if assistant.layout == Layout::CodexToml { "toml" } else if assistant.layout == Layout::GooseYaml { "yaml" } else { "json" };
-            out.push_str(&format!("```{fence}\n{snippet}```\n\n或者直接运行：\n\n```\n{command}\n```\n"));
+            out.push_str(&tr!("```{}\n{}```\n\n或者直接运行：\n\n```\n{}\n```\n", fence, snippet, command));
         }
         (_, Some(command)) => out.push_str(&format!("```\n{command}\n```\n")),
         (snippet, None) => {
@@ -344,7 +347,7 @@ fn mcp_section(assistant: Option<&Assistant>, exe: &str) -> String {
         }
     }
     if !assistant.note.is_empty() {
-        out.push_str(&format!("\n{}。\n", assistant.note().trim_end_matches('。')));
+        out.push_str(&tr!("\n{}。\n", assistant.note().trim_end_matches(['。', '.'])));
     }
     out
 }
@@ -354,9 +357,9 @@ fn mcp_section(assistant: Option<&Assistant>, exe: &str) -> String {
 pub fn install(assistant: Option<&Assistant>, dir: Option<&Path>) -> Result<PathBuf, String> {
     let path = dir.map(|dir| dir.to_path_buf()).unwrap_or_else(|| assistant.map_or_else(default_dir, Assistant::skill_file)).join("SKILL.md");
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|err| format!("建不出目录 {}：{err}", parent.display()))?;
+        std::fs::create_dir_all(parent).map_err(|err| tr!("建不出目录 {}：{}", parent.display(), err))?;
     }
-    std::fs::write(&path, text_for(assistant)).map_err(|err| format!("写不进 {}：{err}", path.display()))?;
+    std::fs::write(&path, text_for(assistant)).map_err(|err| tr!("写不进 {}：{}", path.display(), err))?;
     Ok(path)
 }
 
@@ -429,6 +432,80 @@ typemark 是一个 Markdown 阅读器 / 编辑器，自带不开窗口的转换�
 - `convert_document`：同 `convert`。文字格式的结果随 `preview` 一起带回来；`output` 给 `-` 时不写文件。
 - `url_to_markdown`：同 `url`。
 - `typemark_info`：版本、可执行文件位置、支持的转换，以及各家 AI 助手登记它的预设。
+
+{mcp_section}"#;
+
+/// `SKILL` 的英文版，占位符相同；`text_for` 按界面语言选用。
+const SKILL_EN: &str = r#"---
+name: typemark
+description: Convert documents with the typemark command line - Markdown to PDF, HTML or Word, HTML, Word or PDF to Markdown, and save the article body of a web page as Markdown. Use it to export a .md file to pdf / docx / html, to read the content of docx / html / pdf files as Markdown, or to save a URL as clean Markdown. Convert Markdown to PDF, HTML or DOCX, import HTML / DOCX / PDF as Markdown, and clip web pages to Markdown, without opening a window.
+---
+
+# typemark command line
+
+typemark is a Markdown reader / editor that comes with conversion commands which do not open a window: `{exe}` (version {version}).
+All conversions run locally; no Office, TeX or browser is needed. Only the `url` subcommand goes online.
+
+## Converting documents
+
+```
+{exe} convert <input>… [--to pdf|html|docx|md] [-o <output>] [--force] [--dark] [--json]
+{exe} export <file.md>… [--to pdf|html|docx] [-o <output>] [--force] [--json]
+{exe} import <file>… [-o <output>] [--from html|docx|pdf] [--force] [--json]
+```
+
+- Markdown (`.md`) converts to `pdf`, `html` and `docx`; `html`, `docx` and `pdf` convert back to Markdown.
+- Use the shorthands when the direction is clear: `export` only converts from Markdown and gives PDF unless `--to` is given; `import` only converts HTML / Word / PDF to Markdown.
+- `convert` handles both directions: the target format comes from `--to` first, then from the extension of `-o`; it is not needed when converting HTML / Word / PDF back. Markdown input requires `--to`.
+- Without `-o`: the output is written next to the input file with the extension changed (`export notes.md` gives `notes.pdf`).
+- Several files at once: `export a.md b.md --to pdf` (`-o` is not allowed then).
+- An existing output file is an error; add `--force` when overwriting is intended.
+- Pipes: `cat a.md | {exe} export - -o -` (`-` is stdin / stdout; when importing from stdin, `--from` gives the input format).
+- Formulas in Markdown (`$…$`) come out as typeset formulas in all three output formats; Mermaid diagrams are drawn as images.
+
+```
+{exe} export notes.md
+{exe} import report.docx
+{exe} convert readme.md --to html --dark -o /tmp/readme.html
+{exe} export a.md b.md --to pdf --json
+```
+
+## Saving a web page as Markdown
+
+```
+{exe} url <url> [-o <output.md>] [--timeout 30] [--max-size 20] [--force] [--json]
+```
+
+`clip` is an alias of `url`. Only the article body is kept (navigation, sidebars and footers are dropped), relative links are turned into absolute ones,
+and the title, source, author and publish date are written into the front matter at the top of the document.
+Without `-o` the file name is taken from the URL and the file is written in the current directory. PDF addresses are imported as PDF.
+
+```
+{exe} url https://example.com/posts/hello -o hello.md
+```
+
+## Reading the result
+
+- Exit code: `0` success, `1` the conversion or download failed, `2` wrong arguments. The reason is written to stderr.
+- With `--json`, stdout is a single line of JSON (input, output, bytes, warnings) that is easy for programs to read.
+- The result carries `warnings` whenever something is uncertain (structures in a PDF that could not be recognised, layout lost from a Word document, and so on); pass them on to the user.
+
+## Limits (tell the user honestly; do not work around them by hard-coding)
+
+- PDF to Markdown only gets the text: layout, images and tables are not carried over.
+- Word and HTML to Markdown only take content and structure, not layout; formatting in Word that does not come from styles is not recognised.
+- When a web page generates its content with scripts (single-page apps, pages that require logging in) the result is almost empty and a warning is given - say so, do not retry over and over.
+- Images in web pages are not downloaded and keep their absolute addresses; images in Word documents are extracted into the attachments directory next to the output file.
+- Downloads use the proxy from the environment: `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` / `NO_PROXY`.
+
+## Using it as an MCP server
+
+`{exe} mcp` runs an MCP server on stdin and stdout with only the three tools below; it never opens the GUI
+(if the user wants to look at a file in typemark, let them open it):
+
+- `convert_document`: same as `convert`. Text results come back in `preview`; nothing is written when `output` is `-`.
+- `url_to_markdown`: same as `url`.
+- `typemark_info`: version, executable location, supported conversions, and the presets for registering it in various AI assistants.
 
 {mcp_section}"#;
 

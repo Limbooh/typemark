@@ -9,6 +9,8 @@
 //! - 标题按级别精确切换：一级标题再点一级才是关掉，点二级就地改级别；
 //! - 光标始终保持在行内原来的相对位置。
 
+use crate::tr;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Marker {
     None,
@@ -134,7 +136,7 @@ pub fn code_block_edit(text: &str, cursor: usize) -> Option<LineEdit> {
 /// 表格模板：在当前行后插入 3 列表格，光标落在表头第一格。
 pub fn table_edit(text: &str, cursor: usize) -> Option<LineEdit> {
     let at = line_range(text, cursor).end;
-    let insert = "\n| 列 1 | 列 2 | 列 3 |\n| --- | --- | --- |\n|      |      |      |\n";
+    let insert = tr!("\n| 列 1 | 列 2 | 列 3 |\n| --- | --- | --- |\n|      |      |      |\n");
     Some((at, at, insert.to_string(), at + 3))
 }
 
@@ -147,13 +149,18 @@ pub fn link_edit(text: &str, cursor: usize, sel: Option<(usize, usize)>) -> Line
             let caret = a + sel_text.len() + 3;
             (a, b, insert, caret)
         }
-        None => (cursor, cursor, "[标题](url)".to_string(), cursor + 1),
+        None => (cursor, cursor, tr!("[标题](url)").to_string(), cursor + 1),
     }
 }
 
-/// 图片：在光标处插入 ![描述](图片路径.png) 并选中"描述"。
+/// 插入图片时留给人改的说明文字；调用方按它的长度选中。
+pub fn image_alt() -> &'static str {
+    tr!("描述")
+}
+
+/// 图片：在光标处插入 ![描述](图片路径.png)，光标落在说明文字的开头。
 pub fn image_edit(cursor: usize) -> LineEdit {
-    (cursor, cursor, "![描述](图片路径.png)".to_string(), cursor + 2)
+    (cursor, cursor, tr!("![{}](图片路径.png)", image_alt()), cursor + 2)
 }
 
 /// 行的字节区间（含行尾换行；最后一行到文末）。byte 不在字符边界上时向下取整。

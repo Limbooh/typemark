@@ -8,6 +8,7 @@ use htmd::node::Node;
 use htmd::options::{BulletListMarker, HrStyle, Options as ConvertOptions};
 
 use super::{Document, Options, finish, store_image};
+use crate::tr;
 
 pub(crate) fn import(bytes: &[u8], opts: &Options) -> Result<Document, String> {
     import_text(&decode(bytes), opts, false)
@@ -16,9 +17,9 @@ pub(crate) fn import(bytes: &[u8], opts: &Options) -> Result<Document, String> {
 /// `text` 是 UTF-8 的 HTML 原文；`web` 为 true 时按网页处理。
 pub(super) fn import_text(text: &str, opts: &Options, web: bool) -> Result<Document, String> {
     let converter = converter(web);
-    let markdown = converter.convert(text).map_err(|err| format!("HTML 转换失败：{err}"))?;
+    let markdown = converter.convert(text).map_err(|err| tr!("HTML 转换失败：{}", err))?;
     let (markdown, warnings) = detach_images(&markdown, opts);
-    finish(tidy(&markdown), warnings, " HTML")
+    finish(tidy(&markdown), warnings, "HTML")
 }
 
 /// 转换器：两种输入共用一套规则，网页再多几条。
@@ -227,7 +228,7 @@ fn detach_images(markdown: &str, opts: &Options) -> (String, Vec<String>) {
     }
     out.push_str(rest);
     if failed > 0 {
-        warnings.push(format!("有 {failed} 张内嵌图片没存成附件（没有打开文档、附件目录写不进去，或者格式认不出来），在 Markdown 里还是原来的一长串编码"));
+        warnings.push(tr!("有 {} 张内嵌图片没存成附件（没有打开文档、附件目录写不进去，或者格式认不出来），在 Markdown 里还是原来的一长串编码", failed));
     }
     (out, warnings)
 }

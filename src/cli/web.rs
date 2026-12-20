@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::Serialize;
+use crate::tr;
 use crate::{config::Config, importers};
 use url::Url;
 
@@ -29,7 +30,7 @@ pub struct Clipped {
 
 impl Clipped {
     pub fn message(&self) -> String {
-        format!("{} → {}（{}）", self.url, self.output, super::human_size(self.bytes))
+        tr!("{} → {}（{}）", self.url, self.output, super::human_size(self.bytes))
     }
 }
 
@@ -56,12 +57,12 @@ const PROJECT_URL: &str = "https://gitee.com/limbooh/typemark";
 
 fn describe(err: ureq::Error) -> String {
     match &err {
-        ureq::Error::StatusCode(code) => format!("服务器返回 HTTP {code}"),
-        ureq::Error::Timeout(_) => "等得太久，服务器没有在限时内回完（--timeout 调大一点再试）".into(),
-        ureq::Error::HostNotFound => "找不到这个域名".into(),
-        ureq::Error::ConnectionFailed => "连不上服务器".into(),
-        ureq::Error::InvalidProxyUrl => "代理地址不对（看环境变量 HTTPS_PROXY / HTTP_PROXY / ALL_PROXY）".into(),
-        ureq::Error::BodyExceedsLimit(limit) => format!("网页超过大小上限（{limit}，--max-size 调大一点再试）"),
+        ureq::Error::StatusCode(code) => tr!("服务器返回 HTTP {}", code),
+        ureq::Error::Timeout(_) => tr!("等得太久，服务器没有在限时内回完（--timeout 调大一点再试）").into(),
+        ureq::Error::HostNotFound => tr!("找不到这个域名").into(),
+        ureq::Error::ConnectionFailed => tr!("连不上服务器").into(),
+        ureq::Error::InvalidProxyUrl => tr!("代理地址不对（看环境变量 HTTPS_PROXY / HTTP_PROXY / ALL_PROXY）").into(),
+        ureq::Error::BodyExceedsLimit(limit) => tr!("网页超过大小上限（{}，--max-size 调大一点再试）", limit),
         other => other.to_string(),
     }
 }
@@ -77,9 +78,9 @@ pub fn clip(
     attachments_dir: Option<&str>,
     config: &Config,
 ) -> Result<Clipped, String> {
-    let parsed = Url::parse(address.trim()).map_err(|_| format!("网址不对：{address}"))?;
+    let parsed = Url::parse(address.trim()).map_err(|_| tr!("网址不对：{}", address))?;
     if !matches!(parsed.scheme(), "http" | "https") {
-        return Err(format!("只支持 http 和 https 开头的网址：{address}"));
+        return Err(tr!("只支持 http 和 https 开头的网址：{}", address));
     }
     // 有的站点不用 HTTP 重定向，而是回一张带 <meta http-equiv="refresh"> 的小页面：跟着走，最多五跳
     let (page, mime) = {
@@ -102,7 +103,7 @@ pub fn clip(
     };
     let is_pdf = mime == "application/pdf" || page.url.to_ascii_lowercase().ends_with(".pdf");
     if !is_pdf && !matches!(mime.as_str(), "" | "text/html" | "application/xhtml+xml" | "text/plain" | "application/octet-stream") {
-        return Err(format!("这个地址返回的不是网页，是 {mime}；只处理 HTML 页面和 PDF"));
+        return Err(tr!("这个地址返回的不是网页，是 {}；只处理 HTML 页面和 PDF", mime));
     }
     let output = output.map(Path::to_path_buf).unwrap_or_else(|| default_output(&parsed));
     super::output_ready(&output, force)?;
@@ -121,20 +122,20 @@ pub fn clip(
         // 转出来的文字很少时，先看是不是验证页和登录页：这两种情况交出去的文件没有用
         let letters = markdown.chars().filter(|c| c.is_alphanumeric()).count();
         if letters < SHORT_PAGE && is_verification_page(&markdown, &page.url) {
-            return Err(format!(
+            return Err(tr!(
                 "被人机验证拦住了，没有拿到正文：{}。在浏览器里打开一次、过了验证再试；或者把网页另存成 HTML，用 convert 转换",
                 page.url
             ));
         }
         if letters < SHORT_PAGE && has_login_words(&markdown) && has_password_input(&html) {
-            warnings.push("这个页面像是登录页：内容要登录以后才看得到，转出来的多半不是你要的东西".into());
+            warnings.push(tr!("这个页面像是登录页：内容要登录以后才看得到，转出来的多半不是你要的东西").into());
         }
         (markdown, warnings, title)
     };
     // 靠脚本生成内容的页面（单页应用）转出来几乎是空的：原文很长、文字很少就是这种情况
     let letters = markdown.chars().filter(|c| c.is_alphanumeric()).count();
     if !is_pdf && letters < 200 && page.bytes.len() > 20_000 {
-        warnings.push("网页原文很长，转出来的文字却很少：这个页面的内容多半是脚本生成的，命令行拿不到".into());
+        warnings.push(tr!("网页原文很长，转出来的文字却很少：这个页面的内容多半是脚本生成的，命令行拿不到").into());
     }
     let bytes = markdown.len() as u64;
     write(&output, markdown.as_bytes())?;

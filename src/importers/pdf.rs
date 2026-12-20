@@ -7,19 +7,20 @@ use std::fmt::Write as _;
 use pdf_extract::{MediaBox, OutputDev, OutputError, Transform};
 
 use super::{Document, finish};
+use crate::tr;
 
 /// 标题最多这么长（字符数）；再长的大字行当成正文。
 const HEADING_MAX: usize = 120;
 
 pub(crate) fn import(bytes: &[u8]) -> Result<Document, String> {
-    let mut doc = pdf_extract::Document::load_mem(bytes).map_err(|err| format!("PDF 读取失败：{err}"))?;
+    let mut doc = pdf_extract::Document::load_mem(bytes).map_err(|err| tr!("PDF 读取失败：{}", err))?;
     let mut layout = Layout::new();
     let rendered = match doc.is_encrypted() {
         true => pdf_extract::output_doc_encrypted(&mut doc, &mut layout, ""),
         false => pdf_extract::output_doc(&doc, &mut layout),
     };
-    rendered.map_err(|err| format!("PDF 读取失败：{err}"))?;
-    finish(layout.markdown(), vec!["PDF 导入只能取到文字：版式、图片、表格都没有带过来".into()], " PDF")
+    rendered.map_err(|err| tr!("PDF 读取失败：{}", err))?;
+    finish(layout.markdown(), vec![tr!("PDF 导入只能取到文字：版式、图片、表格都没有带过来").into()], "PDF")
 }
 
 /// 一串写在同一个位置上的字：生成器一次给一串，逐字的位置靠字宽往前推。

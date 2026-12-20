@@ -6,6 +6,8 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use crate::tr;
+
 /// 能直接存盘、阅读器也能显示的图片扩展名。
 const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "bmp", "svg"];
 
@@ -116,10 +118,10 @@ pub fn copy_image(source: &Path, dir: &Path) -> std::io::Result<PathBuf> {
         return Ok(source.to_path_buf());
     }
     let Some(stem) = source.file_stem().and_then(|s| s.to_str()) else {
-        return Err(std::io::Error::other("文件名不是合法的 UTF-8"));
+        return Err(std::io::Error::other(tr!("文件名不是合法的 UTF-8")));
     };
     let Some(extension) = image_extension(source) else {
-        return Err(std::io::Error::other("不是支持的图片格式"));
+        return Err(std::io::Error::other(tr!("不是支持的图片格式")));
     };
     let bytes = std::fs::read(source)?;
     create_exclusive(dir, &bytes, |serial| match serial {

@@ -1,65 +1,65 @@
-# typemark:用 GPUI 渲染的 Markdown 阅读器
+# typemark: a Markdown reader rendered with GPUI
 
-这个页面本身就是一个 Markdown 文档(源码在 `src/sample.md`),展示当前支持的语法效果。
-排版风格对齐 Typora 默认主题:白底、居中阅读列、清晰的层级与留白。
+This page is itself a Markdown document (its source lives in `src/sample.en.md`), showing the syntax currently supported and how it renders.
+The layout follows Typora's default theme: a white background, a centered reading column, a clear hierarchy and generous whitespace.
 
-## 行内样式
+## Inline styles
 
-**粗体文本**、*斜体文本*、***粗斜体***、~~删除线~~,以及行内代码 `let answer = 42;`。
-链接可以点击:打开 [GPUI 官网](https://gpui.rs) 或 [Zed 的 GitHub 仓库](https://github.com/zed-industries/zed)。
-脚注引用像这样[^note],定义统一汇到文末。
+**Bold text**, *italic text*, ***bold italic***, ~~strikethrough~~, and inline code `let answer = 42;`.
+Links are clickable: open the [GPUI website](https://gpui.rs) or [Zed's GitHub repository](https://github.com/zed-industries/zed).
+Footnote references look like this[^note]; the definitions are collected at the end of the document.
 
-中英混排没有问题——GPUI 在 Linux 上用 cosmic-text 做整形,中文按字形自动回退到系统里的
-CJK 字体(比如思源黑体),不会出现豆腐块。
+Mixed Chinese and English text is no problem either: on Linux GPUI shapes text with cosmic-text, and Chinese characters
+fall back glyph by glyph to an installed CJK font (Source Han Sans, for example), so you never see tofu boxes.
 
-## 公式
+## Formulas
 
-行内公式 $e^{i\pi} + 1 = 0$;独占一行的公式居中显示:
+An inline formula $e^{i\pi} + 1 = 0$; a formula on a line of its own is centered:
 
 $$
 \int_0^1 f(x)\,dx \approx \lim_{n \to \infty} \frac{1}{n}\sum_{k=1}^{n} f\left(\frac{k}{n}\right)
 $$
 
-矩阵与分段:
+Matrices and cases:
 
 $$
 A = \begin{pmatrix} a & b \\ c & d \end{pmatrix}, \qquad |x| = \begin{cases} x & x \ge 0 \\ -x & x < 0 \end{cases}
 $$
 
-预览模式下点一下公式整条选中,`Ctrl+C` 复制成线性文本;右键可以"复制 LaTeX"或"复制为 Word 公式"。
-排不出来的公式原样显示源码,比如 $\unknowncmd{x}$。
+In Preview mode, click a formula to select the whole thing, then press `Ctrl+C` to copy it as linear text; right-click it to "Copy LaTeX" or "Copy as Word formula".
+A formula that cannot be typeset is shown as its source code, for example $\unknowncmd{x}$.
 
-## 列表
+## Lists
 
-### 无序列表(支持嵌套)
+### Unordered list (nesting supported)
 
-- 一级条目
-  - 二级条目
-    - 三级条目
-- 回到一级
-- 行内代码也认得:`Vec<Block>`
+- First-level item
+  - Second-level item
+    - Third-level item
+- Back to the first level
+- Inline code works here too: `Vec<Block>`
 
-### 有序列表
+### Ordered list
 
-1. 解析:pulldown-cmark 把源文本变成事件流
-2. 建树:事件流折叠成 `Vec<Block>` 文档树
-3. 渲染:可视区域的块构建成 GPUI 元素树
-4. 交给 GPU:wgpu 后端走 Vulkan 绘制
+1. Parse: pulldown-cmark turns the source text into an event stream
+2. Build the tree: the event stream is folded into a `Vec<Block>` document tree
+3. Render: the blocks in the visible area are built into a GPUI element tree
+4. Hand over to the GPU: the wgpu backend draws through Vulkan
 
-### 任务列表
+### Task list
 
-- [x] 解析 Markdown
-- [x] Typora 风格排版
-- [x] LaTeX 公式排版
-- [ ] 多标签(以后再说)
+- [x] Parse Markdown
+- [x] Typora-style layout
+- [x] LaTeX formula typesetting
+- [ ] Multiple tabs (maybe later)
 
-## 引用
+## Blockquotes
 
-> 引用块是灰字 + 左侧竖线。
+> A blockquote is gray text with a vertical line on the left.
 >
-> > 引用还可以嵌套,像这样。
+> > Blockquotes can be nested, like this.
 
-## 代码块
+## Code blocks
 
 ```rust
 use gpui::{div, prelude::*, px, rgb};
@@ -74,59 +74,59 @@ fn hello() -> impl IntoElement {
 }
 ```
 
-无语言标注的围栏代码块:
+A fenced code block without a language tag:
 
 ```
-plain fenced block,没有语言徽标
+plain fenced block, no language badge
 ```
 
-## 表格
+## Tables
 
-| 构建阶段 | 用的库 | 产物 |
+| Stage | Library | Output |
 |----------|----------------|------------------|
-| 解析 | pulldown-cmark | 事件流 |
-| 建树 | 本仓库 markdown.rs | `Vec<Block>` |
-| 渲染 | gpui 0.3 | 元素树 → GPU |
+| Parse | pulldown-cmark | Event stream |
+| Build the tree | This repository's markdown.rs | `Vec<Block>` |
+| Render | gpui 0.3 | Element tree → GPU |
 
-表格在编辑模式下也保持画好的样子,只有光标所在的那一格显示源码。
+Tables keep their rendered look in Edit mode too; only the cell that holds the caret shows its source code.
 
-## Mermaid 图
+## Mermaid diagrams
 
 ```mermaid
 graph LR
-  A[开始] --> B{判断}
-  B -->|是| C[结束]
-  B -->|否| A
+  A[Start] --> B{Decide}
+  B -->|yes| C[Done]
+  B -->|no| A
 ```
 
-## 其他块级元素
+## Other block elements
 
 ---
 
-分割线上方,段落结束。块级 HTML 原样显示为灰色等宽文本:
+The horizontal rule above ends the section. Block-level HTML is shown as-is, as gray monospace text:
 
-<div class="raw">这不是真的 HTML,只是展示原始文本</div>
+<div class="raw">This is not real HTML; it only shows the raw text</div>
 
-网络图片不下载,显示一个说明框:
+Remote images are not downloaded; a notice box is shown in their place:
 
-![Zed 图标](https://zed.dev/icon.png)
+![Zed icon](https://zed.dev/icon.png)
 
-本地图片按自然尺寸显示,粘贴进来的图片会自动存到文档旁边的附件目录。
+Local images are shown at their natural size, and pasted images are saved automatically to the attachment directory next to the document.
 
-## 导入与导出
+## Import and export
 
-"文件"菜单里可以把当前文档导出成 HTML、PDF 或 Word(公式在 Word 里是能接着编辑的原生公式);
-也能把现成的 HTML、Word、PDF 转成 Markdown 接着写——结果写在源文件旁边,图片解出来存进附件目录。
+The "File" menu exports the current document to HTML, PDF or Word (in Word, formulas stay native formulas that you can keep editing);
+it also converts existing HTML, Word and PDF files to Markdown so you can keep writing. The result is written next to the source file, and images are extracted into the attachment directory.
 
-## 开始使用
+## Getting started
 
-- 默认是只读的预览模式:`Ctrl+E` 切到编辑模式,点一下正文就能原地修改
-- `Ctrl+F` 查找,`Ctrl+B` 收起目录,`Ctrl+,` 打开设置页
-- 命令行传一个 `.md` 路径可以读任意文件:
+- It starts in the read-only Preview mode: press `Ctrl+E` to switch to Edit mode, then click the text to edit it in place
+- `Ctrl+F` to find, `Ctrl+B` to collapse the outline, `Ctrl+,` to open Settings
+- Pass a `.md` path on the command line to open any file:
 
 ```bash
 typemark README.md
-typemark --selfcheck   # 不开窗,只跑解析和元素树自检
+typemark --selfcheck   # no window; only runs the parser and element-tree self-check
 ```
 
-[^note]: 脚注的定义写在文档任意位置都行,阅读时汇到文末。
+[^note]: Footnote definitions can go anywhere in the document; they are collected at the end when reading.

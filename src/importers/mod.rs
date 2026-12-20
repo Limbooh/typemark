@@ -9,6 +9,8 @@ pub use webpage::refresh_target;
 
 use std::path::Path;
 
+use crate::tr;
+
 /// 导入时要知道的环境：解出来的图片写进文档的附件目录。
 pub struct Options<'a> {
     /// 文档所在目录；没有打开文档时是 None，图片就没地方放。
@@ -61,7 +63,7 @@ fn store_image(opts: &Options, bytes: &[u8], extension: &str) -> Option<String> 
 /// 读出来的东西是不是空的；空的导入不算成功。
 fn finish(markdown: String, warnings: Vec<String>, what: &str) -> Result<Document, String> {
     if markdown.trim().is_empty() {
-        return Err(format!("这份{what}里没有可导入的文字"));
+        return Err(tr!("这份 {}里没有可导入的文字", what));
     }
     Ok(Document { markdown, warnings })
 }

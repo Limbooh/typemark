@@ -155,8 +155,12 @@ pub fn config_path() -> PathBuf {
     config_root.join(CONFIG_DIR_NAME).join("config.toml")
 }
 
-/// 默认配置文件内容（首次运行时写出）。
+/// 默认配置文件内容（首次运行时写出）。注释跟着界面语言，键和值不随语言变。
 pub fn default_config_toml() -> String {
+    if crate::i18n::current() == crate::i18n::Locale::En { default_config_toml_en() } else { default_config_toml_zh() }
+}
+
+fn default_config_toml_zh() -> String {
     format!(
         "# typemark 配置文件\n\
          # 附件目录：图片在文档同目录找不到时，依次到这些目录（相对当前文档目录）中查找。\n\
@@ -173,8 +177,33 @@ pub fn default_config_toml() -> String {
          # zoom：默认缩放 0.7–2.0\n\
          # fence_autoclose / caret_blink：围栏自动闭合、光标闪烁，默认 true\n\
          # math_display：公式显示成 \"typeset\" 排版效果，还是 \"linear\" 线性文本\n\
-         # language：界面语言，\"system\"（默认，跟随系统）/ \"zh-CN\" / \"en\"\n\"
+         # language：界面语言，\"system\"（默认，跟随系统）/ \"zh-CN\" / \"en\"\n\
          # keybindings：在设置页\"快捷键\"里改过的才写在这里，例如 keybindings.toggle_theme = \"ctrl-y\"\n"
+    )
+}
+
+/// 英文界面的默认配置文件：只有注释是英文，键、值和顺序同中文版。
+fn default_config_toml_en() -> String {
+    format!(
+        "# typemark configuration file\n\
+         # Attachment directories: when an image is not found next to the document, these directories\n\
+         # (relative to the document's directory) are searched in order.\n\
+         # Example: Obsidian's default attachment directory is attachments.\n\
+         attachments = [\"{DEFAULT_ATTACHMENTS}\"]\n\
+         \n\
+         # NVIDIA driver filtering (Linux only). By default, when the NVIDIA kernel driver has no usable DRM\n\
+         # card, its Vulkan / EGL initialization is skipped (hundreds of milliseconds for nothing, plus about\n\
+         # 20 MB of memory that stays resident); set to \"all\" to load every driver.\n\
+         vulkan_icd = \"auto\"\n\
+         \n\
+         # The settings below fall back to their defaults when omitted; all of them can be changed in Settings:\n\
+         # attachments_dir: where pasted images are saved (relative to the document's directory); defaults to the first entry of attachments\n\
+         # theme / default_mode: \"light\" or \"dark\" / \"preview\" or \"edit\"\n\
+         # zoom: default zoom, 0.7-2.0\n\
+         # fence_autoclose / caret_blink: close code fences automatically, blink the caret; both default to true\n\
+         # math_display: show formulas as \"typeset\" (typeset) or \"linear\" (linear text)\n\
+         # language: UI language, \"system\" (default, follows the system) / \"zh-CN\" / \"en\"\n\
+         # keybindings: only shortcuts changed on the \"Keyboard shortcuts\" page of Settings are written here, e.g. keybindings.toggle_theme = \"ctrl-y\"\n"
     )
 }
 
@@ -322,5 +351,14 @@ mod tests {
         assert_eq!(resolve_with_attachments("x.png", None, &attachments), None);
 
         std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    #[test]
+    fn default_config_is_valid_toml_in_both_languages() {
+        for text in [default_config_toml_zh(), default_config_toml_en()] {
+            let config: Config = toml::from_str(&text).unwrap_or_else(|err| panic!("默认配置文件要是合法的 TOML：{err}\n{text}"));
+            assert_eq!(config.attachments, vec![DEFAULT_ATTACHMENTS]);
+            assert_eq!(config.language, None);
+        }
     }
 }

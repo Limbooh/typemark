@@ -9,6 +9,7 @@ use gpui::{px, ClipboardEntry, ClipboardItem, Context, ExternalPaths, Image, Ima
 use gpui_component::WindowExt as _;
 use gpui_component::notification::Notification;
 use typemark::attachments;
+use typemark::tr;
 
 use crate::{Paste, Viewer};
 
@@ -93,7 +94,7 @@ impl Viewer {
             // 复制的是别的文件:路径当文字粘贴
             self.paste_text(text, window, cx);
         } else if !item.entries().is_empty() {
-            self.notify("剪贴板里的内容粘贴不了：只支持文字，以及 png / jpg / gif / webp / bmp / svg 图片", window, cx);
+            self.notify(tr!("剪贴板里的内容粘贴不了：只支持文字，以及 png / jpg / gif / webp / bmp / svg 图片"), window, cx);
         }
     }
 
@@ -125,7 +126,7 @@ impl Viewer {
         let images = pending_images(&[ClipboardEntry::ExternalPaths(paths.clone())]);
         if images.is_empty() {
             if !files.is_empty() {
-                self.notify("只能打开 Markdown 文件，或插入 png / jpg / gif / webp / bmp / svg 图片", window, cx);
+                self.notify(tr!("只能打开 Markdown 文件，或插入 png / jpg / gif / webp / bmp / svg 图片"), window, cx);
             }
             return;
         }
@@ -153,7 +154,7 @@ impl Viewer {
     pub(super) fn resume_pending_images(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(images) = self.pending_images.take() else { return };
         if self.save_error.is_some() {
-            self.notify("文档没有保存成功，图片没有插入：保存成功后再粘贴", window, cx);
+            self.notify(tr!("文档没有保存成功，图片没有插入：保存成功后再粘贴"), window, cx);
             return;
         }
         self.write_attachments(images, true, window, cx);
@@ -162,7 +163,7 @@ impl Viewer {
     /// 另存为被取消：等着的图片不要了，告诉用户为什么没插进去。
     pub(super) fn drop_pending_images(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.pending_images.take().is_some() {
-            self.notify("图片没有插入：图片要存到文档旁边的附件目录，而文档还没有保存。保存后再粘贴", window, cx);
+            self.notify(tr!("图片没有插入：图片要存到文档旁边的附件目录，而文档还没有保存。保存后再粘贴"), window, cx);
         }
     }
 
@@ -170,7 +171,7 @@ impl Viewer {
     /// 链接插完顺手再存一次，文档不会一存完又变成"未保存"。
     fn write_attachments(&mut self, images: Vec<PendingImage>, save_after: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(root) = attachments::attachments_root(self.base_dir.as_deref(), self.config.attachments_dir()) else {
-            self.notify("文档还没有保存成功，图片没有地方存：先保存文档", window, cx);
+            self.notify(tr!("文档还没有保存成功，图片没有地方存：先保存文档"), window, cx);
             return;
         };
         let dir = self.config.attachments_dir().to_string();
@@ -208,7 +209,7 @@ impl Viewer {
     ) {
         // 写盘期间换了文档:链接是按原来那个文档的目录算的，不能再插进现在的文档
         if self.file_path != doc {
-            self.notify("文档已经切换，图片没有插入", window, cx);
+            self.notify(tr!("文档已经切换，图片没有插入"), window, cx);
             return;
         }
         let (mut markdown, mut failure) = (Vec::new(), None);
@@ -216,7 +217,7 @@ impl Viewer {
             match result {
                 Ok(path) => {
                     let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().to_string());
-                    markdown.push(attachments::markdown_image("图片", &attachments::link_path(dir, &name)));
+                    markdown.push(attachments::markdown_image(tr!("图片"), &attachments::link_path(dir, &name)));
                 }
                 Err(err) => failure = Some(err),
             }
@@ -228,7 +229,7 @@ impl Viewer {
             self.write_to(&path, cx);
         }
         if let Some(err) = failure {
-            self.notify(format!("图片没有存进附件目录：{err}"), window, cx);
+            self.notify(tr!("图片没有存进附件目录：{}", err), window, cx);
         }
     }
 

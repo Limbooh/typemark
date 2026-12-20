@@ -15,6 +15,7 @@ use typst_layout::PagedDocument;
 
 use super::{MathSite, Options, tdoc};
 use crate::math::{DocWorld, MATH_FONT};
+use crate::tr;
 
 /// 正文字体的候选，按优先级：应用当前的字体排第一，然后是各平台常见的中文 / 西文字体。
 const BODY_FAMILIES: &[&str] = &[
@@ -77,7 +78,7 @@ pub(crate) fn render(source: &str, opts: &Options) -> Result<Vec<u8>, String> {
         };
         return typst_pdf::pdf(pages, &typst_pdf::PdfOptions::default()).map_err(|diagnostics| first_message(&diagnostics));
     }
-    Err("排版失败".into())
+    Err(tr!("排版失败").into())
 }
 
 fn first_message(diagnostics: &[SourceDiagnostic]) -> String {
@@ -85,7 +86,7 @@ fn first_message(diagnostics: &[SourceDiagnostic]) -> String {
         .iter()
         .map(|diagnostic| diagnostic.message.to_string())
         .find(|message| !message.is_empty())
-        .unwrap_or_else(|| "排版失败".into())
+        .unwrap_or_else(|| tr!("排版失败").into())
 }
 
 /// 报错的是哪些公式：报错位置落在哪条公式的区间里。错误也可能出在公式内部（mitex 的宏展开里），

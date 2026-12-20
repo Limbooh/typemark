@@ -14,6 +14,7 @@ use super::{
     resolve_image,
 };
 use crate::highlight::Kind;
+use crate::tr;
 use crate::zip;
 
 /// A4 纸，四边 2.5 cm。
@@ -328,7 +329,7 @@ impl<'a> Builder<'a> {
                         if !self.in_note && crate::mermaid::is_mermaid_lang(&lang) {
                             if let Ok(picture) = mermaid_png(&code) {
                                 let media = self.add(picture);
-                                self.push(Piece::Image { media, alt: "Mermaid 图".into(), title: String::new() });
+                                self.push(Piece::Image { media, alt: tr!("Mermaid 图").into(), title: String::new() });
                                 self.flush();
                                 return;
                             }
@@ -658,7 +659,7 @@ impl<'a> Builder<'a> {
                 Some(media) => {
                     self.push(Piece::Image { media, alt: alt.to_string(), title: title.to_string() });
                 }
-                None => self.colored(&format!("读不出图片：{label}"), "CF222E"),
+                None => self.colored(&tr!("读不出图片：{}", label), "CF222E"),
             },
             Image::Remote(url) => {
                 let link = self.link(&url);
@@ -666,7 +667,7 @@ impl<'a> Builder<'a> {
                 self.text(&label);
                 self.links.pop();
             }
-            Image::Missing => self.colored(&format!("找不到图片：{label}"), "CF222E"),
+            Image::Missing => self.colored(&tr!("找不到图片：{}", label), "CF222E"),
         }
     }
 

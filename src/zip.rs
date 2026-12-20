@@ -3,6 +3,8 @@
 
 use std::collections::HashMap;
 
+use crate::tr;
+
 #[derive(Default)]
 pub struct Writer {
     entries: Vec<Entry>,
@@ -115,37 +117,37 @@ pub fn read(bytes: &[u8]) -> Result<HashMap<String, Vec<u8>>, String> {
     let end = (start..=tail)
         .rev()
         .find(|&at| bytes.get(at..at + 4) == Some(&SIGNATURE[..]))
-        .ok_or("不是 ZIP 文件（找不到中央目录）")?;
-    let bad = || "ZIP 的中央目录损坏".to_string();
+        .ok_or(tr!("不是 ZIP 文件（找不到中央目录）"))?;
+    let bad = || tr!("ZIP 的中央目录损坏").to_string();
     let (count, mut at) = (u16_at(bytes, end + 10).ok_or_else(bad)? as usize, u32_at(bytes, end + 16).ok_or_else(bad)? as usize);
     let mut files = HashMap::new();
     for _ in 0..count {
         const CENTRAL: [u8; 4] = [0x50, 0x4B, 0x01, 0x02];
         if bytes.get(at..at + 4) != Some(&CENTRAL[..]) {
-            return Err("ZIP 的中央目录损坏".into());
+            return Err(tr!("ZIP 的中央目录损坏").into());
         }
         let flags = u16_at(bytes, at + 8).ok_or_else(bad)?;
         if flags & 1 != 0 {
-            return Err("ZIP 条目加了密，读不了".into());
+            return Err(tr!("ZIP 条目加了密，读不了").into());
         }
         let (method, packed) = (u16_at(bytes, at + 10).ok_or_else(bad)?, u32_at(bytes, at + 20).ok_or_else(bad)? as usize);
         let (name_len, extra_len, comment_len) = (u16_at(bytes, at + 28).ok_or_else(bad)? as usize, u16_at(bytes, at + 30).ok_or_else(bad)? as usize, u16_at(bytes, at + 32).ok_or_else(bad)? as usize);
         let local = u32_at(bytes, at + 42).ok_or_else(bad)? as usize;
-        let name = String::from_utf8_lossy(bytes.get(at + 46..at + 46 + name_len).ok_or("ZIP 的中央目录损坏")?)
+        let name = String::from_utf8_lossy(bytes.get(at + 46..at + 46 + name_len).ok_or(tr!("ZIP 的中央目录损坏"))?)
             .replace('\\', "/");
         at += 46 + name_len + extra_len + comment_len;
         const LOCAL: [u8; 4] = [0x50, 0x4B, 0x03, 0x04];
         if bytes.get(local..local + 4) != Some(&LOCAL[..]) {
-            return Err("ZIP 的文件头损坏".into());
+            return Err(tr!("ZIP 的文件头损坏").into());
         }
         let (local_name, local_extra) = (u16_at(bytes, local + 26).ok_or_else(bad)? as usize, u16_at(bytes, local + 28).ok_or_else(bad)? as usize);
         let from = local + 30 + local_name + local_extra;
-        let data = bytes.get(from..from + packed).ok_or("ZIP 的条目数据不完整")?;
+        let data = bytes.get(from..from + packed).ok_or(tr!("ZIP 的条目数据不完整"))?;
         let content = match method {
             0 => data.to_vec(),
             8 => miniz_oxide::inflate::decompress_to_vec_with_limit(data, 512 * 1024 * 1024)
-                .map_err(|err| format!("ZIP 条目解压失败：{err}"))?,
-            _ => return Err(format!("ZIP 条目用了不支持的压缩方式（{method}）")),
+                .map_err(|err| tr!("ZIP 条目解压失败：{}", err))?,
+            _ => return Err(tr!("ZIP 条目用了不支持的压缩方式（{}）", method)),
         };
         files.insert(name, content);
     }

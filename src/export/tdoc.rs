@@ -11,6 +11,7 @@ use pulldown_cmark::{Alignment, CodeBlockKind, Event, Tag, TagEnd};
 use super::{Events, Image, InlineTag, Options, Picture, Style, attribute, heading_anchors, load_image, local_file_url, mermaid_png, resolve_image};
 use crate::highlight::Kind;
 use crate::math::typst_string;
+use crate::tr;
 
 /// 一份生成好的 Typst 文档。
 pub(crate) struct Document {
@@ -444,14 +445,14 @@ impl<'a> Builder<'a> {
             Image::Local(file) => self.place(&file),
             Image::Remote(url) => {
                 let label = if alt.is_empty() { url.clone() } else { alt.to_string() };
-                let _ = write!(self.out, "#link({})[#text(fill: luma(110))[图片：#{}]]", typst_string(&url), typst_string(&label));
+                let _ = write!(self.out, "#link({})[#text(fill: luma(110))[{}]]", typst_string(&url), tr!("图片：#{}", typst_string(&label)));
                 return;
             }
             Image::Missing => None,
         };
         let Some(path) = path else {
             let label = if alt.is_empty() { dest_url.to_string() } else { alt.to_string() };
-            let _ = write!(self.out, "#text(fill: rgb(\"#CF222E\"))[找不到图片：#{}]", typst_string(&label));
+            let _ = write!(self.out, "#text(fill: rgb(\"#CF222E\"))[{}]", tr!("找不到图片：#{}", typst_string(&label)));
             return;
         };
         let size = self.sizes.get(&path).copied().unwrap_or_default();

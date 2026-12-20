@@ -5,6 +5,8 @@
 
 use gpui::{hsla, px, rgb as gpui_rgb, Hsla, Pixels, SharedString};
 
+use crate::tr;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ThemeName {
     Light,
@@ -21,8 +23,8 @@ impl ThemeName {
 
     pub fn label(self) -> &'static str {
         match self {
-            ThemeName::Light => "浅色",
-            ThemeName::Dark => "深色",
+            ThemeName::Light => tr!("浅色"),
+            ThemeName::Dark => tr!("深色"),
         }
     }
 }

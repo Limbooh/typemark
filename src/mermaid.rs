@@ -7,6 +7,7 @@ use std::sync::Arc;
 use gpui::RenderImage;
 
 use crate::config::home_dir;
+use crate::tr;
 
 /// mermaid 代码块的渲染状态(按内容哈希缓存于视图)。
 #[derive(Clone, Debug)]
@@ -64,7 +65,7 @@ pub fn cache_dir() -> PathBuf {
 /// 流程:mermaid-rs-renderer 出 SVG → usvg 解析 → resvg 光栅化(不超 max,最多 2x 清晰度)
 /// → BGRA 像素交给 gpui。文字由 resvg 的字体栈排版(CJK 走系统字体)。
 pub fn render_to_bitmap(source: &str, max_w: f32, max_h: f32) -> Result<Arc<RenderImage>, String> {
-    let svg = mermaid_rs_renderer::render(source).map_err(|e| format!("mermaid 渲染失败:{e}"))?;
+    let svg = mermaid_rs_renderer::render(source).map_err(|e| tr!("mermaid 渲染失败:{}", e))?;
     rasterize(&svg, max_w, max_h, Some(std::sync::Arc::new(system_fontdb())))
 }
 
@@ -86,22 +87,22 @@ fn rasterize(
         opts.fontdb = fontdb;
         opts.font_family = "Noto Sans CJK SC".into();
     }
-    let tree = usvg::Tree::from_str(svg, &opts).map_err(|e| format!("SVG 解析失败:{e}"))?;
+    let tree = usvg::Tree::from_str(svg, &opts).map_err(|e| tr!("SVG 解析失败:{}", e))?;
     let size = tree.size();
     let (w, h) = (size.width(), size.height());
     if !(w > 0.0 && h > 0.0) {
-        return Err("SVG 尺寸无效".to_string());
+        return Err(tr!("SVG 尺寸无效").to_string());
     }
     let scale = (max_w / w).min(max_h / h).clamp(0.1, 2.0);
     let (pw, ph) = ((w * scale).ceil() as u32, (h * scale).ceil() as u32);
-    let mut pixmap = resvg::tiny_skia::Pixmap::new(pw, ph).ok_or("位图创建失败")?;
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(pw, ph).ok_or(tr!("位图创建失败"))?;
     let transform = usvg::Transform::from_scale(scale, scale);
     resvg::render(&tree, transform, &mut pixmap.as_mut());
     let data = pixmap.data_mut();
     for pixel in data.chunks_exact_mut(4) {
         pixel.swap(0, 2);
     }
-    let rgba = image::RgbaImage::from_raw(pw, ph, data.to_vec()).ok_or("位图尺寸不匹配")?;
+    let rgba = image::RgbaImage::from_raw(pw, ph, data.to_vec()).ok_or(tr!("位图尺寸不匹配"))?;
     let image = gpui::RenderImage::new([image::Frame::new(rgba)]);
     Ok(Arc::new(image))
 }

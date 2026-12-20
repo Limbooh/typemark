@@ -14,6 +14,7 @@ use gpui::RenderImage;
 use crate::config::resolve_with_attachments;
 use crate::markdown::Block;
 use crate::metrics::{Metrics, COLUMN_W, IMAGE_SLOT_H, IMAGE_SLOT_W, SVG_H, SVG_W};
+use crate::tr;
 
 /// 位图缓存上限（解码后的像素字节）。超出后淘汰最久没显示的图片。
 pub const IMAGE_CACHE_BUDGET: usize = 24 * 1024 * 1024;
@@ -287,17 +288,17 @@ impl ImageKey {
 /// 解码一张本地图片并等比缩小到不超过 `max`（不放大），输出 gpui 可直接上传的 BGRA 位图。
 /// 动图只取第一帧。失败时返回给读者看的原因。
 pub fn decode_scaled(path: &Path, max: (u32, u32)) -> Result<Arc<RenderImage>, String> {
-    let mut reader = image::ImageReader::open(path).map_err(|_| READ_ERROR.to_string())?;
-    reader = reader.with_guessed_format().map_err(|_| READ_ERROR.to_string())?;
+    let mut reader = image::ImageReader::open(path).map_err(|_| tr!(READ_ERROR).to_string())?;
+    reader = reader.with_guessed_format().map_err(|_| tr!(READ_ERROR).to_string())?;
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(1 << 15);
     limits.max_image_height = Some(1 << 15);
     limits.max_alloc = Some(DECODE_LIMIT);
     reader.limits(limits);
     let decoded = reader.decode().map_err(|e| match e {
-        image::ImageError::Limits(_) => "图片过大",
-        image::ImageError::IoError(_) => READ_ERROR,
-        _ => "无法解码",
+        image::ImageError::Limits(_) => tr!("图片过大"),
+        image::ImageError::IoError(_) => tr!(READ_ERROR),
+        _ => tr!("无法解码"),
     })?;
     let (w, h) = (decoded.width() as f32, decoded.height() as f32);
     let decoded = if w > max.0 as f32 || h > max.1 as f32 {

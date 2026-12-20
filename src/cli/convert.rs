@@ -5,6 +5,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
+use crate::tr;
 use crate::{config::Config, export, importers};
 
 use super::{human_size, output_ready};
@@ -81,7 +82,7 @@ pub struct Converted {
 
 impl Converted {
     pub fn message(&self) -> String {
-        format!("{} → {}：{}（{}）", self.input, self.format, self.output, human_size(self.bytes))
+        tr!("{} → {}：{}（{}）", self.input, self.format, self.output, human_size(self.bytes))
     }
 }
 
@@ -100,12 +101,12 @@ fn convert(request: &Request, config: &Config, inline: bool) -> Result<Converted
     let from_stdin = request.input == Path::new("-");
     let (bytes, base_dir, title) = if from_stdin {
         let mut bytes = Vec::new();
-        std::io::stdin().read_to_end(&mut bytes).map_err(|err| format!("读标准输入失败：{err}"))?;
+        std::io::stdin().read_to_end(&mut bytes).map_err(|err| tr!("读标准输入失败：{}", err))?;
         (bytes, None, "stdin".to_string())
     } else {
         let path = request.input;
-        let bytes = std::fs::read(path).map_err(|err| format!("读取 {} 失败：{err}", path.display()))?;
-        let title = path.file_stem().and_then(|stem| stem.to_str()).ok_or_else(|| format!("文件名不是合法的 UTF-8：{}", path.display()))?;
+        let bytes = std::fs::read(path).map_err(|err| tr!("读取 {} 失败：{}", path.display(), err))?;
+        let title = path.file_stem().and_then(|stem| stem.to_str()).ok_or_else(|| tr!("文件名不是合法的 UTF-8：{}", path.display()))?;
         let base = path.parent().filter(|parent| !parent.as_os_str().is_empty()).map(Path::to_path_buf);
         (bytes, base, title.to_string())
     };
@@ -115,26 +116,26 @@ fn convert(request: &Request, config: &Config, inline: bool) -> Result<Converted
         None if from_stdin => Some(Kind::Markdown),
         None => Kind::from_path(request.input),
     }
-    .ok_or_else(|| format!("认不出 {} 的格式：只支持 .md .html .docx .pdf", request.input.display()))?;
+    .ok_or_else(|| tr!("认不出 {} 的格式：只支持 .md .html .docx .pdf", request.input.display()))?;
     // inline（MCP）模式下标准输出属于协议，再怎样都不往里写
     let to_stdout = !inline && request.output == Some(Path::new("-"));
     let text_back = inline && request.output == Some(Path::new("-"));
     let to = match request.to.or_else(|| request.output.filter(|_| !to_stdout && !text_back).and_then(|path| Kind::from_path(path))) {
         Some(to) => to,
-        None if from == Kind::Markdown => return Err("Markdown 可以转成 pdf、html 或 docx，用 --to 指定要哪种".into()),
+        None if from == Kind::Markdown => return Err(tr!("Markdown 可以转成 pdf、html 或 docx，用 --to 指定要哪种").into()),
         None => Kind::Markdown,
     };
     if from == to {
-        return Err(format!("输入已经是 {} 了", to.label()));
+        return Err(tr!("输入已经是 {} 了", to.label()));
     }
     if from != Kind::Markdown && to != Kind::Markdown {
-        return Err(format!("{} 只能转成 Markdown（先用它转成 Markdown，再转别的格式）", from.label()));
+        return Err(tr!("{} 只能转成 Markdown（先用它转成 Markdown，再转别的格式）", from.label()));
     }
     if (to_stdout || text_back) && matches!(to, Kind::Docx | Kind::Pdf) {
-        return Err(format!("{} 是二进制文件，只能用 -o 写进文件", to.label()));
+        return Err(tr!("{} 是二进制文件，只能用 -o 写进文件", to.label()));
     }
     if from_stdin && request.output.is_none() {
-        return Err("从标准输入读入时要给出 -o（文件，或者 - 表示标准输出）".into());
+        return Err(tr!("从标准输入读入时要给出 -o（文件，或者 - 表示标准输出）").into());
     }
     let output = match request.output {
         _ if to_stdout || text_back => PathBuf::from("-"),
@@ -148,7 +149,7 @@ fn convert(request: &Request, config: &Config, inline: bool) -> Result<Converted
     let input = if from_stdin { "-".to_string() } else { request.input.display().to_string() };
     let (data, warnings) = match (from, to) {
         (Kind::Markdown, _) => {
-            let source = String::from_utf8(bytes).map_err(|_| format!("{input} 不是 UTF-8 编码，先转成 UTF-8 再试"))?;
+            let source = String::from_utf8(bytes).map_err(|_| tr!("{} 不是 UTF-8 编码，先转成 UTF-8 再试", input))?;
             let mut attachments = config.attachment_search_dirs();
             for dir in &request.attachments {
                 if !attachments.contains(dir) {
@@ -189,13 +190,13 @@ fn convert(request: &Request, config: &Config, inline: bool) -> Result<Converted
         let end = if text_back { text.len() } else { char_boundary(&text, PREVIEW_CHARS) };
         let mut head = text[..end].to_string();
         if end < text.len() {
-            head.push_str(&format!("\n\n…（只显示开头，全文在 {}）", output.display()));
+            head.push_str(&tr!("\n\n…（只显示开头，全文在 {}）", output.display()));
         }
         head
     });
     if to_stdout {
         let mut stdout = std::io::stdout();
-        stdout.write_all(&data).map_err(|err| format!("写标准输出失败：{err}"))?;
+        stdout.write_all(&data).map_err(|err| tr!("写标准输出失败：{}", err))?;
         stdout.flush().ok();
     } else if !text_back {
         write(&output, &data)?;
@@ -221,7 +222,7 @@ fn char_boundary(text: &str, count: usize) -> usize {
 /// 写出文件，上级目录不存在就建出来。
 pub fn write(path: &Path, data: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent).map_err(|err| format!("建不出目录 {}：{err}", parent.display()))?;
+        std::fs::create_dir_all(parent).map_err(|err| tr!("建不出目录 {}：{}", parent.display(), err))?;
     }
-    std::fs::write(path, data).map_err(|err| format!("写不进 {}：{err}", path.display()))
+    std::fs::write(path, data).map_err(|err| tr!("写不进 {}：{}", path.display(), err))
 }

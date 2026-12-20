@@ -9,6 +9,7 @@ use roxmltree::Node;
 
 use super::omml;
 use super::{Document, Options, finish, store_image};
+use crate::tr;
 
 const W: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
 const M: &str = omml::NS;
@@ -25,24 +26,24 @@ const BLOCK_WRAPPERS: &[&str] = &["sdt", "sdtContent", "customXml", "ins", "move
 const INLINE_WRAPPERS: &[&str] = &["sdt", "sdtContent", "customXml", "ins", "moveTo", "smartTag", "dir", "bdo"];
 
 pub(crate) fn import(bytes: &[u8], opts: &Options) -> Result<Document, String> {
-    let parts = crate::zip::read(bytes).map_err(|err| format!("不是有效的 Word 文档：{err}"))?;
+    let parts = crate::zip::read(bytes).map_err(|err| tr!("不是有效的 Word 文档：{}", err))?;
     let text = |name: &str| parts.get(name).map(|data| String::from_utf8_lossy(data).into_owned());
     let document_xml = text("word/document.xml")
-        .ok_or("这个文件不是 Word 文档：里面没有正文（word/document.xml），可能是旧的 .doc 或者别的格式")?;
+        .ok_or(tr!("这个文件不是 Word 文档：里面没有正文（word/document.xml），可能是旧的 .doc 或者别的格式"))?;
     let styles_xml = text("word/styles.xml");
     let numbering_xml = text("word/numbering.xml");
     let footnotes_xml = text("word/footnotes.xml");
     let rels_xml = text("word/_rels/document.xml.rels");
     let note_rels_xml = text("word/_rels/footnotes.xml.rels");
     let document =
-        roxmltree::Document::parse(&document_xml).map_err(|err| format!("Word 文档的正文不是规范的 XML：{err}"))?;
-    let body = child(document.root_element(), W, "body").ok_or("Word 文档里没有正文")?;
+        roxmltree::Document::parse(&document_xml).map_err(|err| tr!("Word 文档的正文不是规范的 XML：{}", err))?;
+    let body = child(document.root_element(), W, "body").ok_or(tr!("Word 文档里没有正文"))?;
     let mut reader = Reader {
         opts,
         parts: &parts,
-        rels: relationships(parse(rels_xml.as_deref(), "关系表")?.as_ref()),
-        styles: parse(styles_xml.as_deref(), "样式表")?.as_ref().map(styles_table).unwrap_or_default(),
-        numbering: Numbering::parse(parse(numbering_xml.as_deref(), "编号定义")?.as_ref()),
+        rels: relationships(parse(rels_xml.as_deref(), tr!("Word 文档的关系表"))?.as_ref()),
+        styles: parse(styles_xml.as_deref(), tr!("Word 文档的样式表"))?.as_ref().map(styles_table).unwrap_or_default(),
+        numbering: Numbering::parse(parse(numbering_xml.as_deref(), tr!("Word 文档的编号定义"))?.as_ref()),
         footnotes: HashMap::new(),
         images: HashMap::new(),
         bookmarks: HashMap::new(),
@@ -61,14 +62,14 @@ pub(crate) fn import(bytes: &[u8], opts: &Options) -> Result<Document, String> {
         unread_images: 0,
     };
     reader.bookmarks = reader.heading_bookmarks(body);
-    let note_rels = relationships(parse(note_rels_xml.as_deref(), "脚注的关系表")?.as_ref());
-    reader.read_footnotes(parse(footnotes_xml.as_deref(), "脚注")?.as_ref(), note_rels);
+    let note_rels = relationships(parse(note_rels_xml.as_deref(), tr!("Word 文档的脚注的关系表"))?.as_ref());
+    reader.read_footnotes(parse(footnotes_xml.as_deref(), tr!("Word 文档的脚注"))?.as_ref(), note_rels);
     reader.blocks(body);
     reader.finish()
 }
 
 fn parse<'a>(xml: Option<&'a str>, what: &str) -> Result<Option<roxmltree::Document<'a>>, String> {
-    xml.map(|xml| roxmltree::Document::parse(xml).map_err(|err| format!("Word 文档的{what}不是规范的 XML：{err}")))
+    xml.map(|xml| roxmltree::Document::parse(xml).map_err(|err| tr!("{}不是规范的 XML：{}", what, err)))
         .transpose()
 }
 
@@ -239,16 +240,16 @@ impl<'a> Reader<'a> {
         self.flush_code();
         self.flush_footnotes();
         if self.unsaved_images > 0 {
-            self.warnings.push(format!("有 {} 张图片没地方存放（没有打开文档，或者附件目录写不进去），正文里就没有这些图片", self.unsaved_images));
+            self.warnings.push(tr!("有 {} 张图片没地方存放（没有打开文档，或者附件目录写不进去），正文里就没有这些图片", self.unsaved_images));
         }
         if self.unread_images > 0 {
-            self.warnings.push(format!("有 {} 张图片没带过来：链接的外部图片，或者 EMF/WMF、TIFF 这类显示不了的格式", self.unread_images));
+            self.warnings.push(tr!("有 {} 张图片没带过来：链接的外部图片，或者 EMF/WMF、TIFF 这类显示不了的格式", self.unread_images));
         }
         let markdown = self.out.trim_end().to_string();
         if markdown.trim().is_empty() && !self.warnings.is_empty() {
-            return Err(self.warnings.join("；"));
+            return Err(self.warnings.join(tr!("；")));
         }
-        finish(markdown, self.warnings, " Word 文档")
+        finish(markdown, self.warnings, tr!("Word 文档"))
     }
 
     /// 一个样式的名字，加上它沿着"基于"往上的一串名字。

@@ -8,6 +8,7 @@ use htmd::node::Node;
 use url::Url;
 
 use super::{Options, html};
+use crate::tr;
 
 pub struct Page {
     pub markdown: String,
@@ -16,10 +17,10 @@ pub struct Page {
 
 /// `text` 是已经解码成 UTF-8 的网页原文，`base` 是跟完重定向之后的页面地址。
 pub fn convert(text: &str, base: &str, opts: &Options) -> Result<Page, String> {
-    let mut page = Url::parse(base).map_err(|err| format!("页面地址不对：{err}"))?;
+    let mut page = Url::parse(base).map_err(|err| tr!("页面地址不对：{}", err))?;
     let text = absolutize(text, page.clone());
     drop_tracking(&mut page);
-    let tree = html::converter(true).html_to_tree(&text).map_err(|err| format!("HTML 解析失败：{err}"))?;
+    let tree = html::converter(true).html_to_tree(&text).map_err(|err| tr!("HTML 解析失败：{}", err))?;
     let meta = metadata(&tree.root());
     let document = html::import_text(&text, opts, true)?;
     // htmd 把文字里的换行、制表符写成数字实体（链接文字里常见）：在行内它们就是空白

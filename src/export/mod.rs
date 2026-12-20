@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 
 use crate::image::ImageKind;
+use crate::tr;
 
 pub(crate) use tdoc::MathSite;
 
@@ -78,18 +79,18 @@ pub(crate) struct Picture {
 
 /// 读出一张本地图片。PNG / JPEG / GIF 原样嵌入，其它位图格式转成 PNG，SVG 光栅化。
 pub(crate) fn load_image(path: &Path) -> Result<Picture, String> {
-    let read = |err: std::io::Error| format!("读取 {} 失败：{err}", path.display());
+    let read = |err: std::io::Error| tr!("读取 {} 失败：{}", path.display(), err);
     if crate::image::is_svg(path) {
         let svg = std::fs::read_to_string(path).map_err(read)?;
         return rasterize_svg(&svg, 1600.0);
     }
     let bytes = std::fs::read(path).map_err(read)?;
-    let format = image::guess_format(&bytes).map_err(|_| format!("{} 不是能识别的图片", path.display()))?;
+    let format = image::guess_format(&bytes).map_err(|_| tr!("{} 不是能识别的图片", path.display()))?;
     let keep = |extension: &'static str| -> Result<Picture, String> {
         let reader = image::ImageReader::new(std::io::Cursor::new(&bytes))
             .with_guessed_format()
-            .map_err(|err| format!("{} 解码失败：{err}", path.display()))?;
-        let (width, height) = reader.into_dimensions().map_err(|err| format!("{} 解码失败：{err}", path.display()))?;
+            .map_err(|err| tr!("{} 解码失败：{}", path.display(), err))?;
+        let (width, height) = reader.into_dimensions().map_err(|err| tr!("{} 解码失败：{}", path.display(), err))?;
         Ok(Picture { bytes: bytes.clone(), width, height, extension })
     };
     match format {
@@ -97,7 +98,7 @@ pub(crate) fn load_image(path: &Path) -> Result<Picture, String> {
         image::ImageFormat::Jpeg => keep("jpg"),
         image::ImageFormat::Gif => keep("gif"),
         _ => {
-            let image = image::load_from_memory(&bytes).map_err(|err| format!("{} 解码失败：{err}", path.display()))?;
+            let image = image::load_from_memory(&bytes).map_err(|err| tr!("{} 解码失败：{}", path.display(), err))?;
             let (width, height) = (image.width(), image.height());
             Ok(Picture { bytes: encode_png(&image.to_rgba8())?, width, height, extension: "png" })
         }
@@ -109,23 +110,23 @@ pub(crate) fn mermaid_png(source: &str) -> Result<Picture, String> {
     let bitmap = crate::mermaid::render_to_bitmap(source, 1600.0, 6000.0)?;
     let size = bitmap.size(0);
     let (width, height) = (size.width.0.max(0) as u32, size.height.0.max(0) as u32);
-    let data = bitmap.as_bytes(0).ok_or("mermaid 图没有像素数据")?;
-    let rgba = image::RgbaImage::from_raw(width, height, data.to_vec()).ok_or("mermaid 图尺寸与像素数不符")?;
+    let data = bitmap.as_bytes(0).ok_or(tr!("mermaid 图没有像素数据"))?;
+    let rgba = image::RgbaImage::from_raw(width, height, data.to_vec()).ok_or(tr!("mermaid 图尺寸与像素数不符"))?;
     Ok(Picture { bytes: encode_png(&rgba)?, width, height, extension: "png" })
 }
 
 fn rasterize_svg(svg: &str, max_width: f32) -> Result<Picture, String> {
     let mut options = usvg::Options::default();
     options.fontdb = std::sync::Arc::new(crate::mermaid::system_fontdb());
-    let tree = usvg::Tree::from_str(svg, &options).map_err(|err| format!("SVG 解析失败：{err}"))?;
+    let tree = usvg::Tree::from_str(svg, &options).map_err(|err| tr!("SVG 解析失败：{}", err))?;
     let size = tree.size();
     let (w, h) = (size.width(), size.height());
     if !(w > 0.0 && h > 0.0) {
-        return Err("SVG 没有有效尺寸".into());
+        return Err(tr!("SVG 没有有效尺寸").into());
     }
     let scale = (max_width / w).clamp(0.05, 2.0);
     let (pw, ph) = ((w * scale).ceil() as u32, (h * scale).ceil() as u32);
-    let mut pixmap = resvg::tiny_skia::Pixmap::new(pw, ph).ok_or("位图创建失败")?;
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(pw, ph).ok_or(tr!("位图创建失败"))?;
     resvg::render(&tree, usvg::Transform::from_scale(scale, scale), &mut pixmap.as_mut());
     // tiny-skia 给的是预乘 alpha 的像素，存成 PNG 要还原成直通的 alpha
     let mut pixels = pixmap.take();
@@ -135,14 +136,14 @@ fn rasterize_svg(svg: &str, max_width: f32) -> Result<Picture, String> {
             *channel = if alpha == 0 { 0 } else { ((u32::from(*channel) * 255 + alpha / 2) / alpha).min(255) as u8 };
         }
     }
-    let rgba = image::RgbaImage::from_raw(pw, ph, pixels).ok_or("位图尺寸与像素数不符")?;
+    let rgba = image::RgbaImage::from_raw(pw, ph, pixels).ok_or(tr!("位图尺寸与像素数不符"))?;
     Ok(Picture { bytes: encode_png(&rgba)?, width: pw, height: ph, extension: "png" })
 }
 
 fn encode_png(rgba: &image::RgbaImage) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     rgba.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
-        .map_err(|err| format!("PNG 编码失败：{err}"))?;
+        .map_err(|err| tr!("PNG 编码失败：{}", err))?;
     Ok(out)
 }
 

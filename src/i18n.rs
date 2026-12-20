@@ -64,7 +64,12 @@ pub fn set(locale: Locale) {
 
 /// 启动时调用一次（图形界面和命令行都是）：按配置文件定语言，没写就跟随系统。
 pub fn init() {
-    set(resolve(config::load().language.as_deref()));
+    let locale = match cfg!(test) {
+        // 库自己的单元测试断言的是中文，不去看机器上的配置和环境变量
+        true => Locale::ZhCn,
+        false => resolve(config::load().language.as_deref()),
+    };
+    set(locale);
 }
 
 pub fn resolve(setting: Option<&str>) -> Locale {
@@ -213,46 +218,46 @@ mod tests {
         assert_eq!(tr!("没有参数"), "没有参数");
     }
 
-    /// 源码里一处 `tr!(`：括号里是字符串字面量，或者一个存着中文的常量名。
-    struct Call<'a> {
-        literal: Option<&'a str>,
-        name: Option<&'a str>,
-    }
-
     fn leak(text: String) -> &'static str {
         Box::leak(text.into_boxed_str())
     }
 
-    fn has_chinese(text: &str) -> bool {
-        text.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))
-    }
-
-    /// 从 `text[at..]` 读一个字符串字面量（`"…"`，或者 `r"…"`、`r#"…"#`），返回整个字面量和它后面一个字符的偏移。
+    /// 从 `text[at..]` 读一个字符串字面量：`"…"`（认 `\` 转义，可以跨行），或者 `r"…"`、`r#"…"#`。
+    /// 返回整个字面量和它后面一个字符的偏移。
     fn string_literal(text: &str, at: usize) -> Option<(&str, usize)> {
         let rest = text.get(at..)?;
-        let (skip, close) = if rest.starts_with('"') {
-            (1, "\"".to_string())
-        } else if rest.starts_with('r') {
-            let hashes = rest[1..].chars().take_while(|c| *c == '#').count();
-            if !rest[1 + hashes..].starts_with('"') {
+        if let Some(after_r) = rest.strip_prefix('r') {
+            let hashes = after_r.chars().take_while(|c| *c == '#').count();
+            let close = format!("\"{}", "#".repeat(hashes));
+            if !after_r[hashes..].starts_with('"') {
                 return None;
             }
-            (hashes + 2, format!("\"{}", "#".repeat(hashes)))
-        } else {
+            // `end` 是收尾引号在 `rest` 里的位置
+            let end = after_r[hashes + 1..].find(&close)? + hashes + 2;
+            return Some((&rest[..end + close.len()], end + close.len()));
+        }
+        if !rest.starts_with('"') {
             return None;
-        };
-        let end = rest[skip..].find(&close)? + skip;
-        Some((&rest[..end + close.len()], end + close.len()))
+        }
+        let mut chars = rest.char_indices().skip(1);
+        while let Some((at, c)) = chars.next() {
+            match c {
+                '\\' => {
+                    chars.next();
+                }
+                '"' => return Some((&rest[..at + 1], at + 1)),
+                _ => {}
+            }
+        }
+        None
     }
 
     /// 字面量的值：处理转义；行尾的反斜杠连着下一行开头的空白一起吞掉。
     fn unescape(literal: &str) -> String {
-        if literal.len() < 2 {
-            return literal.to_string();
-        }
-        if literal.starts_with('r') {
-            let hashes = literal.chars().take_while(|c| *c == '#').count();
-            return literal[1 + hashes..literal.len() - 1 - hashes].to_string();
+        if let Some(after_r) = literal.strip_prefix('r') {
+            let hashes = after_r.chars().take_while(|c| *c == '#').count();
+            if !literal.ends_with(&format!("\"{}", "#".repeat(hashes))) { eprintln!("ODD {literal:?}"); return literal.to_string(); }
+            return literal[hashes + 2..literal.len() - 1 - hashes].to_string();
         }
         let mut out = String::new();
         let mut chars = literal[1..literal.len() - 1].chars().peekable();
@@ -276,30 +281,13 @@ mod tests {
                     }
                 }
                 Some('\n') => {
-                    for _ in chars.by_ref().take_while(|c| c.is_whitespace()) {}
+                    while chars.next_if(|c| c.is_whitespace()).is_some() {}
                 }
                 Some(other) => out.push(other),
                 None => {}
             }
         }
         out
-    }
-
-    /// 找出一行里所有 `tr!(` 的第一个参数。
-    fn calls_on_line(line: &'static str, out: &mut Vec<Call<'static>>) {
-        let mut offset = 0;
-        while let Some(at) = line[offset..].find("tr!(") {
-            let tail = &line[offset + at + 4..];
-            let arg_at = tail.len() - tail.trim_start().len();
-            if let Some((literal, _)) = string_literal(tail, arg_at) {
-                out.push(Call { literal: Some(literal), name: None });
-            } else {
-                let width = tail[arg_at..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').map(char::len_utf8).sum::<usize>();
-                let name = &tail[arg_at..arg_at + width];
-                out.push(Call { literal: None, name: (!name.is_empty()).then_some(name) });
-            }
-            offset += at + 4;
-        }
     }
 
     /// 占位符是不是只有 `{}` 和 `{n}`。
@@ -319,22 +307,113 @@ mod tests {
         true
     }
 
-    /// 一个文件里 `const` / `static` 存着的字符串。
-    fn string_constants(text: &'static str) -> HashMap<&'static str, &'static str> {
-        let mut constants = HashMap::new();
-        for line in text.lines() {
-            let head = line.trim_start();
-            let Some(after) = head.strip_prefix("const ").or_else(|| head.strip_prefix("static ")) else { continue };
-            let Some((name, value)) = after.split_once('=') else { continue };
-            let name = name.split(':').next().unwrap_or("").trim();
-            let value_at = value.len() - value.trim_start().len();
-            let Some((literal, _)) = string_literal(value, value_at) else { continue };
-            let text = unescape(literal);
-            if !name.is_empty() && has_chinese(&text) && plain_slots(&text) {
-                constants.insert(leak(name.to_string()), leak(text));
+    /// 把注释换成空格（换行保留，长度可以变）：字符串里的 `//` 不算注释，多行的字符串字面量也认得。
+    fn strip_comments(text: &str) -> String {
+        let mut out = String::with_capacity(text.len());
+        let mut chars = text.chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                '"' => {
+                    out.push(c);
+                    while let Some(&next) = chars.peek() {
+                        chars.next();
+                        out.push(next);
+                        if next == '\\' {
+                            if let Some(&escaped) = chars.peek() {
+                                chars.next();
+                                out.push(escaped);
+                            }
+                        } else if next == '"' {
+                            break;
+                        }
+                    }
+                }
+                'r' if raw_string_ahead(&chars) => {
+                    out.push('r');
+                    let hashes = (&mut chars).take_while(|c| *c == '#').count();
+                    out.extend(std::iter::repeat_n('#', hashes));
+                    let close = format!("\"{}", "#".repeat(hashes));
+                    let mut tail = String::new();
+                    for c in chars.by_ref() {
+                        out.push(c);
+                        tail.push(c);
+                        if tail.chars().count() > close.chars().count() {
+                            tail.remove(0);
+                        }
+                        if tail == close {
+                            break;
+                        }
+                    }
+                }
+                '/' if chars.peek() == Some(&'/') => {
+                    while let Some(&next) = chars.peek() {
+                        if next == '\n' {
+                            break;
+                        }
+                        chars.next();
+                        out.push(' ');
+                    }
+                }
+                _ => out.push(c),
             }
         }
+        out
+    }
+
+    /// `r` 后面是不是紧跟着原始字符串的开头（若干个 `#` 加一个引号）；只看，不消费。
+    fn raw_string_ahead(chars: &std::iter::Peekable<std::str::Chars<'_>>) -> bool {
+        let mut look = chars.clone();
+        look.by_ref().take_while(|c| *c == '#').count();
+        look.next() == Some('"')
+    }
+
+    /// 一个文件里 `const` / `static` 存着的字符串（字面量可以跨行）。
+    fn string_constants(text: &str) -> HashMap<&'static str, &'static str> {
+        let mut constants = HashMap::new();
+        let mut offset = 0;
+        loop {
+            let rest = &text[offset..];
+            let next = [rest.find("const "), rest.find("static ")].into_iter().flatten().min();
+            let Some(relative) = next else { break };
+            let at = offset + relative;
+            let after = &text[at + "const ".len()..];
+            let name: usize = after.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').map(char::len_utf8).sum();
+            let tail = after[name..].trim_start();
+            if name > 0 && tail.starts_with(':') && let Some((_, value)) = tail.split_once('=') {
+                let at_value = value.len() - value.trim_start().len();
+                if let Some((literal, _)) = string_literal(value, at_value) {
+                    let text = unescape(literal);
+                    if !text.is_ascii() && plain_slots(&text) {
+                        constants.insert(leak(after[..name].to_string()), leak(text));
+                    }
+                }
+            }
+            offset = at + "const ".len();
+        }
         constants
+    }
+
+    /// 所有 `tr!(` 的第一个参数：字符串字面量的值，或者常量名（交给调用方去查）。
+    fn tr_sources(text: &str, constants: &HashMap<&'static str, &'static str>, out: &mut Vec<(String, bool)>) {
+        let mut offset = 0;
+        while let Some(at) = text[offset..].find("tr!(") {
+            let start = offset + at + 4;
+            let tail = text[start..].trim_start();
+            let at_arg = text[start..].len() - tail.len();
+            let (source, known) = match string_literal(&text[start..], at_arg) {
+                Some((literal, _)) => (unescape(literal), true),
+                None => {
+                    let name: String = tail.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+                    // 是常量就跟着查它的值；`tr!(x.label)`、局部变量这类运行时才算得出来的表达式查不了，跳过
+                    match constants.get(name.as_str()) {
+                        Some(value) => (value.to_string(), true),
+                        None => (String::new(), true),
+                    }
+                }
+            };
+            out.push((source, known));
+            offset = start;
+        }
     }
 
     fn source_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
@@ -359,22 +438,17 @@ mod tests {
         files.sort();
         let mut missing = Vec::new();
         let mut bad_slots = Vec::new();
+        let mut checked = 0;
         for file in &files {
-            let text = leak(std::fs::read_to_string(file).unwrap());
+            let text = leak(strip_comments(&std::fs::read_to_string(file).unwrap()));
             let constants = string_constants(text);
-            let mut calls = Vec::new();
-            for line in text.lines().filter(|line| !line.trim_start().starts_with("//")) {
-                calls_on_line(leak(line.to_string()), &mut calls);
-            }
-            for call in calls {
-                let source = match (call.literal, call.name) {
-                    (Some(literal), _) => unescape(literal),
-                    (None, Some(name)) => constants.get(name).map(|value| value.to_string()).unwrap_or_default(),
-                    _ => String::new(),
-                };
-                if !has_chinese(&source) {
+            let mut sources = Vec::new();
+            tr_sources(text, &constants, &mut sources);
+            for (source, _) in sources {
+                if source.is_ascii() {
                     continue;
                 }
+                checked += 1;
                 let shown = format!("{}：{source:?}", file.display());
                 if !plain_slots(&source) {
                     bad_slots.push(format!("{shown} 的占位符只能用 {{}} 和 {{0}}"));
@@ -384,7 +458,8 @@ mod tests {
                 }
             }
         }
-        assert!(bad_slots.is_empty(), "占位符写法不对：\n{}", bad_slots.join("\n"));
+        assert!(checked > 300, "扫描应该找到几百处 tr!，现在只有 {checked} 处");
+        assert!(bad_slots.is_empty(), "写法不对：\n{}", bad_slots.join("\n"));
         assert!(missing.is_empty(), "这些中文还没有英文译文：\n{}", missing.join("\n"));
     }
 
@@ -392,7 +467,7 @@ mod tests {
     fn english_table_has_no_conflicts_and_is_english() {
         let mut seen = HashMap::new();
         for &(zh, english) in en::ALL.iter() {
-            assert!(zh.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)), "键应该是中文原文：{zh:?}");
+            assert!(!zh.is_ascii(), "键应该是中文原文（至少带着全角标点）：{zh:?}");
             assert!(!english.trim().is_empty(), "{zh:?} 的译文是空的");
             assert!(!english.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)), "{zh:?} 的译文里还有汉字：{english:?}");
             if let Some(before) = seen.insert(zh, english) {

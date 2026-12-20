@@ -121,7 +121,7 @@ fn assign<'a>(
                 *index += 1;
                 next.clone()
             }
-            None => return Err(tr!("--{} 后面要跟一个值（{}）", spec.name, spec.value.unwrap_or_default()).into()),
+            None => return Err(tr!("--{} 后面要跟一个值（{}）", spec.name, tr!(spec.value.unwrap_or_default())).into()),
         },
     };
     *valued = Some((spec, value));
@@ -137,7 +137,7 @@ pub fn usage(about: &str, usage: &str, specs: &[Spec], examples: &[&str]) -> Str
         out.push_str("  ");
         out.push_str(&label);
         out.push_str(&" ".repeat(width - display_width(&label) + 2));
-        out.push_str(spec.help);
+        out.push_str(tr!(spec.help));
         out.push('\n');
     }
     if !examples.is_empty() {
@@ -177,7 +177,7 @@ fn option_label(spec: &Spec) -> String {
     label.push_str("--");
     label.push_str(spec.name);
     if let Some(value) = spec.value {
-        label.push_str(&format!(" <{value}>"));
+        label.push_str(&format!(" <{}>", tr!(value)));
     }
     label
 }

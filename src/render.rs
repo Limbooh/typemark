@@ -36,6 +36,7 @@ use crate::mermaid::{self, MermaidState};
 use crate::metrics::{heading_spec, Metrics, COLUMN_W, LINE_H};
 use crate::table::{self, CellPos};
 use crate::theme::Theme;
+use crate::tr;
 
 /// mermaid 块的槽位内容:渲染完成按 SVG 实际比例放进槽位。
 fn render_mermaid_block(text: &str, theme: &Theme, opts: &RenderOptions) -> AnyElement {
@@ -65,7 +66,7 @@ fn render_mermaid_block(text: &str, theme: &Theme, opts: &RenderOptions) -> AnyE
             .justify_center()
             .text_size(px(m.em(0.8125)))
             .text_color(theme.muted)
-            .child(text_el(SharedString::from("Mermaid 渲染中…"), font(theme.body_font.clone()), theme.muted, theme))
+            .child(text_el(SharedString::from(tr!("Mermaid 渲染中…")), font(theme.body_font.clone()), theme.muted, theme))
             .into_any_element(),
         MermaidState::Failed(reason) => {
             let reason = reason.clone();
@@ -80,7 +81,7 @@ fn render_mermaid_block(text: &str, theme: &Theme, opts: &RenderOptions) -> AnyE
             .text_color(theme.muted)
             .child(text_el(SharedString::from(reason), font(theme.mono_font.clone()), theme.muted, theme))
             .child(text_el(
-                SharedString::from("提示:安装 mermaid-cli(npm i -g @mermaid-js/mermaid-cli)后自动可用"),
+                SharedString::from(tr!("提示:安装 mermaid-cli(npm i -g @mermaid-js/mermaid-cli)后自动可用")),
                 font(theme.body_font.clone()),
                 theme.muted,
                 theme,
@@ -509,7 +510,7 @@ fn flatten_inner(
             }
             Inline::Image { alt, .. } => {
                 // 图片占位：一段式（不走斜体切分，避免分段），单击可整体选中
-                let text = format!("[图片:{}]", alt);
+                let text = tr!("[图片:{}]", alt);
                 let start = out.text.len();
                 let seg_style = SegStyle {
                     color: Some(theme.image_fg),
@@ -1969,8 +1970,8 @@ fn render_image(url: &str, alt: &str, theme: &Theme, opts: &RenderOptions) -> An
     match &kind {
         ImageKind::Remote | ImageKind::Missing => image_placeholder(
             &match kind {
-                ImageKind::Remote => format!("{alt}（网络图片，未下载：{url}）"),
-                _ => format!("{alt}（未找到：{url}）"),
+                ImageKind::Remote => tr!("{}（网络图片，未下载：{}）", alt, url),
+                _ => tr!("{}（未找到：{}）", alt, url),
             },
             theme,
             opts,
@@ -2019,7 +2020,7 @@ fn render_image(url: &str, alt: &str, theme: &Theme, opts: &RenderOptions) -> An
                     ImageState::Failed(reason) => image_notice(
                         w,
                         h,
-                        format!("{alt}（图片无法显示：{reason}）"),
+                        tr!("{}（图片无法显示：{}）", alt, reason),
                         theme,
                         opts,
                     ),
@@ -2201,7 +2202,7 @@ fn render_math_block(ix: usize, inlines: &[Inline], theme: &Theme, ctx: &RenderC
                     .text_size(px(m.math_error_font()))
                     .line_height(px(m.math_error_line()))
                     .text_color(theme.math_error)
-                    .child(format!("公式排不出来：{reason}")),
+                    .child(tr!("公式排不出来：{}", reason)),
             )
             .into_any_element(),
         _ => render_paragraph(ix, inlines, theme, ctx, opts).into_any_element(),
@@ -2285,7 +2286,7 @@ fn render_footnote_section(
         .items_center()
         .gap(px(8.))
         .child(text_el(
-            "脚注",
+            tr!("脚注"),
             font(theme.mono_font.clone()),
             theme.muted,
             theme,

@@ -33,12 +33,12 @@ fn shortcut_page(viewer: &Viewer, cx: &Context<Viewer>) -> SettingPage {
     let entity = cx.entity();
     // 撞车表一帧算一次,逐行传下去
     let conflicts = keybind::conflicts(&viewer.config.keybindings);
-    SettingPage::new("快捷键")
+    SettingPage::new(tr!("快捷键"))
         .default_open(true)
-        .description("点右侧的按键，再按下新的组合键。Esc 取消，Backspace 清除这一条；和别的动作撞车的按键标成橙色。")
+        .description(tr!("点右侧的按键，再按下新的组合键。Esc 取消，Backspace 清除这一条；和别的动作撞车的按键标成橙色。"))
         .groups(keybind::groups().into_iter().map(|group| {
             SettingGroup::new()
-                .title(group)
+                .title(tr!(group))
                 .items(keybind::defs_in(group).map(|key| shortcut_item(&entity, key, viewer, &conflicts)))
         }))
 }
@@ -61,7 +61,7 @@ fn shortcut_item(
     let mut words = vec![key.label.to_string(), keys.clone(), keybind::text(id, &viewer.config.keybindings)];
     words.extend(keys.split(['-', ' ']).filter(|part| !part.is_empty()).map(str::to_string));
     let mut item = SettingItem::new(
-        key.label,
+        tr!(key.label),
         SettingField::render(move |_, _, cx| shortcut_chip(&chip_viewer, id, state.clone(), cx)).on_reset(
             move |cx: &App| dirty_viewer.read(cx).config.keybindings.contains_key(id),
             move |_window, cx| {
@@ -80,9 +80,9 @@ fn shortcut_item(
 /// 改过的按键下面那行说明:默认没绑按键的动作(导入、导出)不说"默认是"什么。
 fn default_hint(default_keys: &str) -> String {
     if default_keys.is_empty() {
-        "默认没有绑定按键".to_string()
+        tr!("默认没有绑定按键").to_string()
     } else {
-        format!("默认是 {default_keys}")
+        tr!("默认是 {}", default_keys)
     }
 }
 
@@ -91,7 +91,7 @@ fn shortcut_chip(viewer: &Entity<Viewer>, id: &'static str, state: keybind::Shor
     let theme = cx.theme();
     let (muted_bg, muted_fg, link, warning) = (theme.muted, theme.muted_foreground, theme.link, theme.warning);
     let text: SharedString = if state.recording {
-        "按下新的快捷键…".into()
+        tr!("按下新的快捷键…").into()
     } else if state.text.is_empty() {
         "–".into()
     } else {
@@ -140,7 +140,7 @@ fn shortcut_chip(viewer: &Entity<Viewer>, id: &'static str, state: keybind::Shor
                     .icon(IconName::Undo2)
                     .ghost()
                     .small()
-                    .tooltip("恢复默认")
+                    .tooltip(tr!("恢复默认"))
                     .on_click({
                         let viewer = viewer.clone();
                         move |_, _, cx| {
@@ -248,12 +248,12 @@ fn code_field(text: String, id: &'static str, entity: &Entity<Viewer>) -> Settin
 
 fn copy_button(id: &'static str, text: SharedString, viewer: Entity<Viewer>) -> Button {
     Button::new(SharedString::from(format!("copy-{id}")))
-        .label("复制")
+        .label(tr!("复制"))
         .ghost()
         .small()
         .on_click(move |_, window, cx| {
             let _ = viewer.update(cx, |viewer, cx| viewer.copy_text(text.to_string(), cx));
-            window.push_notification(Notification::success("已复制到剪贴板"), cx);
+            window.push_notification(Notification::success(tr!("已复制到剪贴板")), cx);
         })
 }
 
@@ -262,12 +262,12 @@ fn install_skill_field(assistant: &'static str) -> SettingField<SharedString> {
     SettingField::render(|_, _, _| {
         let assistant = typemark::cli::skill::Assistant::find(assistant);
         Button::new("skill-install-button")
-            .label("安装技能文件")
+            .label(tr!("安装技能文件"))
             .outline()
             .small()
             .on_click(move |_, window, cx| {
                 let note = match typemark::cli::skill::install(assistant, None) {
-                    Ok(path) => Notification::success(format!("技能文件已写入 {}，助手重启或重新加载技能后生效", path.display())),
+                    Ok(path) => Notification::success(tr!("技能文件已写入 {}，助手重启或重新加载技能后生效", path.display())),
                     Err(err) => Notification::warning(err),
                 };
                 window.push_notification(note, cx);
@@ -278,7 +278,7 @@ fn install_skill_field(assistant: &'static str) -> SettingField<SharedString> {
 
 /// "给哪个助手"的下拉:换掉之后,MCP 片段和技能文件的落点都跟着变。
 fn assistant_field(entity: &Entity<Viewer>) -> SettingField<SharedString> {
-    let choices = typemark::cli::skill::ASSISTANTS.iter().map(|assistant| (assistant.id.into(), assistant.name.into())).collect();
+    let choices = typemark::cli::skill::ASSISTANTS.iter().map(|assistant| (assistant.id.into(), tr!(assistant.name).into())).collect();
     SettingField::dropdown(
         choices,
         {
@@ -302,86 +302,86 @@ fn command_page(viewer: &Viewer, cx: &Context<Viewer>) -> SettingPage {
     let exe = typemark::cli::mcp::executable();
     let assistant = typemark::cli::skill::Assistant::find(viewer.cli_assistant).unwrap_or(&typemark::cli::skill::ASSISTANTS[0]);
     let for_arg = if assistant.id == "generic" { String::new() } else { format!(" --for {}", assistant.id) };
-    SettingPage::new("命令行与 AI")
+    SettingPage::new(tr!("命令行与 AI"))
         .default_open(true)
-        .description("typemark 能不开窗口地转换文档、把网页存成 Markdown。AI 助手通过 MCP 服务器或技能文件调用这些命令。")
+        .description(tr!("typemark 能不开窗口地转换文档、把网页存成 Markdown。AI 助手通过 MCP 服务器或技能文件调用这些命令。"))
         .group(
             SettingGroup::new().item(
-                SettingItem::new("助手", assistant_field(&entity))
+                SettingItem::new(tr!("助手"), assistant_field(&entity))
                     .id("assistant")
                     .keywords(["助手", "ai", "assistant", "agent", "claude", "codex", "cursor", "gemini", "opencode", "zcode", "mcp", "skill"])
-                    .description("下面 MCP 的登记写法和技能文件的落点按它来换；没列到的选“通用”，再照它自己的文档调整位置。"),
+                    .description(tr!("下面 MCP 的登记写法和技能文件的落点按它来换；没列到的选“通用”，再照它自己的文档调整位置。")),
             ),
         )
         .groups([
             SettingGroup::new()
-                .title("MCP 服务器")
+                .title(tr!("MCP 服务器"))
                 .item(
-                    SettingItem::new("启动命令", command_field(format!("{exe} mcp"), "mcp-command", &entity))
+                    SettingItem::new(tr!("启动命令"), command_field(format!("{exe} mcp"), "mcp-command", &entity))
                         .layout(Axis::Vertical)
                         .id("mcp-command")
                         .keywords(["mcp", "服务器", "server", "ai", "助手", "agent"])
-                        .description("在 AI 助手的 MCP 配置里填上这条命令，它就能让 typemark 转换文档、把网页存成 Markdown。"),
+                        .description(tr!("在 AI 助手的 MCP 配置里填上这条命令，它就能让 typemark 转换文档、把网页存成 Markdown。")),
                 )
                 .item(
-                    SettingItem::new("配置片段", code_field(assistant.mcp_snippet(), "mcp-config", &entity))
+                    SettingItem::new(tr!("配置片段"), code_field(assistant.mcp_snippet(), "mcp-config", &entity))
                         .layout(Axis::Vertical)
                         .id("mcp-config")
                         .keywords(["mcp", "json", "配置", "config", "ai", "助手", "agent"])
-                        .description(format!("{}。typemark 不会替你改助手的配置文件，也不会打开窗口。", assistant.mcp_where())),
+                        .description(tr!("{}。typemark 不会替你改助手的配置文件，也不会打开窗口。", assistant.mcp_where())),
                 )
                 .items(assistant.mcp_command().map(|command| {
-                    SettingItem::new("登记命令", command_field(command, "mcp-add", &entity))
+                    SettingItem::new(tr!("登记命令"), command_field(command, "mcp-add", &entity))
                         .layout(Axis::Vertical)
                         .id("mcp-add")
                         .keywords(["mcp", "登记", "add", "命令", "claude", "codex", "gemini", "opencode", "copilot", "droid", "kimi"])
-                        .description(format!("运行一次就登记好，不用手改配置文件。{}", assistant.note()))
+                        .description(tr!("运行一次就登记好，不用手改配置文件。{}", assistant.note()))
                 }))
                 .item(info_row(
-                    "提供的工具",
-                    "convert_document（文档互转）、url_to_markdown（网页存成 Markdown）、typemark_info（版本、支持的格式、各家助手的登记预设）".into(),
+                    tr!("提供的工具"),
+                    tr!("convert_document（文档互转）、url_to_markdown（网页存成 Markdown）、typemark_info（版本、支持的格式、各家助手的登记预设）").into(),
                 )),
             SettingGroup::new()
-                .title("技能文件")
+                .title(tr!("技能文件"))
                 .item(
-                    SettingItem::new("安装", install_skill_field(assistant.id))
+                    SettingItem::new(tr!("安装"), install_skill_field(assistant.id))
                         .layout(Axis::Vertical)
                         .id("skill-install")
                         .keywords(["skill", "技能", "ai", "助手", "agent", "install"])
-                        .description(format!("把 SKILL.md 写进 {}，助手就知道什么时候、怎么调用 typemark。", assistant.skill_file().display())),
+                        .description(tr!("把 SKILL.md 写进 {}，助手就知道什么时候、怎么调用 typemark。", assistant.skill_file().display())),
                 )
                 .item(
-                    SettingItem::new("手动安装", command_field(format!("{exe} skill install{for_arg}"), "skill-command", &entity))
+                    SettingItem::new(tr!("手动安装"), command_field(format!("{exe} skill install{for_arg}"), "skill-command", &entity))
                         .layout(Axis::Vertical)
                         .id("skill-command")
                         .keywords(["skill", "技能", "install", "命令"])
-                        .description("同一个动作的命令行写法；--dir 可以指到别的目录。"),
+                        .description(tr!("同一个动作的命令行写法；--dir 可以指到别的目录。")),
                 ),
             SettingGroup::new()
-                .title("命令行")
+                .title(tr!("命令行"))
                 .item(
-                    SettingItem::new("导出", command_field(format!("{exe} export 笔记.md"), "cli-export", &entity))
+                    SettingItem::new(tr!("导出"), command_field(tr!("{} export 笔记.md", exe), "cli-export", &entity))
                         .layout(Axis::Vertical)
                         .id("cli-export")
                         .keywords(["命令行", "cli", "export", "convert", "转换", "pdf", "导出", "html", "docx", "terminal"])
-                        .description("Markdown 转 PDF（不给 --to 就是 PDF，也可以 --to html / --to docx）。输出默认写在输入文件旁边。"),
+                        .description(tr!("Markdown 转 PDF（不给 --to 就是 PDF，也可以 --to html / --to docx）。输出默认写在输入文件旁边。")),
                 )
                 .item(
-                    SettingItem::new("导入", command_field(format!("{exe} import 报告.docx"), "cli-import", &entity))
+                    SettingItem::new(tr!("导入"), command_field(tr!("{} import 报告.docx", exe), "cli-import", &entity))
                         .layout(Axis::Vertical)
                         .id("cli-import")
                         .keywords(["命令行", "cli", "import", "convert", "转换", "导入", "word", "pdf", "html", "terminal"])
-                        .description("HTML、Word、PDF 转成 Markdown。两个方向都能转的写法是 convert。"),
+                        .description(tr!("HTML、Word、PDF 转成 Markdown。两个方向都能转的写法是 convert。")),
                 )
                 .item(
-                    SettingItem::new("网页存成 Markdown", command_field(format!("{exe} clip <网址> -o 页面.md"), "cli-url", &entity))
+                    SettingItem::new(tr!("网页存成 Markdown"), command_field(tr!("{} clip <网址> -o 页面.md", exe), "cli-url", &entity))
                         .layout(Axis::Vertical)
                         .id("cli-url")
                         .keywords(["命令行", "cli", "url", "clip", "网页", "剪藏", "web", "html", "terminal"])
-                        .description("只留正文，相对链接补成绝对地址，标题和来源写进文档开头的属性区。clip 是 url 的别名。"),
+                        .description(tr!("只留正文，相对链接补成绝对地址，标题和来源写进文档开头的属性区。clip 是 url 的别名。")),
                 )
                 .item(
-                    SettingItem::new("全部用法", command_field(format!("{exe} --help"), "cli-help", &entity))
+                    SettingItem::new(tr!("全部用法"), command_field(format!("{exe} --help"), "cli-help", &entity))
                         .layout(Axis::Vertical)
                         .id("cli-help")
                         .keywords(["命令行", "cli", "帮助", "help", "terminal"]),
@@ -398,13 +398,9 @@ impl Viewer {
         let keys = &self.config.keybindings;
         let shown = |ids: &[&str]| {
             let text = keybind::first_text(ids, keys);
-            if text.is_empty() { "未绑定".to_string() } else { text }
+            if text.is_empty() { tr!("未绑定").to_string() } else { text }
         };
-        let zoom_description = format!(
-            "新打开的文档按这个缩放显示。当前窗口用 {} / {} 临时调整，不改这一项。",
-            shown(&["zoom_out"]),
-            shown(&["zoom_in", "zoom_in_plus"])
-        );
+        let zoom_description = tr!("新打开的文档按这个缩放显示。当前窗口用 {} / {} 临时调整，不改这一项。", shown(&["zoom_out"]), shown(&["zoom_in", "zoom_in_plus"]));
 
         let language_field = SettingField::dropdown(
             vec![
@@ -425,7 +421,7 @@ impl Viewer {
         );
 
         let theme_field = SettingField::dropdown(
-            vec![("light".into(), "浅色".into()), ("dark".into(), "深色".into())],
+            vec![("light".into(), tr!("浅色").into()), ("dark".into(), tr!("深色").into())],
             {
                 let v = viewer.clone();
                 move |cx: &App| if v.read(cx).theme.name == ThemeName::Dark { "dark".into() } else { "light".into() }
@@ -453,7 +449,7 @@ impl Viewer {
         });
 
         let mode_field = SettingField::dropdown(
-            vec![("preview".into(), "预览模式".into()), ("edit".into(), "编辑模式".into())],
+            vec![("preview".into(), tr!("预览模式").into()), ("edit".into(), tr!("编辑模式").into())],
             {
                 let v = viewer.clone();
                 move |cx: &App| {
@@ -495,7 +491,7 @@ impl Viewer {
         );
 
         let math_field = SettingField::dropdown(
-            vec![("typeset".into(), "排版效果".into()), ("linear".into(), "线性文本".into())],
+            vec![("typeset".into(), tr!("排版效果").into()), ("linear".into(), tr!("线性文本").into())],
             {
                 let v = viewer.clone();
                 move |cx: &App| if v.read(cx).config.math_linear() { "linear".into() } else { "typeset".into() }
@@ -522,70 +518,70 @@ impl Viewer {
         );
 
         vec![
-            SettingPage::new("外观").default_open(true).groups([
-                SettingGroup::new().title("通用").item(
-                    SettingItem::new("语言", language_field)
+            SettingPage::new(tr!("外观")).default_open(true).groups([
+                SettingGroup::new().title(tr!("通用")).item(
+                    SettingItem::new(tr!("语言"), language_field)
                         .id("language")
                         .keywords(["语言", "language", "english", "中文", "简体中文", "locale", "i18n"])
-                        .description("切换后立即生效，并记住这次的选择。"),
+                        .description(tr!("切换后立即生效，并记住这次的选择。")),
                 ),
-                SettingGroup::new().title("配色").item(
-                    SettingItem::new("主题", theme_field)
+                SettingGroup::new().title(tr!("配色")).item(
+                    SettingItem::new(tr!("主题"), theme_field)
                         .id("theme")
                         .keywords(["浅色", "深色", "light", "dark", "theme"])
-                        .description("切换后立即生效，并记住这次的选择。"),
+                        .description(tr!("切换后立即生效，并记住这次的选择。")),
                 ),
-                SettingGroup::new().title("字号").item(
-                    SettingItem::new("默认缩放", zoom_field)
+                SettingGroup::new().title(tr!("字号")).item(
+                    SettingItem::new(tr!("默认缩放"), zoom_field)
                         .id("zoom")
                         .keywords(["字号", "缩放", "zoom", "字体"])
                         .description(zoom_description),
                 ),
             ]),
-            SettingPage::new("编辑器").default_open(true).group(
+            SettingPage::new(tr!("编辑器")).default_open(true).group(
                 SettingGroup::new()
                     .item(
-                        SettingItem::new("打开文档时", mode_field)
+                        SettingItem::new(tr!("打开文档时"), mode_field)
                             .id("default-mode")
                             .keywords(["模式", "预览", "编辑", "mode"])
-                            .description("只影响之后打开的文档；当前窗口用顶栏的开关切换。"),
+                            .description(tr!("只影响之后打开的文档；当前窗口用顶栏的开关切换。")),
                     )
                     .item(
-                        SettingItem::new("围栏自动补全", fence_field)
+                        SettingItem::new(tr!("围栏自动补全"), fence_field)
                             .id("fence-autoclose")
                             .keywords(["代码块", "围栏", "fence", "code block"])
-                            .description("输入三个反引号后自动补上闭合围栏。"),
+                            .description(tr!("输入三个反引号后自动补上闭合围栏。")),
                     )
                     .item(
-                        SettingItem::new("光标闪烁", blink_field)
+                        SettingItem::new(tr!("光标闪烁"), blink_field)
                             .id("caret-blink")
                             .keywords(["光标", "闪烁", "caret", "cursor"])
-                            .description("编辑模式下光标按节拍闪烁。"),
+                            .description(tr!("编辑模式下光标按节拍闪烁。")),
                     ),
             ),
-            SettingPage::new("文档").default_open(true).group(
+            SettingPage::new(tr!("文档")).default_open(true).group(
                 SettingGroup::new().item(
-                    SettingItem::new("默认附件目录", attachments_field)
+                    SettingItem::new(tr!("默认附件目录"), attachments_field)
                         .id("attachments-dir")
                         .keywords(["图片", "附件", "粘贴", "image", "attachment"])
-                        .description("粘贴、拖进来的图片存到这里（相对当前文档目录，也可以写绝对路径）。留空则用配置文件里 attachments 的第一项。"),
+                        .description(tr!("粘贴、拖进来的图片存到这里（相对当前文档目录，也可以写绝对路径）。留空则用配置文件里 attachments 的第一项。")),
                 )
                 .item(
-                    SettingItem::new("公式显示", math_field)
+                    SettingItem::new(tr!("公式显示"), math_field)
                         .id("math-display")
                         .keywords(["公式", "数学", "排版", "math", "latex", "formula"])
-                        .description("排版效果：公式按数学排版显示。线性文本：公式显示成一行可读的文字，例如 (a+b)/2、∑_(i=1)^n i。"),
+                        .description(tr!("排版效果：公式按数学排版显示。线性文本：公式显示成一行可读的文字，例如 (a+b)/2、∑_(i=1)^n i。")),
                 ),
             ),
             shortcut_page(self, cx),
             command_page(self, cx),
-            SettingPage::new("关于").default_open(true).group(
+            SettingPage::new(tr!("关于")).default_open(true).group(
                 SettingGroup::new()
                     .title("Typemark")
-                    .item(info_row("版本", env!("CARGO_PKG_VERSION").to_string()))
+                    .item(info_row(tr!("版本"), env!("CARGO_PKG_VERSION").to_string()))
                     .item(
                         SettingItem::new(
-                            "项目主页",
+                            tr!("项目主页"),
                             SettingField::render(|_, _, cx: &mut App| {
                                 div().text_color(cx.theme().link).child(Link::new("typemark-home").href(HOME_URL).child(HOME_URL))
                             }),
@@ -593,7 +589,7 @@ impl Viewer {
                         .id("home")
                         .keywords(["主页", "网站", "gitee", "github", "home"]),
                     )
-                    .item(info_row("配置文件", config::config_path().display().to_string())),
+                    .item(info_row(tr!("配置文件"), config::config_path().display().to_string())),
             ),
         ]
     }
@@ -602,7 +598,7 @@ impl Viewer {
     pub(super) fn settings_overlay(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let t = &self.theme;
         let close_hint = keybind::text("clear_selection", &self.config.keybindings);
-        let close_hint = (!close_hint.is_empty()).then(|| format!("{close_hint} 关闭"));
+        let close_hint = (!close_hint.is_empty()).then(|| tr!("{} 关闭", close_hint));
         let Some(state) = self.settings_state.clone() else { return div().into_any_element() };
         let settings = Settings::new("typemark-settings").state(&state).pages(self.settings_pages(cx));
         div()
@@ -647,7 +643,7 @@ impl Viewer {
                                 div()
                                     .text_size(px(14.))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .child("设置"),
+                                    .child(tr!("设置")),
                             )
                             .child(div().flex_1())
                             .children(close_hint.map(|hint| div().text_size(px(12.)).text_color(t.muted).child(hint)))
@@ -665,7 +661,7 @@ impl Viewer {
                                     .on_click(cx.listener(|viewer, _event: &gpui::ClickEvent, window, cx| {
                                         viewer.close_settings(window, cx)
                                     }))
-                                    .child("关闭"),
+                                    .child(tr!("关闭")),
                             ),
                     )
                     .child(div().flex_1().min_h_0().child(settings)),

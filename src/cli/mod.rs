@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use crate::config;
+use crate::tr;
 
 use args::{Spec, parse, usage};
 
@@ -25,7 +26,7 @@ pub fn dispatch(args: &[String]) -> Option<i32> {
     match first.as_str() {
         "-h" | "--help" | "help" => {
             attach_console();
-            say(MAIN_HELP);
+            say(tr!(MAIN_HELP));
             Some(0)
         }
         "-V" | "--version" => {
@@ -57,7 +58,7 @@ pub fn dispatch(args: &[String]) -> Option<i32> {
             for arg in args {
                 if arg.starts_with('-') && arg.len() > 1 && arg != "--dark" && arg != "--selfcheck" {
                     attach_console();
-                    warn(&format!("typemark：不认识的参数 {arg}。--help 看用法"));
+                    warn(&tr!("typemark：不认识的参数 {}。--help 看用法", arg));
                     return Some(2);
                 }
             }
@@ -101,17 +102,17 @@ fn fail(text: &str) -> i32 {
 
 /// 参数写错了：说清原因，指去帮助，退出码 2。
 fn usage_error(command: &str, reason: &str) -> i32 {
-    warn(&format!("typemark {command}：{reason}\n用 typemark {command} --help 看用法。"));
+    warn(&tr!("typemark {}：{}\n用 typemark {} --help 看用法。", command, reason, command));
     2
 }
 
 /// 输出文件的位置可以用：不是目录，不存在，或者明确允许覆盖。
 pub(crate) fn output_ready(path: &Path, force: bool) -> Result<(), String> {
     if path.is_dir() {
-        return Err(format!("{} 是一个目录，输出要写到文件里", path.display()));
+        return Err(tr!("{} 是一个目录，输出要写到文件里", path.display()));
     }
     if !force && path.exists() {
-        return Err(format!("{} 已经存在，加 --force 覆盖，或者用 -o 指定别的文件", path.display()));
+        return Err(tr!("{} 已经存在，加 --force 覆盖，或者用 -o 指定别的文件", path.display()));
     }
     Ok(())
 }
@@ -237,24 +238,24 @@ convert 的简写：输入是 .pdf、.html 或 .docx，输出是 Markdown。
 fn convert_help(form: Form) -> String {
     let (about, usage_line, examples): (&str, &str, &[&str]) = match form {
         Form::Convert => (
-            CONVERT_ABOUT,
-            "typemark convert <输入>… [选项]",
+            tr!(CONVERT_ABOUT),
+            tr!("typemark convert <输入>… [选项]"),
             &[
-                "typemark convert 笔记.md --to pdf",
+                tr!("typemark convert 笔记.md --to pdf"),
                 "typemark convert a.md b.md --to html",
-                "typemark convert 报告.docx -o 报告.md",
+                tr!("typemark convert 报告.docx -o 报告.md"),
                 "cat a.md | typemark convert - --to html -o -",
             ],
         ),
         Form::Export => (
-            EXPORT_ABOUT,
-            "typemark export <文件.md>… [选项]",
-            &["typemark export 笔记.md", "typemark export a.md b.md --to html", "typemark export 说明.md -o /tmp/说明.pdf", "cat a.md | typemark export - -o -"],
+            tr!(EXPORT_ABOUT),
+            tr!("typemark export <文件.md>… [选项]"),
+            &[tr!("typemark export 笔记.md"), "typemark export a.md b.md --to html", tr!("typemark export 说明.md -o /tmp/说明.pdf"), "cat a.md | typemark export - -o -"],
         ),
         Form::Import => (
-            IMPORT_ABOUT,
-            "typemark import <文件>… [选项]",
-            &["typemark import 报告.docx", "typemark import 网页.html 另一页.html", "typemark import 论文.pdf -o 论文.md", "cat page.html | typemark import - --from html -o -"],
+            tr!(IMPORT_ABOUT),
+            tr!("typemark import <文件>… [选项]"),
+            &[tr!("typemark import 报告.docx"), tr!("typemark import 网页.html 另一页.html"), tr!("typemark import 论文.pdf -o 论文.md"), "cat page.html | typemark import - --from html -o -"],
         ),
     };
     usage(about, usage_line, form.options(), examples)
@@ -275,24 +276,24 @@ fn convert_command(rest: &[String], form: Form) -> i32 {
         return usage_error(
             command,
             match form {
-                Form::Export => "没给 Markdown 文件",
-                Form::Import => "没给要转成 Markdown 的文件",
-                Form::Convert => "没给输入文件",
+                Form::Export => tr!("没给 Markdown 文件"),
+                Form::Import => tr!("没给要转成 Markdown 的文件"),
+                Form::Convert => tr!("没给输入文件"),
             },
         );
     }
     let output = parsed.value("output").map(Path::new);
     if output.is_some() && inputs.len() > 1 {
-        return usage_error(command, "给了 -o 时只能有一个输入文件");
+        return usage_error(command, tr!("给了 -o 时只能有一个输入文件"));
     }
     if inputs.len() > 1 && inputs.iter().any(|input| input == "-") {
-        return usage_error(command, "标准输入（\"-\"）只能单独作为输入");
+        return usage_error(command, tr!(r#"标准输入（"-"）只能单独作为输入"#));
     }
-    let kinds = form.kinds();
+    let kinds = tr!(form.kinds());
     let kind = |flag: &str| {
         match parsed.value(flag) {
             None => Ok(None),
-            Some(text) => convert::Kind::from_name(text).filter(|kind| form == Form::Convert || *kind != convert::Kind::Markdown).map(Some).ok_or_else(|| usage_error(command, &format!("--{flag} 只能是 {kinds}"))),
+            Some(text) => convert::Kind::from_name(text).filter(|kind| form == Form::Convert || *kind != convert::Kind::Markdown).map(Some).ok_or_else(|| usage_error(command, &tr!("--{} 只能是 {}", flag, kinds))),
         }
     };
     let (to, from) = match (kind("to"), kind("from")) {
@@ -304,13 +305,13 @@ fn convert_command(rest: &[String], form: Form) -> i32 {
     let to = match form {
         Form::Convert => {
             if to.is_none() && output.is_none() && inputs.iter().all(|input| kind_of(input) == Some(convert::Kind::Markdown)) {
-                return usage_error(command, "Markdown 要用 --to 指定转成什么（pdf、html 或 docx）");
+                return usage_error(command, tr!("Markdown 要用 --to 指定转成什么（pdf、html 或 docx）"));
             }
             to
         }
         Form::Export => {
             if inputs.iter().any(|input| kind_of(input) != Some(convert::Kind::Markdown)) {
-                return usage_error(command, "export 只从 Markdown 导出；别的格式先用 import 转成 Markdown");
+                return usage_error(command, tr!("export 只从 Markdown 导出；别的格式先用 import 转成 Markdown"));
             }
             Some(to.unwrap_or_else(|| match output {
                 // 标准输出只能出文字，按 html
@@ -321,10 +322,10 @@ fn convert_command(rest: &[String], form: Form) -> i32 {
         }
         Form::Import => {
             if inputs.iter().any(|input| input == "-") && from.is_none() {
-                return usage_error(command, "从标准输入读入时要写 --from（html、docx 或 pdf）");
+                return usage_error(command, tr!("从标准输入读入时要写 --from（html、docx 或 pdf）"));
             }
             if inputs.iter().any(|input| matches!(kind_of(input), None | Some(convert::Kind::Markdown))) {
-                return usage_error(command, "import 是把 PDF / HTML / Word 转成 Markdown；输入要是 .pdf、.html 或 .docx 文件");
+                return usage_error(command, tr!("import 是把 PDF / HTML / Word 转成 Markdown；输入要是 .pdf、.html 或 .docx 文件"));
             }
             Some(convert::Kind::Markdown)
         }
@@ -356,14 +357,14 @@ fn convert_command(rest: &[String], form: Form) -> i32 {
                 } else {
                     say(&message);
                 }
-                warnings.iter().for_each(|warning| warn(&format!("注意：{warning}")));
+                warnings.iter().for_each(|warning| warn(&tr!("注意：{}", warning)));
             }
             Err(err) => {
                 failed = true;
                 if json_output {
                     report.push(json!({ "input": input, "error": err }));
                 } else {
-                    warn(&format!("{input}：{err}"));
+                    warn(&tr!("{}：{}", input, err));
                 }
             }
         }
@@ -396,14 +397,14 @@ const URL_ABOUT: &str = "下载网页，只留文章正文（导航、侧栏、�
 
 /// `name` 是 `url` 或它的别名 `clip`。
 fn url_about(name: &str) -> String {
-    let alias = if name == "clip" { "（url 的别名）" } else { "" };
-    format!("typemark {name} —— 把网页存成 Markdown{alias}\n\n{URL_ABOUT}")
+    let alias = if name == "clip" { tr!("（url 的别名）") } else { "" };
+    tr!("typemark {} —— 把网页存成 Markdown{}\n\n{}", name, alias, tr!(URL_ABOUT))
 }
 
 fn url_help(name: &str) -> String {
     usage(
         &url_about(name),
-        &format!("typemark {name} <网址> [选项]"),
+        &tr!("typemark {} <网址> [选项]", name),
         URL_OPTIONS,
         &[&format!("typemark {name} https://example.com/posts/hello -o hello.md"), &format!("typemark {name} https://example.com/a.pdf -o a.md")],
     )
@@ -419,7 +420,7 @@ fn url_command(rest: &[String], name: &str) -> i32 {
         return 0;
     }
     let [address] = parsed.positional.as_slice() else {
-        return usage_error(name, if parsed.positional.is_empty() { "没给网址" } else { "只接受一个网址" });
+        return usage_error(name, if parsed.positional.is_empty() { tr!("没给网址") } else { tr!("只接受一个网址") });
     };
     let (timeout, max_bytes) = match (parsed.number("timeout", 1.0, 600.0), parsed.number("max-size", 1.0, 200.0)) {
         (Ok(timeout), Ok(max_size)) => (timeout.unwrap_or(30.0), (max_size.unwrap_or(20.0) * 1_048_576.0) as u64),
@@ -443,10 +444,10 @@ fn url_command(rest: &[String], name: &str) -> i32 {
             } else {
                 say(&message);
             }
-            warnings.iter().for_each(|warning| warn(&format!("注意：{warning}")));
+            warnings.iter().for_each(|warning| warn(&tr!("注意：{}", warning)));
             0
         }
-        Err(err) => fail(&format!("typemark {name}：{err}")),
+        Err(err) => fail(&tr!("typemark {}：{}", name, err)),
     }
 }
 
@@ -473,8 +474,8 @@ typemark skill —— 给 AI 助手的技能文件
 
 fn skill_help() -> String {
     usage(
-        SKILL_ABOUT,
-        "typemark skill [install|show|path|mcp|list] [选项]",
+        tr!(SKILL_ABOUT),
+        tr!("typemark skill [install|show|path|mcp|list] [选项]"),
         SKILL_OPTIONS,
         &[
             "typemark skill install",
@@ -498,7 +499,7 @@ fn skill_command(rest: &[String]) -> i32 {
     let assistant = match parsed.value("for") {
         Some(id) => match skill::Assistant::find(id) {
             Some(assistant) => Some(assistant),
-            None => return usage_error("skill", &format!("不认识的助手 {id}，typemark skill list 看都有谁")),
+            None => return usage_error("skill", &tr!("不认识的助手 {}，typemark skill list 看都有谁", id)),
         },
         None => None,
     };
@@ -512,19 +513,19 @@ fn skill_command(rest: &[String]) -> i32 {
             let existed = skill_file().exists();
             match skill::install(assistant, dir) {
                 Ok(path) => {
-                    say(&format!("{}：{}", if existed { "技能文件已更新" } else { "技能文件已写入" }, path.display()));
+                    say(&tr!("{}：{}", if existed { tr!("技能文件已更新") } else { tr!("技能文件已写入") }, path.display()));
                     match assistant {
                         Some(assistant) => {
-                            say(&format!("助手重启或重新加载技能后生效。MCP 服务器还没登记的话：{}", assistant.mcp_where()));
+                            say(&tr!("助手重启或重新加载技能后生效。MCP 服务器还没登记的话：{}", assistant.mcp_where()));
                             if let Some(note) = (!assistant.note.is_empty()).then(|| assistant.note()) {
                                 warn(&note);
                             }
                         }
-                        None => say("助手重启或重新加载技能后生效；别的助手用 --for 选它的预设。"),
+                        None => say(tr!("助手重启或重新加载技能后生效；别的助手用 --for 选它的预设。")),
                     }
                     0
                 }
-                Err(err) => fail(&format!("typemark skill：{err}")),
+                Err(err) => fail(&tr!("typemark skill：{}", err)),
             }
         }
         [action] if action == "show" => {
@@ -541,7 +542,7 @@ fn skill_command(rest: &[String]) -> i32 {
                 return 0;
             };
             if let Some(command) = assistant.mcp_command() {
-                warn(&format!("{}：", assistant.mcp_where()));
+                warn(&tr!("{}：", assistant.mcp_where()));
                 say(&command);
             } else {
                 say(&assistant.mcp_snippet());
@@ -556,15 +557,15 @@ fn skill_command(rest: &[String]) -> i32 {
             for assistant in skill::ASSISTANTS {
                 let home = config::home_dir();
                 let skills = assistant.skill_file().strip_prefix(&home).map(|p| p.display().to_string()).unwrap_or_else(|_| assistant.skill_file().display().to_string());
-                say(&format!("{}（{}）", assistant.name, assistant.id));
-                say(&format!("  技能目录：~/{skills}"));
-                say(&format!("  MCP：{}", assistant.mcp_where()));
+                say(&tr!("{}（{}）", tr!(assistant.name), assistant.id));
+                say(&tr!("  技能目录：~/{}", skills));
+                say(&tr!("  MCP：{}", assistant.mcp_where()));
                 if let Some(command) = assistant.mcp_command() {
-                    say(&format!("  命令：{command}"));
+                    say(&tr!("  命令：{}", command));
                 }
                 let note = assistant.note();
                 if !note.is_empty() {
-                    say(&format!("  {}", note.trim_end_matches('。')));
+                    say(&format!("  {}", note.trim_end_matches(['。', '.'])));
                 }
             }
             0
@@ -573,7 +574,7 @@ fn skill_command(rest: &[String]) -> i32 {
             say(&skill_help());
             2
         }
-        _ => usage_error("skill", "只认 install、show、path、mcp、list 五个动作"),
+        _ => usage_error("skill", tr!("只认 install、show、path、mcp、list 五个动作")),
     }
 }
 

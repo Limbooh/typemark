@@ -12,6 +12,7 @@ use gpui_component::input::{Enter, Escape, Input, InputEvent, InputState};
 use gpui_component::{Disableable as _, IconName, Selectable as _, Sizable as _};
 use typemark::render::{Selection, TextMap};
 use typemark::search::Matches;
+use typemark::tr;
 
 use crate::{Find, FindNext, FindPrev, Viewer};
 
@@ -56,7 +57,7 @@ impl Viewer {
         }
         if self.find.is_none() {
             let last = self.last_query.clone();
-            let input = cx.new(|cx| InputState::new(window, cx).placeholder("查找").default_value(last));
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder(tr!("查找")).default_value(last));
             self._find_subscriptions.push(cx.subscribe(&input, |viewer, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
                     viewer.run_find(None, cx);
@@ -271,7 +272,7 @@ impl Viewer {
         let input = find.input.clone();
         let total = find.matches.len();
         let count = SharedString::from(match (total, find.current) {
-            (0, _) if !self.last_query.is_empty() => "无结果".to_string(),
+            (0, _) if !self.last_query.is_empty() => tr!("无结果").to_string(),
             (0, _) => String::new(),
             (_, Some(i)) => format!("{}/{}", i + 1, total),
             (_, None) => format!("0/{total}"),
@@ -330,7 +331,8 @@ impl Viewer {
                         .disabled(!has_matches)
                         .on_click(cx.listener(|viewer, _, window, cx| viewer.find_step(1, window, cx))),
                 )
-                .child(div().w(px(56.)).text_size(px(12.)).text_color(t.muted).child(count))
+                // 计数或者"无结果"；英文比中文宽，跟着文字走
+                .child(div().min_w(px(56.)).whitespace_nowrap().text_size(px(12.)).text_color(t.muted).child(count))
                 .child(
                     Button::new("find-close")
                         .xsmall()

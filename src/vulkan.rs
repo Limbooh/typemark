@@ -21,6 +21,7 @@
 
 use crate::config::Config;
 use crate::spawn::{EGL_VENDORS_VAR, NO_EGL_VENDORS};
+use crate::tr;
 use std::path::PathBuf;
 
 /// 在 gpui 初始化图形栈之前调用；此时进程还是单线程，env::set_var 安全。
@@ -51,8 +52,8 @@ pub fn prefer_icds(config: &Config) {
     }
     if !skipped.is_empty() {
         eprintln!(
-            "typemark: 本机没有可用的 NVIDIA 设备，已跳过它的 {} 驱动初始化（vulkan_icd = \"all\" 可关闭）",
-            skipped.join(" / ")
+            "{}",
+            tr!("typemark: 本机没有可用的 NVIDIA 设备，已跳过它的 {} 驱动初始化（vulkan_icd = \"all\" 可关闭）", skipped.join(" / "))
         );
     }
 }
@@ -71,7 +72,7 @@ pub fn prepare_graphics(config: &Config) {
     }
     if has_hardware_vulkan_adapter() {
         unsafe { std::env::set_var(EGL_VENDORS_VAR, NO_EGL_VENDORS) };
-        eprintln!("typemark: 有可用的 Vulkan 显卡，跳过 OpenGL 驱动初始化（设 TYPEMARK_ALLOW_GL=1 可保留）");
+        eprintln!("{}", tr!("typemark: 有可用的 Vulkan 显卡，跳过 OpenGL 驱动初始化（设 TYPEMARK_ALLOW_GL=1 可保留）"));
     }
 }
 

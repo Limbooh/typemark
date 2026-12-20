@@ -8,8 +8,9 @@ mod editor;
 mod export;
 mod import;
 mod io;
+mod main;
 
 use std::sync::LazyLock;
 
 pub(crate) static ALL: LazyLock<Vec<(&'static str, &'static str)>> =
-    LazyLock::new(|| [common::TEXTS, app::TEXTS, cli::TEXTS, editor::TEXTS, io::TEXTS, import::TEXTS, export::TEXTS].concat());
+    LazyLock::new(|| [common::TEXTS, app::TEXTS, main::TEXTS, cli::TEXTS, editor::TEXTS, io::TEXTS, import::TEXTS, export::TEXTS].concat());

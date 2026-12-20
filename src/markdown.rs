@@ -11,6 +11,8 @@ use pulldown_cmark::{
     CodeBlockKind, Event, Options, Parser, Tag, TagEnd,
 };
 
+use crate::tr;
+
 /// 行内文本节点的内容，连同它在源文本里的字节区间。
 /// 渲染后的文字与源码不是逐字节对应的（`**粗**` 显示成 `粗`），
 /// 原位编辑要靠这个区间在"屏幕上的字"和"源码里的位置"之间换算。
@@ -799,11 +801,7 @@ pub fn flatten_inlines(inlines: &[Inline]) -> String {
                 Inline::Code(c) => out.push_str(c),
                 Inline::Strong(c) | Inline::Emphasis(c) | Inline::Strikethrough(c) => walk(c, out),
                 Inline::Link { children, .. } => walk(children, out),
-                Inline::Image { alt, .. } => {
-                    out.push_str("[图片:");
-                    out.push_str(alt);
-                    out.push(']');
-                }
+                Inline::Image { alt, .. } => out.push_str(&tr!("[图片:{}]", alt)),
                 Inline::FootnoteRef(label) => {
                     out.push_str("[^");
                     out.push_str(label);
@@ -1151,7 +1149,7 @@ fn walk_width(inlines: &[Inline], mono: bool, acc: &mut LineAcc) {
             }
             Inline::Link { children, .. } => walk_width(children, mono, acc),
             Inline::Image { alt, .. } => {
-                walk_width(&[Inline::Text(format!("[图片:{alt}]").into())], mono, acc)
+                walk_width(&[Inline::Text(tr!("[图片:{}]", alt).into())], mono, acc)
             }
             Inline::FootnoteRef(label) => {
                 walk_width(&[Inline::Text(format!("[^{label}]").into())], mono, acc)

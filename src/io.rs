@@ -7,6 +7,7 @@ use gpui::{Context, SharedString, Window};
 use gpui_component::WindowExt as _;
 use gpui_component::notification::Notification;
 use typemark::dialog::{self, Pick};
+use typemark::tr;
 use typemark::{export, importers};
 
 use crate::{ExportHtml, ExportPdf, ExportWord, ImportHtml, ImportPdf, ImportWord, ThemeName, Viewer};
@@ -29,11 +30,11 @@ impl Format {
     }
 
     /// kdialog 的文件过滤写法：`*.html *.htm|HTML`。
-    fn filter(self) -> &'static str {
+    fn filter(self) -> String {
         match self {
-            Self::Html => "*.html *.htm|HTML",
-            Self::Word => "*.docx|Word 文档",
-            Self::Pdf => "*.pdf|PDF",
+            Self::Html => "*.html *.htm|HTML".into(),
+            Self::Word => format!("*.docx|{}", tr!("Word 文档")),
+            Self::Pdf => "*.pdf|PDF".into(),
         }
     }
 }
@@ -48,11 +49,9 @@ struct Imported {
 
 impl Imported {
     fn message(&self) -> String {
-        let mut message = format!("已导入：{}", self.target.display());
+        let mut message = tr!("已导入：{}", self.target.display());
         if !self.warnings.is_empty() {
-            message.push_str("（");
-            message.push_str(&self.warnings.join("；"));
-            message.push('）');
+            message.push_str(&tr!("（{}）", self.warnings.join(tr!("；"))));
         }
         message
     }
@@ -85,7 +84,7 @@ impl Export {
             Format::Pdf => export::pdf(&self.source, &opts)?,
             Format::Word => export::docx(&self.source, &opts)?,
         };
-        std::fs::write(path, written).map_err(|err| format!("写不进 {}：{}", path.display(), err))
+        std::fs::write(path, written).map_err(|err| tr!("写不进 {}：{}", path.display(), err))
     }
 }
 
@@ -123,7 +122,7 @@ impl Viewer {
             let picked = match dialog::from_open(receiver.await.unwrap_or_else(|_| Err(anyhow::anyhow!("对话框已关闭")))) {
                 Pick::File(path) => Some(path),
                 Pick::Unavailable => {
-                    cx.background_executor().spawn(async move { dialog::open_with_desktop_tools(Some(&directory), filter) }).await
+                    cx.background_executor().spawn(async move { dialog::open_with_desktop_tools(Some(&directory), &filter) }).await
                 }
                 Pick::Cancelled => None,
             };
@@ -149,7 +148,7 @@ impl Viewer {
     fn imported(&mut self, converted: Result<Imported, String>, window: &mut Window, cx: &mut Context<Self>) {
         match converted {
             Ok(imported) => match std::fs::write(&imported.target, imported.markdown.as_bytes()) {
-                Err(err) => self.notify(format!("写不进 {}：{}", imported.target.display(), err), window, cx),
+                Err(err) => self.notify(tr!("写不进 {}：{}", imported.target.display(), err), window, cx),
                 Ok(()) => {
                     self.open_path(&imported.target, cx);
                     let warning = !imported.warnings.is_empty();
@@ -163,7 +162,7 @@ impl Viewer {
     /// 导出：选好保存位置后在后台转换、写盘。
     fn export(&mut self, format: Format, window: &mut Window, cx: &mut Context<Self>) {
         let directory = dialog::start_directory(self.file_path.as_deref());
-        let stem = Path::new(&self.title_name).file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_else(|| "未命名".into());
+        let stem = Path::new(&self.title_name).file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_else(|| tr!("未命名").into());
         let name = format!("{stem}.{}", format.extension());
         let request = self.request(format);
         let extension = format.extension();
@@ -174,7 +173,7 @@ impl Viewer {
                 Pick::File(path) => Some(dialog::with_ext(path, extension)),
                 Pick::Unavailable => {
                     cx.background_executor()
-                        .spawn(async move { dialog::save_with_desktop_tools(Some(&directory), Some(&name), filter) })
+                        .spawn(async move { dialog::save_with_desktop_tools(Some(&directory), Some(&name), &filter) })
                         .await
                         .map(|path| dialog::with_ext(path, extension))
                 }
@@ -231,7 +230,7 @@ impl Viewer {
 
     fn exported(&mut self, done: Result<(), String>, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
         match done {
-            Ok(()) => self.inform(format!("已导出：{}", path.display()), false, window, cx),
+            Ok(()) => self.inform(tr!("已导出：{}", path.display()), false, window, cx),
             Err(message) => self.notify(message, window, cx),
         }
     }
@@ -244,14 +243,18 @@ impl Viewer {
 
 /// 一个文件转成 Markdown。先看文件内容再认格式：菜单点错了、扩展名不对也能转。
 fn convert(source: &Path, attachments_dir: &str) -> Result<Imported, String> {
-    let bytes = std::fs::read(source).map_err(|err| format!("读取 {} 失败：{}", source.display(), err))?;
+    let bytes = std::fs::read(source).map_err(|err| tr!("读取 {} 失败：{}", source.display(), err))?;
     const NOT_WORD: &str = "这是旧的 Word 格式（.doc），读不了：在 Word 里另存为 .docx 再导入";
     let looks_like_html = || {
         let text = String::from_utf8_lossy(&bytes[..bytes.len().min(2048)]);
         text.trim_start_matches('\u{feff}').trim_start().starts_with('<')
     };
     if !bytes.starts_with(b"%PDF") && !bytes.starts_with(b"PK") && !looks_like_html() {
-        return Err(if bytes.starts_with(&[0xD0, 0xCF, 0x11, 0xE0]) { NOT_WORD.to_string() } else { "认不出这个文件的格式：能导入的是 HTML、Word（.docx）和 PDF".to_string() });
+        return Err(if bytes.starts_with(&[0xD0, 0xCF, 0x11, 0xE0]) {
+            tr!(NOT_WORD).to_string()
+        } else {
+            tr!("认不出这个文件的格式：能导入的是 HTML、Word（.docx）和 PDF").to_string()
+        });
     }
     let target = import_target(source);
     let base_dir = target.parent().map(Path::to_path_buf);

@@ -5,6 +5,8 @@
 use std::io::Write;
 use std::process::{Command, Stdio};
 
+use crate::tr;
+
 /// 装着一条 Word 原生公式的 HTML（Word 自己复制公式时放进剪贴板的也是这种写法）。
 pub fn word_math_html(omml: &str) -> String {
     format!(
@@ -23,8 +25,8 @@ pub fn copy_html(html: &str) -> Result<(), String> {
             .args(["-NoProfile", "-NonInteractive", "-Command", "Set-Clipboard -AsHtml -Value $env:TYPEMARK_CLIPBOARD"])
             .env("TYPEMARK_CLIPBOARD", html)
             .status()
-            .map_err(|err| format!("启动 PowerShell 失败：{err}"))?;
-        return status.success().then_some(()).ok_or_else(|| "PowerShell 写剪贴板失败".to_string());
+            .map_err(|err| tr!("启动 PowerShell 失败：{}", err))?;
+        return status.success().then_some(()).ok_or_else(|| tr!("PowerShell 写剪贴板失败").to_string());
     }
     let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|display| !display.is_empty());
     let mut command = if wayland { crate::spawn::command("wl-copy") } else {
@@ -40,14 +42,14 @@ pub fn copy_html(html: &str) -> Result<(), String> {
 fn feed(command: &mut Command, input: &str) -> Result<(), String> {
     let program = command.get_program().to_string_lossy().into_owned();
     let mut child = command.stdin(Stdio::piped()).spawn().map_err(|err| match err.kind() {
-        std::io::ErrorKind::NotFound => format!("系统里没有 {program}，装上它才能往剪贴板里放公式"),
-        _ => format!("启动 {program} 失败：{err}"),
+        std::io::ErrorKind::NotFound => tr!("系统里没有 {}，装上它才能往剪贴板里放公式", program),
+        _ => tr!("启动 {} 失败：{}", program, err),
     })?;
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(input.as_bytes());
     }
-    let status = child.wait().map_err(|err| format!("{program} 没有正常结束：{err}"))?;
-    status.success().then_some(()).ok_or_else(|| format!("{program} 写剪贴板失败"))
+    let status = child.wait().map_err(|err| tr!("{} 没有正常结束：{}", program, err))?;
+    status.success().then_some(()).ok_or_else(|| tr!("{} 写剪贴板失败", program))
 }
 
 #[cfg(test)]

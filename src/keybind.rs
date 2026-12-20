@@ -18,6 +18,7 @@ use crate::{
     Redo, ReloadSample, SaveFile, SaveFileAs, SelectAll, Settings, Table, TaskList, ToggleEditing, ToggleSidebar,
     ToggleTheme, UnorderedList, Undo, ZoomIn, ZoomOut, ZoomReset,
 };
+use typemark::tr;
 
 /// 配置里改过的快捷键:绑定标识 → 按键;空串表示解除绑定。
 pub type Overrides = BTreeMap<String, String>;
@@ -274,7 +275,7 @@ pub fn record(keystroke: &Keystroke) -> Recorded {
     // 能打出来的字、方向键这些正文里要用的键必须带命令修饰键,否则会和输入、移动光标撞车;
     // 不带修饰键只放开功能键(F3、Shift+F3 这样的)
     if !command && !function_key(key) {
-        return Recorded::Invalid("快捷键要带 Ctrl、Alt 或 Win，否则会和打字、移动光标冲突");
+        return Recorded::Invalid(tr!("快捷键要带 Ctrl、Alt 或 Win，否则会和打字、移动光标冲突"));
     }
     let printable = key.chars().count() == 1;
     let key = if printable { key.to_ascii_lowercase() } else { key.to_string() };
@@ -298,6 +299,11 @@ pub fn record(keystroke: &Keystroke) -> Recorded {
     Recorded::Keys(parts.join("-"))
 }
 
+/// 撞车的其它绑定的名字列成一串;名字、引号和分隔符都按界面语言显示。
+fn conflict_names(ids: &[&'static str]) -> String {
+    ids.iter().map(|id| tr!("「{}」", tr!(def(id).label))).collect::<Vec<_>>().join(tr!("、"))
+}
+
 impl Viewer {
     /// `conflicts` 是当前全部绑定的撞车表,设置页每帧算一次传进来,不用逐行重算。
     pub(crate) fn shortcut_state(&self, id: &'static str, conflicts: &Conflicts) -> ShortcutState {
@@ -307,10 +313,9 @@ impl Viewer {
         let recording = self.recording_key == Some(id);
         let invalid = recording && self.key_hint.is_some();
         let hint = if recording {
-            Some(self.key_hint.clone().unwrap_or_else(|| "Esc 取消，Backspace 清除".to_string()))
+            Some(self.key_hint.clone().unwrap_or_else(|| tr!("Esc 取消，Backspace 清除").to_string()))
         } else if !conflicts.is_empty() {
-            let others = conflicts.iter().map(|other| format!("「{}」", def(other).label)).collect::<Vec<_>>().join("、");
-            Some(format!("和{others}用了同一组按键"))
+            Some(tr!("和{}用了同一组按键", conflict_names(&conflicts)))
         } else {
             None
         };

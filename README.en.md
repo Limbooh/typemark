@@ -226,7 +226,9 @@ still experimental.
   built-in lightweight lexer — no third-party parser, no WebView;
 - **Works without a window**: convert documents and clip web pages from the command line, and expose
   the same conversions to AI assistants as an MCP server or a skill file
-  (see [Command line and AI assistants](#command-line-and-ai-assistants)).
+  (see [Command line and AI assistants](#command-line-and-ai-assistants));
+- **Chinese and English**: the interface, the command-line help and its error messages come in Simplified
+  Chinese and English; pick one in the settings or follow the system — the change applies immediately.
 
 <div align="center">
 
@@ -532,6 +534,8 @@ zoom = 1.0
 fence_autoclose = true
 # Blink the caret while editing.
 caret_blink = true
+# Interface language: "system" (default) / "zh-CN" / "en".
+language = "system"
 # Show formulas "typeset" (default) or as "linear" text.
 math_display = "typeset"
 # Shortcuts changed in the settings page: action id → key (written like the defaults, e.g. "ctrl-t");
@@ -706,7 +710,17 @@ support, …) are listed under [Known limitations](#known-limitations).
   - the skill file is just a SKILL.md that the assistant reads to call the command line; it ships no
     scripts. Where each assistant reads skills and how it registers an MCP server is defined by that
     assistant's own documentation — typemark's presets only show the location and the syntax and put the
-    file in place; they never edit the assistant's configuration files.
+    file in place; they never edit the assistant's configuration files;
+- the interface comes in two languages, Simplified Chinese and English (settings → Appearance → Language, or
+  `language` in the config file):
+  - any other system language falls back to English; on Windows "follow system" reads the current user's
+    interface language, which has only been cross-compiled, not run on real Windows;
+  - the English interface was checked screen by screen at the default window size; places where English is
+    longer than Chinese (menus, the About dialog, the find bar) now size themselves to their text, but other
+    window sizes were not checked one by one;
+  - switching the language only changes the interface: the open document is left alone and the built-in
+    sample is swapped for the other language's version; placeholder text written into imported and exported
+    documents, and the description of pasted images, follow the interface language.
 
 ## Related projects
 

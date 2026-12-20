@@ -5,6 +5,7 @@ use std::io::{BufRead, Write};
 
 use serde_json::{Value, json};
 use crate::cli::{convert, web};
+use crate::tr;
 
 /// 这个服务器跟得上的协议版本；客户端要的版本不在里面时回最新的一个。
 const PROTOCOLS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
@@ -37,7 +38,7 @@ pub fn serve() -> i32 {
         }
         let replies = match serde_json::from_str::<Value>(&line) {
             Ok(value) => replies_for(&value),
-            Err(err) => vec![error(Value::Null, -32700, &format!("消息不是合法的 JSON：{err}"))],
+            Err(err) => vec![error(Value::Null, -32700, &tr!("消息不是合法的 JSON：{}", err))],
         };
         let mut failed = false;
         for reply in replies {
@@ -65,7 +66,7 @@ fn replies_for(message: &Value) -> Vec<Value> {
 
 fn handle(message: &Value) -> Value {
     let Some(object) = message.as_object() else {
-        return error(Value::Null, -32600, "消息必须是一个 JSON 对象");
+        return error(Value::Null, -32600, tr!("消息必须是一个 JSON 对象"));
     };
     let Some(id) = object.get("id").filter(|id| !id.is_null()) else {
         return Value::Null;
@@ -86,7 +87,7 @@ fn handle(message: &Value) -> Value {
             |(code, message)| if code == -32602 { Err((-32602, message)) } else { Ok(json!({ "content": [{ "type": "text", "text": message }], "isError": true })) },
             |(structured, text)| Ok(json!({ "content": [{ "type": "text", "text": text }], "structuredContent": structured, "isError": false })),
         ),
-        _ => Err((-32601, format!("不支持的方法：{method}"))),
+        _ => Err((-32601, tr!("不支持的方法：{}", method))),
     };
     match result {
         Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
@@ -105,7 +106,7 @@ fn initialize(params: &Value) -> Value {
         "protocolVersion": protocol,
         "capabilities": { "tools": { "listChanged": false } },
         "serverInfo": { "name": "typemark", "version": version() },
-        "instructions": format!(
+        "instructions": tr!(
             "typemark 在本机做文档转换，不开窗口。Markdown 转 PDF / HTML / Word 用 convert_document；把网页存成 Markdown \
              用 url_to_markdown；版本和支持的格式看 typemark_info。导入 PDF 只拿得到文字；网页靠脚本生成内容时转出来几乎是空的。\
              输出文件默认写在输入文件旁边，已存在的文件要带 force 才覆盖。命令行用法：{} --help",
@@ -226,7 +227,7 @@ fn tools() -> Vec<Value> {
 
 /// 调一个工具：返回（结构化结果，给人读的文字）。工具执行失败是 `Err((代码, 原因))`，只有"没有这个工具"是协议错误。
 fn call(params: &Value) -> Result<(Value, String), (i64, String)> {
-    let name = params.get("name").and_then(Value::as_str).ok_or_else(|| (-32602, "tools/call 缺少 name".to_string()))?;
+    let name = params.get("name").and_then(Value::as_str).ok_or_else(|| (-32602, tr!("tools/call 缺少 name").to_string()))?;
     let arguments = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
     let failed = |message: String| (-32000, message);
     let config = crate::config::load();
@@ -234,7 +235,7 @@ fn call(params: &Value) -> Result<(Value, String), (i64, String)> {
         "convert_document" => {
             let input = required(&arguments, "input")?;
             if input == "-" {
-                return Err(failed("MCP 模式下标准输入被协议占着，input 请给文件路径".into()));
+                return Err(failed(tr!("MCP 模式下标准输入被协议占着，input 请给文件路径").into()));
             }
             let input = std::path::PathBuf::from(input);
             let output = match text(&arguments, "output")? {
@@ -261,7 +262,7 @@ fn call(params: &Value) -> Result<(Value, String), (i64, String)> {
             };
             let timeout = match arguments.get("timeout_seconds") {
                 None | Some(Value::Null) => 30.0,
-                Some(value) => value.as_f64().filter(|seconds| *seconds > 0.0 && *seconds <= 600.0).ok_or_else(|| failed("timeout_seconds 要是 0 到 600 之间的秒数".into()))?,
+                Some(value) => value.as_f64().filter(|seconds| *seconds > 0.0 && *seconds <= 600.0).ok_or_else(|| failed(tr!("timeout_seconds 要是 0 到 600 之间的秒数").into()))?,
             };
             let clipped = web::clip(&url, output.as_deref(), std::time::Duration::from_secs_f64(timeout), web::DEFAULT_MAX_BYTES, flag(&arguments, "force")?, None, &config)
                 .map_err(failed)?;
@@ -278,7 +279,7 @@ fn call(params: &Value) -> Result<(Value, String), (i64, String)> {
                 "install_command": format!("{} skill install", executable()),
                 "assistants": super::skill::ASSISTANTS.iter().map(|assistant| json!({
                     "id": assistant.id,
-                    "name": assistant.name,
+                    "name": tr!(assistant.name),
                     "skill_file": assistant.skill_file().display().to_string(),
                     "mcp_file": assistant.mcp_file,
                     "mcp_snippet": assistant.mcp_snippet(),
@@ -287,7 +288,7 @@ fn call(params: &Value) -> Result<(Value, String), (i64, String)> {
                 })).collect::<Vec<_>>(),
             }
         }),
-        other => return Err((-32602, format!("没有这个工具：{other}"))),
+        other => return Err((-32602, tr!("没有这个工具：{}", other))),
     };
     Ok((structured.clone(), serde_json::to_string_pretty(&structured).unwrap_or_default()))
 }
@@ -300,7 +301,7 @@ fn text(arguments: &Value, key: &str) -> Result<Option<String>, (i64, String)> {
     match arguments.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(value)) => Ok(Some(value.clone())),
-        Some(_) => Err((-32602, format!("{key} 要是字符串"))),
+        Some(_) => Err((-32602, tr!("{} 要是字符串", key))),
     }
 }
 
@@ -308,28 +309,28 @@ fn flag(arguments: &Value, key: &str) -> Result<bool, (i64, String)> {
     match arguments.get(key) {
         None | Some(Value::Null) => Ok(false),
         Some(Value::Bool(value)) => Ok(*value),
-        Some(_) => Err((-32602, format!("{key} 要是 true 或 false"))),
+        Some(_) => Err((-32602, tr!("{} 要是 true 或 false", key))),
     }
 }
 
 fn strings(arguments: &Value, key: &str) -> Result<Vec<String>, (i64, String)> {
     match arguments.get(key) {
         None | Some(Value::Null) => Ok(Vec::new()),
-        Some(Value::Array(items)) => items.iter().map(|item| item.as_str().map(str::to_string).ok_or_else(|| (-32602, format!("{key} 要是字符串数组")))).collect(),
-        Some(_) => Err((-32602, format!("{key} 要是字符串数组"))),
+        Some(Value::Array(items)) => items.iter().map(|item| item.as_str().map(str::to_string).ok_or_else(|| (-32602, tr!("{} 要是字符串数组", key)))).collect(),
+        Some(_) => Err((-32602, tr!("{} 要是字符串数组", key))),
     }
 }
 
 fn kind(arguments: &Value, key: &str) -> Result<Option<convert::Kind>, (i64, String)> {
     match text(arguments, key)? {
         None => Ok(None),
-        Some(name) => convert::Kind::from_name(&name).map(Some).ok_or_else(|| (-32602, format!("{key} 只能是 pdf、html、docx 或 md"))),
+        Some(name) => convert::Kind::from_name(&name).map(Some).ok_or_else(|| (-32602, tr!("{} 只能是 pdf、html、docx 或 md", key))),
     }
 }
 
 /// 必填的字符串参数。
 fn required(arguments: &Value, key: &str) -> Result<String, (i64, String)> {
-    text(arguments, key)?.ok_or_else(|| (-32602, format!("{key} 必填")))
+    text(arguments, key)?.ok_or_else(|| (-32602, tr!("{} 必填", key)))
 }
 
 #[cfg(test)]
