@@ -12,11 +12,11 @@ built with Zed's [GPUI](https://gpui.rs) framework.*
 
 **[简体中文](README.md)**
 
-### Download v0.1.6
+### Download v0.1.8
 
-**[Linux installer (.run)](https://gitee.com/limbooh/typemark/releases/download/v0.1.6/typemark-v0.1.6-linux-x64-setup.run)**
-· [Linux portable (.tar.gz)](https://gitee.com/limbooh/typemark/releases/download/v0.1.6/typemark-v0.1.6-linux-x64.tar.gz)
-· **[Windows installer (.exe)](https://gitee.com/limbooh/typemark/releases/download/v0.1.6/typemark-v0.1.6-windows-x64-setup.exe)**
+**[Linux installer (.run)](https://gitee.com/limbooh/typemark/releases/download/v0.1.8/typemark-v0.1.8-linux-x64-setup.run)**
+· [Linux portable (.tar.gz)](https://gitee.com/limbooh/typemark/releases/download/v0.1.8/typemark-v0.1.8-linux-x64.tar.gz)
+· **[Windows installer (.exe)](https://gitee.com/limbooh/typemark/releases/download/v0.1.8/typemark-v0.1.8-windows-x64-setup.exe)**
 · [All releases](https://gitee.com/limbooh/typemark/releases)
 
 </div>
@@ -30,9 +30,21 @@ typemark takes a third path — **by default you are reading a typeset page; to 
 something, click into it and type**, and everything else stays rendered.
 A single binary, a native window, rendered directly on the GPU.
 
-## Why typmark over Typora
+## What's new in v0.1.8
 
-typmark learned its reading typography and its Live Preview interaction from Typora; in the
+- **AI assistant support**: typemark can run as an MCP server and installs its own skill file with one command.
+  Tell Claude Code, Codex, Cursor or another assistant "export this Markdown to PDF" or "turn this Word document
+  into Markdown and summarise it" and it calls typemark itself — no window to open, no Pandoc / LaTeX / Node to
+  install; 18 ready-made presets (17 assistants plus the shared directory several of them read)
+  ([Command line and AI assistants](#command-line-and-ai-assistants));
+- **Command line**: `typemark export` / `import` / `clip` convert documents and save web pages as Markdown from a
+  terminal, a script or CI, with the same results as Import and Export in the File menu;
+- **Chinese and English**: the interface, menus, command-line help and error messages come in both languages,
+  follow the system by default and switch live in the settings ([Interface language](#interface-language)).
+
+## Why typemark over Typora
+
+typemark learned its reading typography and its Live Preview interaction from Typora; in the
 areas below it goes further.
 
 ### Formulas travel to and from Word without Pandoc
@@ -44,7 +56,7 @@ formula); export the document to Word and every formula is a native Word equatio
 editing. It works the other way too: the equations in a Word document come back as LaTeX on import.
 
 Typora renders math with MathJax, and exporting a document with formulas to Word — or importing a
-`.docx` — requires Pandoc. typmark's LaTeX ↔ Word equation conversion is its own: one executable,
+`.docx` — requires Pandoc. typemark's LaTeX ↔ Word equation conversion is its own: one executable,
 no external programs.
 
 <img src="docs/screenshots/formula.png" alt="Typeset formulas: inline math, sums, integrals, a matrix, a piecewise function, a multi-line derivation" width="100%">
@@ -53,7 +65,7 @@ no external programs.
 
 <div align="center"><img src="docs/screenshots/formula-menu.png" alt="Right-clicking a formula: copy LaTeX, copy as a Word formula" width="600"></div>
 
-Try it yourself: open [docs/demo/formulas.md](docs/demo/formulas.md) in typmark and export it to
+Try it yourself: open [docs/demo/formulas.md](docs/demo/formulas.md) in typemark and export it to
 Word. The Word side has so far only been verified in LibreOffice — see
 [Known limitations](#known-limitations).
 
@@ -67,23 +79,23 @@ Word. The Word side has so far only been verified in LibreOffice — see
   across; from PDF you get the text, with heading levels recovered from the layout.
 
 In Typora both Word directions need Pandoc installed first, and PDF can only be exported, never
-imported. typmark does every conversion in-process — it works as soon as it is installed.
+imported. typemark does every conversion in-process — it works as soon as it is installed.
 
 <img src="docs/screenshots/export.png" alt="The same document exported to PDF (left) and Word (right, opened in LibreOffice)" width="100%">
 
 *The same document exported to PDF (left) and Word (right, opened in LibreOffice).*
 
-<img src="docs/screenshots/import.png" alt="A Word document (left, LibreOffice Writer) and the Markdown typmark imported from it (right)" width="100%">
+<img src="docs/screenshots/import.png" alt="A Word document (left, LibreOffice Writer) and the Markdown typemark imported from it (right)" width="100%">
 
 *Left: `fourier-notes.docx` in LibreOffice Writer, its equations are Word equation objects;
-right: the Markdown typmark generated on import, with every equation back as LaTeX.*
+right: the Markdown typemark generated on import, with every equation back as LaTeX.*
 
 ### One process, under 100 MB resident
 
-typmark is a native single-process program: with this README open it holds about 74 MB of resident
+typemark is a native single-process program: with this README open it holds about 74 MB of resident
 memory (the number a system monitor shows) and starts in 0.23 s. Typora is an Electron app: the
 same document takes 7–8 processes and about 700 MB, with a 0.67 s launch. See
-[Performance](#performance-typmark-vs-typora) for the method and the full data — very large
+[Performance](#performance-typemark-vs-typora) for the method and the full data — very large
 documents of several MB do use more, and that is covered there too.
 
 ### Shortcuts are changed in the settings page
@@ -100,11 +112,11 @@ recorder inside the app.
 
 ### MIT licensed
 
-Typora is closed source and paid; typmark is MIT-licensed open source, free to use, and issues and
+Typora is closed source and paid; typemark is MIT-licensed open source, free to use, and issues and
 pull requests are welcome.
 
 To be fair, Typora does far more (tabs, image upload, themes and a plugin ecosystem) and is mature
-on all three platforms; typmark currently targets Linux and Windows only, and the Windows build is
+on all three platforms; typemark currently targets Linux and Windows only, and the Windows build is
 still experimental.
 
 ## Features
@@ -203,6 +215,25 @@ still experimental.
   (save & quit / discard / cancel; a failed save shows the reason and can be retried);
   Open and Save As use the platform's native file dialogs.
 
+**Command line and AI assistants**
+
+- **Converts without a window**: `typemark export` / `import` / `clip` convert documents and save web pages as
+  Markdown from a terminal, a script or CI — the very code behind Import and Export in the File menu, so the
+  results match; exit codes and `--json` keep scripts simple;
+- **Called by AI assistants**: `typemark mcp` is an MCP server (three tools: document conversion, web page →
+  Markdown, version and format information) and `typemark skill install` puts a skill file in place with one
+  command; Claude Code, Codex, Cursor, Gemini CLI, OpenCode, GitHub Copilot, ZCode and 11 other assistants, plus
+  the shared directory, have ready-made presets — pick the assistant on the "Command line & AI" settings page and
+  copy its command or snippet with one click;
+- **Conversion only**: the MCP server never opens a window, and typemark never edits an assistant's configuration
+  files.
+
+**Interface language**
+
+- **Chinese and English**: the interface, menus, command-line help and error messages come in Simplified Chinese
+  and English; the system language is followed by default, or pick one under Settings → Appearance → General →
+  Language — it applies immediately and is remembered (the `language` setting).
+
 **Under the hood**
 
 - **GPU rendering**: Zed's official GPUI 0.3 framework with the wgpu backend on
@@ -223,12 +254,7 @@ still experimental.
 - **Zero runtime dependencies**: a single 55 MB binary (optimised for size, stripped), Mermaid
   without Node, the math typesetting engine (typst, the mitex spec and the math font) compiled
   in — no TeX distribution, no browser; built-in image decoding; syntax highlighting is a
-  built-in lightweight lexer — no third-party parser, no WebView;
-- **Works without a window**: convert documents and clip web pages from the command line, and expose
-  the same conversions to AI assistants as an MCP server or a skill file
-  (see [Command line and AI assistants](#command-line-and-ai-assistants));
-- **Chinese and English**: the interface, the command-line help and its error messages come in Simplified
-  Chinese and English; pick one in the settings or follow the system — the change applies immediately.
+  built-in lightweight lexer — no third-party parser, no WebView.
 
 <div align="center">
 
@@ -241,10 +267,10 @@ still experimental.
 ## Performance: typemark vs Typora
 
 Same machine, same documents, default settings and default window size for both; Typora was
-measured on 2026-12-19 and typmark on 2026-12-20: Arch Linux (kernel 7.3.6), KDE Plasma 6.8 on
-Wayland, i5-13420H / 32 GB / Intel integrated graphics, typmark 0.1.6 vs Typora 1.14.9 (Electron 42).
+measured on 2026-12-19 and typemark on 2026-12-20: Arch Linux (kernel 7.3.6), KDE Plasma 6.8 on
+Wayland, i5-13420H / 32 GB / Intel integrated graphics, typemark 0.1.6 vs Typora 1.14.9 (Electron 42).
 
-| Metric | typmark | Typora |
+| Metric | typemark | Typora |
 | --- | --- | --- |
 | Install size | 55 MB (one executable) | 405 MB |
 | Processes | 1 | 7–8 |
@@ -256,23 +282,23 @@ Wayland, i5-13420H / 32 GB / Intel integrated graphics, typmark 0.1.6 vs Typora 
 | Memory (RSS): 0.94 MB / 12,420-block document | **~81 MB** | not recorded separately |
 
 - **Launch**: from process start until the compositor shows the window, with a warm file cache;
-  median of 10 runs (5 for the large document). typmark's window comes up with the document
+  median of 10 runs (5 for the large document). typemark's window comes up with the document
   already laid out. With the large document Typora shows its window first and keeps rendering
   (CPU about 180%, 115% and 59% in the first three seconds), dropping below 10% only after about
   6 seconds (7–10 seconds in the previous measurement).
 - **Memory**: PSS summed over the process tree once the window has been left idle, with shared
   libraries split proportionally between processes. RSS is the resident memory a system monitor
   shows: shared pages are counted in full rather than split, so it is larger than PSS (Typora's
-  RSS was not recorded separately; it can only be larger than its PSS). About 16 MB of typmark's
+  RSS was not recorded separately; it can only be larger than its PSS). About 16 MB of typemark's
   PSS is private anonymous memory (about 27 MB with the large document); the rest is file-backed
   pages — the binary (about 33 MB), font files (about 10 MB), the Vulkan driver (about 4 MB) and a
-  few system libraries — shared by all typmark windows. Shared pages are split between the
-  processes mapping them, so typmark's PSS moves by 10–25 MB depending on what else is running
+  few system libraries — shared by all typemark windows. Shared pages are split between the
+  processes mapping them, so typemark's PSS moves by 10–25 MB depending on what else is running
   on the machine; to compare two versions, measure them back to back in the same session.
 - **Memory vs document size**: beyond 1 MB of source each additional MB costs roughly 10 MB
   (a 5.66 MB document sits at about 130 MB RSS). That part is the document model itself, not rendering.
 - **Idle CPU** (window visible, left alone for 20 s): with the README above, which contains
-  screenshots, typmark sits at about 0% and Typora at about 12–15% (measured 2026-12-18); with
+  screenshots, typemark sits at about 0% and Typora at about 12–15% (measured 2026-12-18); with
   the images removed from the document both are close to 0. When its window is not being
   composited on screen (a locked session, for instance) Typora also drops below 1% — the
   2026-12-19 re-run happened while the screen was locked and read 0.4–0.6% for Typora.
@@ -281,7 +307,7 @@ Wayland, i5-13420H / 32 GB / Intel integrated graphics, typmark 0.1.6 vs Typora 
   document".
 - **Reproduce**: the scripts, sample documents and full instructions live in
   [benchmarks/](benchmarks/); one command re-runs the whole comparison.
-- **Compared with 0.1.1**: typmark 0.1.1 was 42 MB with about 83 MB of PSS. The releases since 0.1.2 add math
+- **Compared with 0.1.1**: typemark 0.1.1 was 42 MB with about 83 MB of PSS. The releases since 0.1.2 add math
   typesetting (typst + mitex), the settings page and import/export; with default optimisation
   settings the binary is 96 MB (79 MB after `strip`). With the release profile switched to
   size optimisation (`opt-level = "z"`, fat LTO, stripped) it is 55 MB, at the cost of a few
@@ -309,9 +335,9 @@ Download `typemark-v<version>-linux-x64-setup.run` from
 [Releases](https://gitee.com/limbooh/typemark/releases):
 
 ```bash
-chmod +x typemark-v0.1.6-linux-x64-setup.run
-./typemark-v0.1.6-linux-x64-setup.run          # install to ~/.local, no root needed
-sudo ./typemark-v0.1.6-linux-x64-setup.run     # or to /usr/local, for all users
+chmod +x typemark-v0.1.8-linux-x64-setup.run
+./typemark-v0.1.8-linux-x64-setup.run          # install to ~/.local, no root needed
+sudo ./typemark-v0.1.8-linux-x64-setup.run     # or to /usr/local, for all users
 ```
 
 The installer puts `typemark` on your PATH (`~/.local/bin` or `/usr/local/bin`),
@@ -453,7 +479,18 @@ block, `Ctrl+click` opens a link.
 
 ## Command line and AI assistants
 
-Conversions and web clipping also run without a window — from a terminal, a script, or an AI assistant.
+typemark's conversions are not confined to the window: the import and export code can be called from a command
+line, and handed to an AI assistant. That helps when you want:
+
+- **Batch work and automation**: convert from a terminal, a shell script or CI instead of opening each file and
+  working through the menus;
+- **The same results as in the window**: the PDF's formulas, tables and syntax highlighting match what you read,
+  and HTML and Word go through the same conversion; no Pandoc, TeX distribution, Node or browser needed —
+  installing typemark is enough;
+- **AI assistants doing the work**: say one sentence to the assistant and it calls typemark itself, instead of you
+  exporting a file first and handing it over.
+
+### Command line
 
 ```bash
 typemark export notes.md                      # Markdown → PDF (PDF unless --to says html / docx)
@@ -476,26 +513,69 @@ typemark clip https://example.com/posts/hello -o hello.md   # web page → Markd
 - Exit codes: `0` success, `1` a conversion or download failed, `2` the arguments were wrong; the reason
   goes to standard error. `typemark <command> --help` lists all options.
 
-There are two ways to hook it up to an AI assistant. On the "Command line & AI" page in the settings you
-first pick the assistant, then copy the command or the snippet:
+### Handing it to an AI assistant
 
-- **MCP server**: `typemark mcp` runs an MCP server on stdin/stdout with three tools —
-  `convert_document`, `url_to_markdown` and `typemark_info` (version, supported conversions and the
-  per-assistant registration presets). It only converts and clips; it never opens a window. Registration
-  differs per assistant: `typemark skill mcp --for <assistant>` prints the one for that assistant (Claude
-  Code, Codex, Cursor, Gemini CLI, OpenCode, GitHub Copilot, ZCode and others — `typemark skill list` shows
-  them all). This is the `mcpServers` form:
+Once typemark is installed, one sentence to the assistant is enough:
 
-  ```json
-  { "mcpServers": { "typemark": { "command": "typemark", "args": ["mcp"] } } }
-  ```
+| You say | The assistant runs |
+| --- | --- |
+| "Export README.md to PDF" | `typemark export README.md` |
+| "Turn this Word document into Markdown and summarise it" | `typemark import report.docx` |
+| "Save this article into my notes" | `typemark clip <URL> -o notes/article.md` |
 
-- **Skill file**: `typemark skill install` writes a SKILL.md to `~/.agents/skills/typemark/` (the Agent Skills
-  convention; assistants that read it pick it up by themselves) describing the commands, examples and
-  limits. `typemark skill install --for claude` puts it into that assistant's skills directory instead
-  (`~/.claude/skills/typemark/` here) and the file then shows that assistant's way of registering the MCP
-  server. `typemark skill show` prints the file. typemark only puts the file in place and shows the syntax;
-  it never edits the assistant's configuration files.
+The assistant first has to know that typemark is available. There are two ways to hook it up, and both can be used:
+
+- **Skill file** (the easy way): `typemark skill install` writes a SKILL.md to `~/.agents/skills/typemark/`
+  (the Agent Skills convention; assistants that support it pick the file up by themselves) describing the
+  commands, examples and limits — the assistant then knows when to use typemark and how. It takes effect after
+  the assistant restarts or reloads its skills.
+- **MCP server**: `typemark mcp` runs an MCP server on stdin/stdout with three tools — `convert_document`
+  (document conversion), `url_to_markdown` (web page → Markdown) and `typemark_info` (version, supported
+  conversions, the per-assistant registration presets). Once registered, the three tools stay available in the
+  assistant and it gets the results directly.
+
+Where each assistant reads skills and how it registers an MCP server differs, so typemark ships presets —
+Claude Code, Codex, Cursor, Gemini CLI, OpenCode, GitHub Copilot, Windsurf, Kiro, Cline, Roo Code, Goose, Amp,
+Factory Droid, TRAE, Qwen Code, Kimi CLI and ZCode (17), plus the shared directory several of them read. `--for`
+picks one: the file lands in its directory and the syntax becomes its own:
+
+```bash
+typemark skill list                    # where each assistant reads skills and registers MCP servers
+typemark skill install --for claude    # into ~/.claude/skills/typemark/
+typemark skill mcp --for codex         # that assistant's registration: codex mcp add typemark -- typemark mcp
+typemark skill mcp --for cursor        # no registration command? a snippet to paste (JSON / TOML / YAML)
+typemark skill show --for zcode        # print the generated SKILL.md
+```
+
+Prefer not to type commands: on **Settings → Command line & AI** pick the assistant, copy the launch command,
+the configuration snippet or the registration command with one click, and write the skill file with one press of
+"Install skill file"; the page also lists the command-line forms of export, import and web clipping.
+
+For clients that read an `mcpServers` section (Cursor, Kiro and the like) this is the form; for the others go by
+the output of `typemark skill mcp --for`:
+
+```json
+{ "mcpServers": { "typemark": { "command": "typemark", "args": ["mcp"] } } }
+```
+
+typemark only puts the file in place and shows the syntax: it never edits an assistant's configuration files, and
+the MCP server only converts and clips — it never opens a window.
+
+## Interface language
+
+The interface, menus, settings page, command-line help and error messages come in **Simplified Chinese** and
+**English**.
+
+- **Follows the system by default**: on Linux `LANGUAGE`, `LC_ALL`, `LC_MESSAGES` and `LANG` are consulted, on
+  Windows the current user's interface language — Chinese gives Chinese, any other language gives English;
+- **Or fix one**: pick "简体中文" or "English" under **Settings → Appearance → General → Language**; it applies
+  immediately, is remembered and needs no restart. It corresponds to `language = "zh-CN"` or `"en"` in the
+  config file (left out, or set to `"system"`, it follows the system);
+- **Switching only changes the interface text**: the open document is left alone; when no file has been opened
+  yet, the built-in sample is swapped for the other language's version;
+- **The command line, the MCP server and the skill file generated by `typemark skill` use the same setting**: to
+  get an English skill file for an English-only assistant, run `LC_ALL=en_US.UTF-8 typemark skill show`
+  (provided `language` follows the system).
 
 ## Configuration
 
@@ -622,7 +702,8 @@ Checkboxes mark what the current version already supports.
   in both directions);
 - [ ] **Consistent shortcuts and menus across platforms** (the Windows build is still
   experimental, macOS is not supported);
-- [ ] **Internationalization** (Chinese / English UI);
+- [x] **Internationalization**: Chinese and English, following the system by default, switchable live in
+  the settings (0.1.8);
 - [x] **Beginner-friendly editing**: insert heading levels, lists, code blocks, tables,
   links and images from a context menu and the Edit menu, without remembering the syntax;
 - [x] **Image and Mermaid zoom**: click to open a scalable, full-size view;
@@ -632,12 +713,12 @@ Checkboxes mark what the current version already supports.
 - [x] **Customizable shortcuts**: every shortcut (including actions without a default key)
   can be recorded to your own combination in the settings page, with collision hints and a
   per-row or whole-page reset;
-- [ ] **Language option in settings** (together with internationalization);
+- [x] **Language option in settings** (0.1.8, together with internationalization);
 - [x] **Syntax highlighting in code blocks** (SQL, Rust, C, Python, JavaScript, JSON, Bash,
   TOML and other common languages; identical in reading and editing modes);
 - [x] **Convenient fence input**: typing ``` closes the fence automatically, Backspace
   deletes the pair, the caret blinks and the mode switch is icon-based (0.1.2);
-- [x] **Command line and AI assistants**: window-less conversions, web page → Markdown, an MCP server
+- [x] **Command line and AI assistants** (0.1.8): window-less conversions, web page → Markdown, an MCP server
   and a skill file; commands and snippets are one click away in the settings page.
 
 The other known gaps (table row/column commands, `[[note]]` wiki-link navigation, macOS

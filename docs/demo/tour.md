@@ -15,7 +15,7 @@
 
 ```rust
 fn main() {
-    println!("Hello, typmark!");
+    println!("Hello, typemark!");
 }
 ```
 

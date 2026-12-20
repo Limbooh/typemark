@@ -57,7 +57,7 @@ flowchart TD
 ```mermaid
 sequenceDiagram
     participant U as 用户
-    participant T as typmark
+    participant T as typemark
     participant G as GPU
     U->>T: 打开文档
     T->>T: 解析、排版

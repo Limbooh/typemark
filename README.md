@@ -12,11 +12,11 @@ built with Zed's [GPUI](https://gpui.rs) framework.*
 
 **[English](README.en.md)**
 
-### 下载 v0.1.6
+### 下载 v0.1.8
 
-**[Linux 安装程序（.run）](https://gitee.com/limbooh/typemark/releases/download/v0.1.6/typemark-v0.1.6-linux-x64-setup.run)**
-· [Linux 免安装（.tar.gz）](https://gitee.com/limbooh/typemark/releases/download/v0.1.6/typemark-v0.1.6-linux-x64.tar.gz)
-· **[Windows 安装程序（.exe）](https://gitee.com/limbooh/typemark/releases/download/v0.1.6/typemark-v0.1.6-windows-x64-setup.exe)**
+**[Linux 安装程序（.run）](https://gitee.com/limbooh/typemark/releases/download/v0.1.8/typemark-v0.1.8-linux-x64-setup.run)**
+· [Linux 免安装（.tar.gz）](https://gitee.com/limbooh/typemark/releases/download/v0.1.8/typemark-v0.1.8-linux-x64.tar.gz)
+· **[Windows 安装程序（.exe）](https://gitee.com/limbooh/typemark/releases/download/v0.1.8/typemark-v0.1.8-windows-x64-setup.exe)**
 · [全部版本](https://gitee.com/limbooh/typemark/releases)
 
 </div>
@@ -28,9 +28,20 @@ built with Zed's [GPUI](https://gpui.rs) framework.*
 typemark 选了第三条路——**默认就是排好版的纸**，想改哪里，点进去直接改，
 其余内容保持渲染不动。单二进制、原生窗口、GPU 直渲。
 
+## v0.1.8 更新了什么
+
+- **AI 助手支持**：typemark 能当 MCP 服务器，也能一条命令装好技能文件。对 Claude Code、Codex、Cursor
+  这些助手说一句"把这份 Markdown 导出成 PDF""把这个 Word 转成 Markdown 再总结"，它自己调用 typemark 完成——
+  你不用开窗口，不用装 Pandoc / LaTeX / Node；17 家助手外加多家共用的通用目录，一共 18 套现成预设
+  （[命令行与 AI 助手](#命令行与-ai-助手)）；
+- **命令行**：`typemark export` / `import` / `clip` 在终端、脚本和 CI 里转换文档、把网页存成 Markdown，
+  结果和"文件"菜单里的导入、导出一致；
+- **中英双语**：界面、菜单、命令行帮助和报错都有简体中文和英文，默认跟随系统，设置里改了立即生效
+  （[界面语言](#界面语言)）。
+
 ## 比 Typora 强在哪
 
-typmark 的阅读排版和 Live Preview 交互都学自 Typora；下面这几件事，做得更进一步。
+typemark 的阅读排版和 Live Preview 交互都学自 Typora；下面这几件事，做得更进一步。
 
 ### 公式能原样带进 Word，不用装 Pandoc
 
@@ -40,7 +51,7 @@ typmark 的阅读排版和 Live Preview 交互都学自 Typora；下面这几件
 反过来也行：Word 文档里的公式对象，导入后变回 LaTeX。
 
 Typora 的公式由 MathJax 渲染；要把带公式的文档导出成 Word、或导入 `.docx`，得先装 Pandoc。
-typmark 的 LaTeX ↔ Word 公式转换是自己实现的，单个可执行文件，不需要任何外部程序。
+typemark 的 LaTeX ↔ Word 公式转换是自己实现的，单个可执行文件，不需要任何外部程序。
 
 <img src="docs/screenshots/formula.png" alt="公式排版：行内公式、求和、积分、矩阵、分段函数、多行推导" width="100%">
 
@@ -48,7 +59,7 @@ typmark 的 LaTeX ↔ Word 公式转换是自己实现的，单个可执行文�
 
 <div align="center"><img src="docs/screenshots/formula-menu.png" alt="右键公式：复制 LaTeX、复制为 Word 公式" width="600"></div>
 
-想亲手试：用 typmark 打开 [docs/demo/formulas.md](docs/demo/formulas.md)，导出成 Word 看看。
+想亲手试：用 typemark 打开 [docs/demo/formulas.md](docs/demo/formulas.md)，导出成 Word 看看。
 Word 里的效果目前只在 LibreOffice 里验证过，见[已知限制](#已知限制)。
 
 ### 导入、导出不依赖 Pandoc
@@ -58,21 +69,21 @@ Word 里的效果目前只在 LibreOffice 里验证过，见[已知限制](#已�
 - **导入** Word（`.docx`）、HTML、PDF，转成 Markdown 写在源文件旁边并打开。Word 里的标题、列表、
   表格、公式（转回 LaTeX）、脚注、图片都带得走；PDF 能取到文字，并按版面认出标题层级。
 
-Typora 里 Word 的导入导出都要先装 Pandoc，PDF 只能导出、不能导入。typmark 的转换全在进程内
+Typora 里 Word 的导入导出都要先装 Pandoc，PDF 只能导出、不能导入。typemark 的转换全在进程内
 完成，装好就能用。
 
 <img src="docs/screenshots/export.png" alt="同一份文档导出的 PDF（左）和 Word（右，在 LibreOffice 里打开）" width="100%">
 
 *同一份文档导出的 PDF（左）和 Word（右，在 LibreOffice 里打开）。*
 
-<img src="docs/screenshots/import.png" alt="Word 文档（左，LibreOffice Writer）导入 typmark 后的 Markdown（右）" width="100%">
+<img src="docs/screenshots/import.png" alt="Word 文档（左，LibreOffice Writer）导入 typemark 后的 Markdown（右）" width="100%">
 
-*左：`fourier-notes.docx` 在 LibreOffice Writer 里，公式是 Word 的公式对象；右：typmark 导入后生成的
+*左：`fourier-notes.docx` 在 LibreOffice Writer 里，公式是 Word 的公式对象；右：typemark 导入后生成的
 Markdown，公式变回 LaTeX。*
 
 ### 一个进程，常驻内存不到 100 MB
 
-typmark 是原生的单进程程序：打开这份 README，常驻内存约 74 MB（系统监视器里显示的数字），启动
+typemark 是原生的单进程程序：打开这份 README，常驻内存约 74 MB（系统监视器里显示的数字），启动
 0.23 秒。Typora 基于 Electron：同一份文档要 7–8 个进程、约 700 MB，启动 0.67 秒。测量方法和完整
 数据见[性能对比](#性能对比typemark-与-typora)——几 MB 的超大文档内存会跟着涨，那里也写了。
 
@@ -87,9 +98,9 @@ Typora 也能改菜单栏命令的快捷键，但 Windows / Linux 上要手改 `
 
 ### MIT 开源
 
-Typora 闭源、付费；typmark 是 MIT 协议的开源软件，免费使用，欢迎提 issue 和 PR。
+Typora 闭源、付费；typemark 是 MIT 协议的开源软件，免费使用，欢迎提 issue 和 PR。
 
-话说回来，Typora 的功能面宽得多（多标签、图片上传、主题和插件生态），三个平台都成熟；typmark
+话说回来，Typora 的功能面宽得多（多标签、图片上传、主题和插件生态），三个平台都成熟；typemark
 目前只做 Linux 和 Windows，Windows 版还是实验性质。
 
 ## 特性
@@ -159,6 +170,21 @@ Typora 闭源、付费；typmark 是 MIT 协议的开源软件，免费使用，
   保存确认（保存并退出 / 不保存 / 取消，保存失败会显示原因并可重试）；打开、另存为
   走系统原生的文件对话框。
 
+**命令行与 AI 助手**
+
+- **不开窗口也能转**：`typemark export` / `import` / `clip` 在终端、脚本、CI 里转换文档、把网页存成
+  Markdown，用的就是"文件"菜单里导入、导出的那一套代码，结果一致；退出码和 `--json` 方便脚本判断；
+- **AI 助手直接调用**：`typemark mcp` 是一个 MCP 服务器（文档互转、网页存成 Markdown、版本与格式信息
+  三个工具），`typemark skill install` 一条命令装好技能文件；Claude Code、Codex、Cursor、Gemini CLI、
+  OpenCode、GitHub Copilot、ZCode 等 17 家助手外加通用目录都有现成预设，设置页"命令行与 AI"里选好助手，
+  命令和配置片段一键复制；
+- **只做转换**：MCP 服务器不开窗口，typemark 也不替你改助手的配置文件。
+
+**界面语言**
+
+- **中英双语**：界面、菜单、命令行帮助和报错都有简体中文和英文；默认跟随系统，设置 → 外观 → 通用 →
+  语言里选固定的语言，改了立即生效并记住（配置项 `language`）。
+
 **底层**
 
 - **GPU 渲染**：Zed 官方 GPUI 0.3 框架，wgpu 后端走 Vulkan（Wayland / X11）；
@@ -173,10 +199,7 @@ Typora 闭源、付费；typmark 是 MIT 协议的开源软件，免费使用，
 - **零运行时依赖**：单个 55MB 的二进制（按体积优化、去符号），Mermaid 不需要 Node，公式排版引擎
   （typst、mitex 规范和数学字体）也编在里面，不需要 LaTeX 发行版或浏览器；图片解码自带；
   语法高亮是内置的
-  轻量词法分析，不引第三方解析器也不嵌 WebView；
-- **不开窗口也能用**：命令行转换文档、把网页存成 Markdown，还能当 MCP 服务器、给 AI 助手装技能文件
-  （见[命令行与 AI 助手](#命令行与-ai-助手)）；
-- **中英双语**：界面、命令行帮助和报错都有简体中文和英文两种；设置里选语言或者跟随系统，改了立即生效。
+  轻量词法分析，不引第三方解析器也不嵌 WebView。
 
 <div align="center">
 
@@ -188,11 +211,11 @@ Typora 闭源、付费；typmark 是 MIT 协议的开源软件，免费使用，
 
 ## 性能对比：typemark 与 Typora
 
-同一台机器、同一份文档、各自的默认设置和默认窗口大小；Typora 于 2026-12-19、typmark 于 2026-12-20
-实测：Arch Linux（内核 7.3.6）、KDE Plasma 6.8 Wayland、i5-13420H / 32GB / Intel 核显，typmark 0.1.6
+同一台机器、同一份文档、各自的默认设置和默认窗口大小；Typora 于 2026-12-19、typemark 于 2026-12-20
+实测：Arch Linux（内核 7.3.6）、KDE Plasma 6.8 Wayland、i5-13420H / 32GB / Intel 核显，typemark 0.1.6
 对 Typora 1.14.9（Electron 42）。
 
-| 指标 | typmark | Typora |
+| 指标 | typemark | Typora |
 | --- | --- | --- |
 | 安装体积 | 55 MB（单个可执行文件） | 405 MB |
 | 进程数 | 1 | 7–8 |
@@ -204,24 +227,24 @@ Typora 闭源、付费；typmark 是 MIT 协议的开源软件，免费使用，
 | 内存（RSS）：0.94 MB / 12,420 块的文档 | **约 81 MB** | 未单独记录 |
 
 - **启动**：从进程启动到合成器显示窗口，文件缓存已热，取 10 次（大文档 5 次）的中位数。
-  typmark 窗口出现时文档已经排好版；Typora 打开大文档时窗口先出现，之后还在渲染
+  typemark 窗口出现时文档已经排好版；Typora 打开大文档时窗口先出现，之后还在渲染
   （头三秒的 CPU 占用约 180%、115%、59%），实测启动后约 6 秒才降到 10% 以下（上一次测是 7–10 秒）。
 - **内存**：窗口静置后的进程树 PSS 合计，共享库按比例分摊到各进程。RSS 是系统监视器里显示的
   常驻内存，共享页整个算进来、不摊派，所以比 PSS 大；Typora 的 RSS 没有单独记录（只会比它的 PSS
-  更大）。typmark 的 PSS 里约 16 MB（大文档约 27 MB）是进程私有的匿名内存，其余是二进制（约 33 MB）、
+  更大）。typemark 的 PSS 里约 16 MB（大文档约 27 MB）是进程私有的匿名内存，其余是二进制（约 33 MB）、
   字体文件的映射页（约 10 MB）、Vulkan 驱动（约 4 MB）和少量系统库，开多个窗口时共享。共享页按
-  进程数分摊，同一台机器上别的程序开着关着，typmark 的 PSS 会跟着浮动十几到二十几 MB——比较两个
+  进程数分摊，同一台机器上别的程序开着关着，typemark 的 PSS 会跟着浮动十几到二十几 MB——比较两个
   版本要在同一时段交替着测。
 - **内存与文档大小**：源文件超过 1 MB 以后大约每 MB 多占 10 MB（5.66 MB 的文档 RSS 约 130 MB），
   这部分是文档模型本身，和渲染无关。
-- **空闲 CPU**（窗口可见、静置 20 秒）：打开上面那份带截图的 README 时 typmark 约 0%，
+- **空闲 CPU**（窗口可见、静置 20 秒）：打开上面那份带截图的 README 时 typemark 约 0%，
   Typora 约 12–15%（2026-12-18 实测）；把文档里的图片去掉后两者都接近 0。窗口不在屏幕上合成时
   （比如锁屏）Typora 也会降到 1% 以下——2026-12-19 这次重测就是在锁屏状态下跑的，
   Typora 读到 0.4%–0.6%。
 - **口径**：数据只代表这一台机器和这两个版本。Typora 的功能面宽得多（插件、导出、多标签
   等），这里比的只是"打开并阅读一份 Markdown 文档"。
 - **复现**：测量脚本、样例文档与完整步骤在 [benchmarks/](benchmarks/)，一条命令即可复核。
-- **和 0.1.1 比**：0.1.1 的 typmark 是 42 MB、PSS 约 83 MB。0.1.2 之后加进了公式排版（typst + mitex）、
+- **和 0.1.1 比**：0.1.1 的 typemark 是 42 MB、PSS 约 83 MB。0.1.2 之后加进了公式排版（typst + mitex）、
   设置页和导入导出，默认优化设置下二进制是 96 MB（去符号后 79 MB）；发布配置改成按体积优化
   （`opt-level = "z"`、fat LTO、去符号）之后是 55 MB，代价是启动慢了几十毫秒（见"构建细节"）。
   内存中途走过一段弯路，分两步降了回来：
@@ -242,9 +265,9 @@ Typora 闭源、付费；typmark 是 MIT 协议的开源软件，免费使用，
 从 [Releases](https://gitee.com/limbooh/typemark/releases) 下载 `typemark-v<版本>-linux-x64-setup.run`：
 
 ```bash
-chmod +x typemark-v0.1.6-linux-x64-setup.run
-./typemark-v0.1.6-linux-x64-setup.run          # 装到 ~/.local，不需要 root
-sudo ./typemark-v0.1.6-linux-x64-setup.run     # 或装到 /usr/local，所有用户可用
+chmod +x typemark-v0.1.8-linux-x64-setup.run
+./typemark-v0.1.8-linux-x64-setup.run          # 装到 ~/.local，不需要 root
+sudo ./typemark-v0.1.8-linux-x64-setup.run     # 或装到 /usr/local，所有用户可用
 ```
 
 安装程序会做这些事：把 `typemark` 放进 PATH（`~/.local/bin` 或 `/usr/local/bin`）；安装桌面入口
@@ -360,7 +383,14 @@ typemark --selfcheck # 不开窗的纯逻辑自检（解析 + 元素树构建）
 
 ## 命令行与 AI 助手
 
-不开窗口也能用：转换文档、把网页存成 Markdown，都能在终端和脚本里跑，也可以交给 AI 助手调用。
+typemark 的转换不只在窗口里：导入、导出的那一套代码可以从命令行调用，也可以交给 AI 助手调用。方便在：
+
+- **批量、自动化**：终端、shell 脚本、CI 里直接转，不用一个一个打开文件点菜单；
+- **结果和窗口里一样**：PDF 的公式、表格、代码高亮和阅读时看到的一致，HTML、Word 也走同一套转换；
+  不依赖 Pandoc、LaTeX 发行版、Node 或浏览器，装了 typemark 就有；
+- **AI 助手替你干活**：对助手说一句话，它自己调用 typemark，不用你先导出、再把文件交给它。
+
+### 命令行
 
 ```bash
 typemark export 笔记.md                      # Markdown → PDF（不给 --to 就是 PDF；也可以 --to html / --to docx）
@@ -380,23 +410,62 @@ typemark clip https://example.com/posts/hello -o hello.md   # 网页 → Markdow
 - 退出码：`0` 成功，`1` 转换或下载失败，`2` 参数写错了；原因写在标准错误输出里。
   `typemark <子命令> --help` 看全部选项。
 
-给 AI 助手用有两种接法。设置里的"命令行与 AI"页先选助手，再把命令和配置片段一键复制：
+### 交给 AI 助手
 
-- **MCP 服务器**：`typemark mcp` 在标准输入输出上跑一个 MCP 服务器，提供三个工具——
-  `convert_document`（文档互转）、`url_to_markdown`（网页存成 Markdown）、`typemark_info`（版本、支持的格式、
-  各家助手的登记预设）。它只做转换和存网页，不会打开窗口。登记写法各家不同：`typemark skill mcp --for <助手>`
-  给出那一家的（Claude Code、Codex、Cursor、Gemini CLI、OpenCode、GitHub Copilot、ZCode 等，`typemark skill list`
-  看全部），下面是读 `mcpServers` 配置段的客户端的写法：
+typemark 装好以后，对助手说一句话就行：
 
-  ```json
-  { "mcpServers": { "typemark": { "command": "typemark", "args": ["mcp"] } } }
-  ```
+| 你对助手说                                 | 助手调用 typemark                      |
+| ------------------------------------------ | -------------------------------------- |
+| "把 README.md 导出成 PDF"                  | `typemark export README.md`            |
+| "把这份 Word 转成 Markdown，总结一下要点"  | `typemark import 报告.docx`            |
+| "把这篇文章存进笔记库"                     | `typemark clip <网址> -o 笔记/文章.md` |
 
-- **技能文件**：`typemark skill install` 把一份 SKILL.md 写进 `~/.agents/skills/typemark/`（按 Agent Skills
-  的约定放，支持这个约定的助手会自己发现），里面写明了命令、例子和限制。`typemark skill install --for claude`
-  则落到那一家的技能目录（这里是 `~/.claude/skills/typemark/`），文件里登记 MCP 的写法也换成它的。
-  `typemark skill show` 直接把文件内容打印出来。typemark 只负责把文件放到位、把写法摆出来，不会替你改助手的
-  配置文件。
+助手得先知道有 typemark 可用。有两种接法，可以都接：
+
+- **技能文件**（最省事）：`typemark skill install` 把一份 SKILL.md 写进 `~/.agents/skills/typemark/`
+  （Agent Skills 的约定，支持这个约定的助手会自己发现），里面写明了命令、例子和限制——助手就知道什么时候
+  该用 typemark、怎么用。重启助手或让它重新加载技能后生效。
+- **MCP 服务器**：`typemark mcp` 在标准输入输出上跑一个 MCP 服务器，提供三个工具——`convert_document`
+  （文档互转）、`url_to_markdown`（网页存成 Markdown）、`typemark_info`（版本、支持的格式、各家助手的登记预设）。
+  登记以后这三个工具常驻在助手里，助手调用完直接拿到结果。
+
+每家助手读技能的目录、登记 MCP 的写法都不一样，所以 typemark 自带预设——Claude Code、Codex、Cursor、
+Gemini CLI、OpenCode、GitHub Copilot、Windsurf、Kiro、Cline、Roo Code、Goose、Amp、Factory Droid、TRAE、
+Qwen Code、Kimi CLI、ZCode 这 17 家，外加多家共用的通用目录。`--for` 选一家，文件落到它的目录，
+写法换成它的：
+
+```bash
+typemark skill list                    # 每家助手读技能的目录、登记 MCP 的位置
+typemark skill install --for claude    # 装进 ~/.claude/skills/typemark/
+typemark skill mcp --for codex         # 打印这一家登记 MCP 的写法：codex mcp add typemark -- typemark mcp
+typemark skill mcp --for cursor        # 没有登记命令的，给可以直接粘的配置片段（JSON / TOML / YAML）
+typemark skill show --for zcode        # 把生成的 SKILL.md 打印出来看
+```
+
+不想敲命令也行：**设置 → 命令行与 AI** 里选好助手，启动命令、配置片段、登记命令都能一键复制，技能文件
+点一下"安装技能文件"就写到位；这一页还列着导出、导入、网页存成 Markdown 的命令行写法。
+
+按 `mcpServers` 配置段登记的客户端（Cursor、Kiro 这类）写法如下，其他家的以 `typemark skill mcp --for`
+的输出为准：
+
+```json
+{ "mcpServers": { "typemark": { "command": "typemark", "args": ["mcp"] } } }
+```
+
+typemark 只负责把文件放到位、把写法摆出来：不会替你改助手的配置文件；MCP 服务器也只做转换和存网页，
+不开窗口。
+
+## 界面语言
+
+界面、菜单、设置页、命令行帮助和报错都有**简体中文**和**英文**两种。
+
+- 默认**跟随系统**：Linux 看 `LANGUAGE`、`LC_ALL`、`LC_MESSAGES`、`LANG`，Windows 看当前用户的界面语言；
+  系统是中文就用中文，是别的语言就用英文；
+- 想固定一种：**设置 → 外观 → 通用 → 语言**里选"简体中文"或"English"，改了立即生效并记住，不用重启；
+  对应配置文件里的 `language = "zh-CN"` 或 `"en"`（不写、或写 `"system"`，就是跟随系统）；
+- 切换只换界面文字：打开的文档不动；还没打开过文件时，内置示例换成对应语言的那一份；
+- 命令行、MCP 服务器和 `typemark skill` 生成的技能文件用的是同一个语言设置：想给只认英文的助手一份英文的
+  技能文件，可以临时 `LC_ALL=en_US.UTF-8 typemark skill show`（前提是 `language` 跟随系统）。
 
 ## 配置
 
@@ -503,7 +572,7 @@ GPUI 不内置文本输入控件，typemark 自己实现了光标、选区、增
 - [ ] **自定义主题**：用 CSS 文件定义配色与字体；
 - [x] **导出 PDF / HTML / Word**，**导入 HTML / Word / PDF**（Word 公式两个方向都是原生公式）；
 - [ ] **多端一致的快捷键与菜单**（Windows 版仍是实验性质，macOS 未适配）；
-- [ ] **界面国际化**（中文 / 英文）；
+- [x] **界面国际化**：中英双语，默认跟随系统，设置里即时切换（0.1.8）；
 - [x] **对不熟悉 Markdown 语法的用户友好的编辑**：右键菜单和"编辑"菜单里直接插入标题级别、
   列表、代码块、表格、链接、图片；
 - [x] **图片与 Mermaid 图表放大**：点击弹出可缩放的大图窗口；
@@ -511,12 +580,12 @@ GPUI 不内置文本输入控件，typemark 自己实现了光标、选区、增
   默认附件目录在界面里改，存进配置文件；
 - [x] **自定义快捷键**：每条快捷键（含默认没绑键的动作）都能在设置页里录成自己的组合键，
   撞车的按键有提示，可单独或整页恢复默认；
-- [ ] **设置里的语言选项**（随国际化一起做）；
+- [x] **设置里的语言选项**（0.1.8，随国际化一起做）；
 - [x] **代码块语法高亮**（SQL、Rust、C、Python、JavaScript、JSON、Bash、TOML 等常用语言，
   阅读态与编辑态一致）；
 - [x] **顺手的围栏输入**：敲出 ``` 自动补闭合围栏、退格成对删除，光标闪烁与图标化
   的模式切换（0.1.2）；
-- [x] **命令行与 AI 助手**：不开窗口的格式转换、把网页存成 Markdown、MCP 服务器、技能文件，
+- [x] **命令行与 AI 助手**（0.1.8）：不开窗口的格式转换、把网页存成 Markdown、MCP 服务器、技能文件，
   设置页里能一键复制命令和配置。
 
 其余已知短板（表格的行列命令、`[[笔记]]` 双链跳转、macOS 适配等）见[已知限制](#已知限制)。
