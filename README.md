@@ -362,35 +362,40 @@ typemark --selfcheck # 不开窗的纯逻辑自检（解析 + 元素树构建）
 不开窗口也能用：转换文档、把网页存成 Markdown，都能在终端和脚本里跑，也可以交给 AI 助手调用。
 
 ```bash
-typemark convert 笔记.md --to pdf           # Markdown → PDF（也可以 --to html / --to docx）
-typemark convert a.md b.md --to html         # 一次转多个
-typemark convert 报告.docx -o 报告.md         # Word → Markdown（HTML、PDF 同理，只取内容和结构）
-cat a.md | typemark convert - --to html -o -  # 走管道：标准输入进，标准输出出
-typemark url https://example.com/posts/hello -o hello.md   # 网页 → Markdown
+typemark export 笔记.md                      # Markdown → PDF（不给 --to 就是 PDF；也可以 --to html / --to docx）
+typemark import 报告.docx                    # Word → Markdown（HTML、PDF 同理，只取内容和结构）
+cat a.md | typemark export - -o -            # 走管道：标准输入进，标准输出出（按 HTML）
+typemark clip https://example.com/posts/hello -o hello.md   # 网页 → Markdown
 ```
 
-- `convert`：Markdown 转 PDF / HTML / Word，HTML / Word / PDF 转回 Markdown，用的就是"文件"菜单里
-  导入、导出的那一套。不给 `-o` 时输出写在输入文件旁边，只换扩展名；已存在的文件要加 `--force` 才覆盖；
+- `export` / `import`：`convert` 的两个简写，方向明确时写起来更短——`export` 只从 Markdown 往外转
+  （PDF / HTML / Word，不给 `--to` 就是 PDF），`import` 只把 HTML / Word / PDF 转成 Markdown。
+- `convert`：两个方向都能转，用的就是"文件"菜单里导入、导出的那一套。Markdown 输入必须写 `--to`。
+  不给 `-o` 时输出写在输入文件旁边，只换扩展名；已存在的文件要加 `--force` 才覆盖；
   `--json` 把结果按 JSON 输出，给程序读。
-- `url`：下载网页，只留文章正文（导航、侧栏、页脚、分享、评论都去掉），相对链接补成绝对地址，
+- `url`（别名 `clip`）：下载网页，只留文章正文（导航、侧栏、页脚、分享都去掉），相对链接补成绝对地址，
   标题、来源、作者、发布时间写进文档开头的属性区；地址是 PDF 时按 PDF 导入。下载走环境变量里的代理
   （`HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` / `NO_PROXY`）。网页里的图片不下载，保持绝对地址。
 - 退出码：`0` 成功，`1` 转换或下载失败，`2` 参数写错了；原因写在标准错误输出里。
   `typemark <子命令> --help` 看全部选项。
 
-给 AI 助手用有两种接法。设置里的"命令行与 AI"页把命令和配置都摆出来了，一键复制：
+给 AI 助手用有两种接法。设置里的"命令行与 AI"页先选助手，再把命令和配置片段一键复制：
 
 - **MCP 服务器**：`typemark mcp` 在标准输入输出上跑一个 MCP 服务器，提供三个工具——
-  `convert_document`（文档互转）、`url_to_markdown`（网页存成 Markdown）、`typemark_info`（版本与支持的格式）。
-  在助手的 MCP 配置里登记（以读 `mcpServers` 配置段的客户端为例）：
+  `convert_document`（文档互转）、`url_to_markdown`（网页存成 Markdown）、`typemark_info`（版本、支持的格式、
+  各家助手的登记预设）。它只做转换和存网页，不会打开窗口。登记写法各家不同：`typemark skill mcp --for <助手>`
+  给出那一家的（Claude Code、Codex、Cursor、Gemini CLI、OpenCode、GitHub Copilot、ZCode 等，`typemark skill list`
+  看全部），下面是读 `mcpServers` 配置段的客户端的写法：
 
   ```json
   { "mcpServers": { "typemark": { "command": "typemark", "args": ["mcp"] } } }
   ```
 
 - **技能文件**：`typemark skill install` 把一份 SKILL.md 写进 `~/.agents/skills/typemark/`（按 Agent Skills
-  的约定放，支持这个约定的助手会自己发现），里面写明了命令、例子和限制；别的助手用 `--dir` 指到它读技能的
-  目录。`typemark skill show` 直接把文件内容打印出来。
+  的约定放，支持这个约定的助手会自己发现），里面写明了命令、例子和限制。`typemark skill install --for claude`
+  则落到那一家的技能目录（这里是 `~/.claude/skills/typemark/`），文件里登记 MCP 的写法也换成它的。
+  `typemark skill show` 直接把文件内容打印出来。typemark 只负责把文件放到位、把写法摆出来，不会替你改助手的
+  配置文件。
 
 ## 配置
 
@@ -546,9 +551,20 @@ GPUI 不内置文本输入控件，typemark 自己实现了光标、选区、增
   折到下一行接着画；偏高的行内公式（`\dfrac`、行内的小矩阵）略微缩小，带下括号的这种缩到七成仍
   放不下时显示源码；块级公式比阅读列还宽时等比缩小；`\xrightarrow` 这类带标注的箭头不随标注拉长；
   不支持的命令（如 `\begin{Vmatrix}`）按源码显示并提示；
-- 命令行的网页转 Markdown 靠的是页面结构上的规律：正文容器按 class / id 里的常见词和链接比例来认，
-  版式特别的页面可能多留下一点导航文字；靠脚本生成内容的页面（单页应用）转出来几乎是空的，这时会给出警告。
-  Windows 上的命令行输出（从终端借控制台那一段）没有在真实 Windows 上验证过。
+- 命令行、MCP 和技能文件的限制：
+  - 只在 Linux 上实测过；Windows 上的命令行输出（从终端借控制台那一段）没有在真实 Windows 上验证过，
+    macOS 没有构建；
+  - 转换用的就是"文件"菜单里导入、导出的代码，上面关于导入、导出的限制原样适用：PDF 导入只拿得到文字，
+    图片和表格带不过来；Word、HTML 只取内容和结构；
+  - 网页转 Markdown 靠的是页面结构上的规律：正文容器按 class / id 里的常见词和链接比例来认，版式特别的
+    页面可能多留下一点导航文字；靠脚本生成内容的页面（单页应用）转出来几乎是空的，这时会给出警告；
+    要登录的页面给出警告，被人机验证拦下的页面直接报错，都不重试；网页里的图片不下载，保持绝对地址
+    （Word 里的图片会解出来，放进附件目录）；
+  - MCP 服务器只做转换和存网页，不会打开图形界面，也没有"用 typemark 打开这个文件"的工具；文字结果
+    随 `preview` 只带回开头一段，全文要写成文件再读；
+  - 技能文件只是一份 SKILL.md，靠助手自己读懂去调用命令行，不带脚本；各家助手读技能的目录和登记 MCP
+    的写法以它们的官方文档为准，typemark 的预设只是把位置和写法摆出来、帮忙把文件放到位，不会替你改
+    助手的配置文件。
 
 ## 相关项目
 

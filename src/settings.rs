@@ -1,7 +1,7 @@
 //! 设置页:Zed 风格 —— 左侧分类和搜索框,右侧每一项是"名称 + 说明 + 控件"。
 //! 控件来自 gpui-component(开关、下拉、输入框、滑块),改动即时生效并写回配置文件。
 //! "快捷键"页里每条绑定一行,点右侧的按键录制新按键(录入、冲突检测、恢复默认都在 keybind 模块)。
-//! "命令行与 AI"页把不开窗口的转换命令、MCP 服务器的接法、技能文件的安装摆出来,命令一键复制。
+//! "命令行与 AI"页按所选的助手摆出 MCP 的登记写法、技能文件的安装位置,以及不开窗口的转换命令,都能一键复制。
 
 use std::collections::BTreeMap;
 
@@ -256,16 +256,17 @@ fn copy_button(id: &'static str, text: SharedString, viewer: Entity<Viewer>) -> 
         })
 }
 
-/// "安装技能文件"按钮:把 SKILL.md 写进 ~/.agents/skills/typemark,结果在右上角提示。
-fn install_skill_field() -> SettingField<SharedString> {
+/// "安装技能文件"按钮:把 SKILL.md 写进所选助手读技能的目录,结果在右上角提示。
+fn install_skill_field(assistant: &'static str) -> SettingField<SharedString> {
     SettingField::render(|_, _, _| {
+        let assistant = typemark::cli::skill::Assistant::find(assistant);
         Button::new("skill-install-button")
             .label("安装技能文件")
             .outline()
             .small()
-            .on_click(|_, window, cx| {
-                let note = match typemark::cli::skill::install(None) {
-                    Ok(path) => Notification::success(format!("技能文件已写入 {}", path.display())),
+            .on_click(move |_, window, cx| {
+                let note = match typemark::cli::skill::install(assistant, None) {
+                    Ok(path) => Notification::success(format!("技能文件已写入 {}，助手重启或重新加载技能后生效", path.display())),
                     Err(err) => Notification::warning(err),
                 };
                 window.push_notification(note, cx);
@@ -274,69 +275,112 @@ fn install_skill_field() -> SettingField<SharedString> {
     })
 }
 
-/// "命令行与 AI"页:不开窗口的转换命令、MCP 服务器的接法、给 AI 助手的技能文件。
-fn command_page(entity: &Entity<Viewer>) -> SettingPage {
+/// "给哪个助手"的下拉:换掉之后,MCP 片段和技能文件的落点都跟着变。
+fn assistant_field(entity: &Entity<Viewer>) -> SettingField<SharedString> {
+    let choices = typemark::cli::skill::ASSISTANTS.iter().map(|assistant| (assistant.id.into(), assistant.name.into())).collect();
+    SettingField::dropdown(
+        choices,
+        {
+            let v = entity.clone();
+            move |cx: &App| v.read(cx).cli_assistant.into()
+        },
+        {
+            let v = entity.clone();
+            move |value: SharedString, cx: &mut App| {
+                if let Some(assistant) = typemark::cli::skill::Assistant::find(&value) {
+                    let _ = v.update(cx, |viewer, cx| viewer.set_cli_assistant(assistant.id, cx));
+                }
+            }
+        },
+    )
+}
+
+/// "命令行与 AI"页:给哪个助手、MCP 服务器的接法、技能文件的安装、不开窗口的转换命令。
+fn command_page(viewer: &Viewer, cx: &Context<Viewer>) -> SettingPage {
+    let entity = cx.entity();
     let exe = typemark::cli::mcp::executable();
-    let config = serde_json::to_string_pretty(&typemark::cli::mcp::mcp_config()).unwrap_or_default();
-    let skill_dir = typemark::cli::skill::default_dir();
+    let assistant = typemark::cli::skill::Assistant::find(viewer.cli_assistant).unwrap_or(&typemark::cli::skill::ASSISTANTS[0]);
+    let for_arg = if assistant.id == "generic" { String::new() } else { format!(" --for {}", assistant.id) };
     SettingPage::new("命令行与 AI")
         .default_open(true)
         .description("typemark 能不开窗口地转换文档、把网页存成 Markdown。AI 助手通过 MCP 服务器或技能文件调用这些命令。")
+        .group(
+            SettingGroup::new().item(
+                SettingItem::new("助手", assistant_field(&entity))
+                    .id("assistant")
+                    .keywords(["助手", "ai", "assistant", "agent", "claude", "codex", "cursor", "gemini", "opencode", "zcode", "mcp", "skill"])
+                    .description("下面 MCP 的登记写法和技能文件的落点按它来换；没列到的选“通用”，再照它自己的文档调整位置。"),
+            ),
+        )
         .groups([
             SettingGroup::new()
                 .title("MCP 服务器")
                 .item(
-                    SettingItem::new("启动命令", command_field(format!("{exe} mcp"), "mcp-command", entity))
+                    SettingItem::new("启动命令", command_field(format!("{exe} mcp"), "mcp-command", &entity))
                         .layout(Axis::Vertical)
                         .id("mcp-command")
                         .keywords(["mcp", "服务器", "server", "ai", "助手", "agent"])
                         .description("在 AI 助手的 MCP 配置里填上这条命令，它就能让 typemark 转换文档、把网页存成 Markdown。"),
                 )
                 .item(
-                    SettingItem::new("配置片段", code_field(config, "mcp-config", entity))
+                    SettingItem::new("配置片段", code_field(assistant.mcp_snippet(), "mcp-config", &entity))
                         .layout(Axis::Vertical)
                         .id("mcp-config")
                         .keywords(["mcp", "json", "配置", "config", "ai", "助手", "agent"])
-                        .description("以读 mcpServers 配置段的客户端为例，别的助手换成它自己的写法。"),
+                        .description(format!("{}。typemark 不会替你改助手的配置文件，也不会打开窗口。", assistant.mcp_where())),
                 )
+                .items(assistant.mcp_command().map(|command| {
+                    SettingItem::new("登记命令", command_field(command, "mcp-add", &entity))
+                        .layout(Axis::Vertical)
+                        .id("mcp-add")
+                        .keywords(["mcp", "登记", "add", "命令", "claude", "codex", "gemini", "opencode", "copilot", "droid", "kimi"])
+                        .description(format!("运行一次就登记好，不用手改配置文件。{}", assistant.note()))
+                }))
                 .item(info_row(
                     "提供的工具",
-                    "convert_document（文档互转）、url_to_markdown（网页存成 Markdown）、typemark_info（版本与支持的格式）".into(),
+                    "convert_document（文档互转）、url_to_markdown（网页存成 Markdown）、typemark_info（版本、支持的格式、各家助手的登记预设）".into(),
                 )),
             SettingGroup::new()
                 .title("技能文件")
                 .item(
-                    SettingItem::new("安装", install_skill_field())
+                    SettingItem::new("安装", install_skill_field(assistant.id))
                         .layout(Axis::Vertical)
                         .id("skill-install")
                         .keywords(["skill", "技能", "ai", "助手", "agent", "install"])
-                        .description(format!("把 SKILL.md 写进 {}，助手就知道什么时候、怎么调用 typemark。", skill_dir.display())),
+                        .description(format!("把 SKILL.md 写进 {}，助手就知道什么时候、怎么调用 typemark。", assistant.skill_file().display())),
                 )
                 .item(
-                    SettingItem::new("手动安装", command_field(format!("{exe} skill install"), "skill-command", entity))
+                    SettingItem::new("手动安装", command_field(format!("{exe} skill install{for_arg}"), "skill-command", &entity))
                         .layout(Axis::Vertical)
                         .id("skill-command")
                         .keywords(["skill", "技能", "install", "命令"])
-                        .description("同一个动作的命令行写法；--dir 可以指到别的助手读技能的目录。"),
+                        .description("同一个动作的命令行写法；--dir 可以指到别的目录。"),
                 ),
             SettingGroup::new()
                 .title("命令行")
                 .item(
-                    SettingItem::new("转换文档", command_field(format!("{exe} convert 笔记.md --to pdf"), "cli-convert", entity))
+                    SettingItem::new("导出", command_field(format!("{exe} export 笔记.md"), "cli-export", &entity))
                         .layout(Axis::Vertical)
-                        .id("cli-convert")
-                        .keywords(["命令行", "cli", "convert", "转换", "pdf", "导出", "导入", "terminal"])
-                        .description("Markdown 转 PDF / HTML / Word；HTML、Word、PDF 转回 Markdown。输出默认写在输入文件旁边。"),
+                        .id("cli-export")
+                        .keywords(["命令行", "cli", "export", "convert", "转换", "pdf", "导出", "html", "docx", "terminal"])
+                        .description("Markdown 转 PDF（不给 --to 就是 PDF，也可以 --to html / --to docx）。输出默认写在输入文件旁边。"),
                 )
                 .item(
-                    SettingItem::new("网页存成 Markdown", command_field(format!("{exe} url <网址> -o 页面.md"), "cli-url", entity))
+                    SettingItem::new("导入", command_field(format!("{exe} import 报告.docx"), "cli-import", &entity))
+                        .layout(Axis::Vertical)
+                        .id("cli-import")
+                        .keywords(["命令行", "cli", "import", "convert", "转换", "导入", "word", "pdf", "html", "terminal"])
+                        .description("HTML、Word、PDF 转成 Markdown。两个方向都能转的写法是 convert。"),
+                )
+                .item(
+                    SettingItem::new("网页存成 Markdown", command_field(format!("{exe} clip <网址> -o 页面.md"), "cli-url", &entity))
                         .layout(Axis::Vertical)
                         .id("cli-url")
-                        .keywords(["命令行", "cli", "url", "网页", "剪藏", "web", "html", "terminal"])
-                        .description("只留正文，相对链接补成绝对地址，标题和来源写进文档开头的属性区。"),
+                        .keywords(["命令行", "cli", "url", "clip", "网页", "剪藏", "web", "html", "terminal"])
+                        .description("只留正文，相对链接补成绝对地址，标题和来源写进文档开头的属性区。clip 是 url 的别名。"),
                 )
                 .item(
-                    SettingItem::new("全部用法", command_field(format!("{exe} --help"), "cli-help", entity))
+                    SettingItem::new("全部用法", command_field(format!("{exe} --help"), "cli-help", &entity))
                         .layout(Axis::Vertical)
                         .id("cli-help")
                         .keywords(["命令行", "cli", "帮助", "help", "terminal"]),
@@ -509,7 +553,7 @@ impl Viewer {
                 ),
             ),
             shortcut_page(self, cx),
-            command_page(&viewer),
+            command_page(self, cx),
             SettingPage::new("关于").default_open(true).group(
                 SettingGroup::new()
                     .title("Typemark")

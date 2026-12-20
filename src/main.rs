@@ -559,6 +559,8 @@ struct Viewer {
     settings_state: Option<gpui::Entity<settings::SettingsState>>,
     /// 设置页"默认缩放"的滑块。
     zoom_slider: gpui::Entity<settings::SliderState>,
+    /// "命令行与 AI"页里选中的助手:技能文件的落点、MCP 片段按它来。
+    cli_assistant: &'static str,
     _subscriptions: Vec<gpui::Subscription>,
     /// 文档内查找:查找栏开着时的状态(输入框、匹配、当前项)。
     find: Option<find::FindState>,
@@ -748,6 +750,7 @@ impl Viewer {
             show_settings: false,
             settings_state: None,
             zoom_slider,
+            cli_assistant: typemark::cli::skill::ASSISTANTS[0].id,
             _subscriptions: subscriptions,
             find: None,
             last_query: String::new(),
@@ -2776,6 +2779,12 @@ impl Viewer {
     }
 
     /// 设置里改默认附件目录:写回配置,文档里的图片按新的搜索目录重新解析。
+    /// 换"命令行与 AI"页里选中的助手:技能文件的落点、MCP 片段跟着变。只是界面上的选择,不写配置。
+    fn set_cli_assistant(&mut self, id: &'static str, cx: &mut Context<Self>) {
+        self.cli_assistant = id;
+        cx.notify();
+    }
+
     fn set_attachments_dir(&mut self, dir: &str, cx: &mut Context<Self>) {
         let dir = dir.trim();
         self.config.attachments_dir = (!dir.is_empty()).then(|| dir.to_string());

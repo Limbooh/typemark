@@ -454,30 +454,35 @@ block, `Ctrl+click` opens a link.
 Conversions and web clipping also run without a window — from a terminal, a script, or an AI assistant.
 
 ```bash
-typemark convert notes.md --to pdf            # Markdown → PDF (also --to html / --to docx)
-typemark convert a.md b.md --to html          # several files at once
-typemark convert report.docx -o report.md     # Word → Markdown (HTML and PDF likewise; content and structure only)
-cat a.md | typemark convert - --to html -o -  # piped: stdin in, stdout out
-typemark url https://example.com/posts/hello -o hello.md   # web page → Markdown
+typemark export notes.md                      # Markdown → PDF (PDF unless --to says html / docx)
+typemark import report.docx                   # Word → Markdown (HTML and PDF likewise; content and structure only)
+cat a.md | typemark export - -o -             # piped: stdin in, stdout out (as HTML)
+typemark clip https://example.com/posts/hello -o hello.md   # web page → Markdown
 ```
 
-- `convert`: Markdown to PDF / HTML / Word, and HTML / Word / PDF back to Markdown — the same code as
-  Import and Export in the File menu. Without `-o` the output is written next to the input with the new
-  extension; an existing file is only replaced with `--force`; `--json` prints the result as JSON.
-- `url`: fetches a web page and keeps the article only (navigation, sidebars, footers, share buttons and
-  comments are dropped), turns relative links into absolute ones and writes title, source, author and
+- `export` / `import`: the two shorthands of `convert` for when the direction is clear — `export` only goes
+  from Markdown to PDF / HTML / Word (PDF unless `--to` says otherwise), `import` only turns HTML / Word /
+  PDF into Markdown.
+- `convert`: both directions — the same code as Import and Export in the File menu. Markdown input needs
+  `--to`. Without `-o` the output is written next to the input with the new extension; an existing file is
+  only replaced with `--force`; `--json` prints the result as JSON.
+- `url` (alias `clip`): fetches a web page and keeps the article only (navigation, sidebars, footers and
+  share buttons are dropped), turns relative links into absolute ones and writes title, source, author and
   publish date into the front matter; a PDF address is imported as PDF. Downloads honour the proxy
   variables (`HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` / `NO_PROXY`). Images are not downloaded; they keep
   their absolute addresses.
 - Exit codes: `0` success, `1` a conversion or download failed, `2` the arguments were wrong; the reason
   goes to standard error. `typemark <command> --help` lists all options.
 
-There are two ways to hook it up to an AI assistant; the "Command line & AI" page in the settings shows
-the commands and snippets with a copy button:
+There are two ways to hook it up to an AI assistant. On the "Command line & AI" page in the settings you
+first pick the assistant, then copy the command or the snippet:
 
 - **MCP server**: `typemark mcp` runs an MCP server on stdin/stdout with three tools —
-  `convert_document`, `url_to_markdown` and `typemark_info` (version and supported conversions).
-  Register it in the assistant's MCP configuration (shown in the `mcpServers` form):
+  `convert_document`, `url_to_markdown` and `typemark_info` (version, supported conversions and the
+  per-assistant registration presets). It only converts and clips; it never opens a window. Registration
+  differs per assistant: `typemark skill mcp --for <assistant>` prints the one for that assistant (Claude
+  Code, Codex, Cursor, Gemini CLI, OpenCode, GitHub Copilot, ZCode and others — `typemark skill list` shows
+  them all). This is the `mcpServers` form:
 
   ```json
   { "mcpServers": { "typemark": { "command": "typemark", "args": ["mcp"] } } }
@@ -485,8 +490,10 @@ the commands and snippets with a copy button:
 
 - **Skill file**: `typemark skill install` writes a SKILL.md to `~/.agents/skills/typemark/` (the Agent Skills
   convention; assistants that read it pick it up by themselves) describing the commands, examples and
-  limits. For other assistants pass `--dir` with the directory they read skills from; `typemark skill show`
-  prints the file.
+  limits. `typemark skill install --for claude` puts it into that assistant's skills directory instead
+  (`~/.claude/skills/typemark/` here) and the file then shows that assistant's way of registering the MCP
+  server. `typemark skill show` prints the file. typemark only puts the file in place and shows the syntax;
+  it never edits the assistant's configuration files.
 
 ## Configuration
 
@@ -681,10 +688,25 @@ support, …) are listed under [Known limitations](#known-limitations).
   wider than the reading column is scaled down to fit; labelled arrows such as `\xrightarrow`
   don't stretch with the label; unsupported commands (like `\begin{Vmatrix}`) show as source
   with a note.
-- The command-line web clipper finds the article from the page's structure (common class / id words and
-  the share of link text), so a page with an unusual layout may keep some navigation text; pages whose
-  content is generated by scripts (single-page apps) come out nearly empty, with a warning.
-  Command-line output on Windows (borrowing the terminal's console) has not been tested on real Windows.
+- limits of the command line, the MCP server and the skill file:
+  - only tested on Linux; command-line output on Windows (borrowing the terminal's console) has not been
+    tested on real Windows, and there is no macOS build;
+  - conversions run the same code as Import and Export in the File menu, so the import and export limits
+    above apply unchanged: PDF import only gets the text (no images or tables); Word and HTML bring
+    content and structure only;
+  - the web clipper finds the article from the page's structure (common class / id words and the share of
+    link text), so a page with an unusual layout may keep some navigation text; pages whose content is
+    generated by scripts (single-page apps) come out nearly empty, with a warning; pages that need a
+    login give a warning and pages blocked by a human check fail outright — neither is retried. Images in
+    a web page are not downloaded and keep their absolute addresses (images in a Word file are extracted
+    into the attachments directory);
+  - the MCP server only converts and clips; it never opens a window and has no "open this file in
+    typemark" tool. Text results come back only as the start of the document in `preview` — write the
+    full text to a file and read that;
+  - the skill file is just a SKILL.md that the assistant reads to call the command line; it ships no
+    scripts. Where each assistant reads skills and how it registers an MCP server is defined by that
+    assistant's own documentation — typemark's presets only show the location and the syntax and put the
+    file in place; they never edit the assistant's configuration files.
 
 ## Related projects
 

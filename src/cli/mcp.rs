@@ -196,9 +196,25 @@ fn tools() -> Vec<Value> {
                         "properties": {
                             "name": { "type": "string" },
                             "default_dir": { "type": "string" },
-                            "install_command": { "type": "string" }
+                            "install_command": { "type": "string" },
+                            "assistants": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "id": { "type": "string" },
+                                        "name": { "type": "string" },
+                                        "skill_file": { "type": "string" },
+                                        "mcp_file": { "type": ["string", "null"] },
+                                        "mcp_snippet": { "type": "string" },
+                                        "mcp_command": { "type": ["string", "null"] },
+                                        "note": { "type": "string" }
+                                    },
+                                    "required": ["id", "name", "skill_file", "mcp_file", "mcp_snippet", "mcp_command", "note"]
+                                }
+                            }
                         },
-                        "required": ["name", "default_dir", "install_command"]
+                        "required": ["name", "default_dir", "install_command", "assistants"]
                     }
                 },
                 "required": ["version", "executable", "conversions", "mcp_config", "skill"]
@@ -256,7 +272,20 @@ fn call(params: &Value) -> Result<(Value, String), (i64, String)> {
             "executable": executable(),
             "conversions": ["md → pdf", "md → html", "md → docx", "html → md", "docx → md", "pdf → md", "url (html, pdf) → md"],
             "mcp_config": mcp_config(),
-            "skill": { "name": "typemark", "default_dir": super::skill::default_dir().display().to_string(), "install_command": format!("{} skill install", executable()) }
+            "skill": {
+                "name": "typemark",
+                "default_dir": super::skill::default_dir().display().to_string(),
+                "install_command": format!("{} skill install", executable()),
+                "assistants": super::skill::ASSISTANTS.iter().map(|assistant| json!({
+                    "id": assistant.id,
+                    "name": assistant.name,
+                    "skill_file": assistant.skill_file().display().to_string(),
+                    "mcp_file": assistant.mcp_file,
+                    "mcp_snippet": assistant.mcp_snippet(),
+                    "mcp_command": assistant.mcp_command(),
+                    "note": assistant.note(),
+                })).collect::<Vec<_>>(),
+            }
         }),
         other => return Err((-32602, format!("没有这个工具：{other}"))),
     };
