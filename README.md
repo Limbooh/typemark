@@ -2,11 +2,12 @@
 
 # typemark
 
-**用 GPU 渲染的 Markdown 编辑器与阅读器，带 Live Preview 原地编辑。**
+**高性能 Markdown 编辑器：Rust + GPUI 原生 GPU 渲染，Obsidian 式 Live Preview 原地编辑。**
 
-*Typemark is a GPU-rendered Markdown reader & editor for Linux and Windows — Typora-style
-typography for reading, Obsidian-style in-place editing for writing —
-built with Zed's [GPUI](https://gpui.rs) framework.*
+*Typemark is a high-performance Markdown editor built with Rust and Zed's [GPUI](https://gpui.rs):
+GPU-rendered native UI with no Electron or WebView, Obsidian-style live preview in-place editing,
+Typora-style reading typography, and a built-in MCP server for AI assistants.
+About 74 MB of resident memory and a 0.23 s startup. Linux and Windows.*
 
 `type`(排版) + `mark`(down) —— 排好版的 Markdown。
 
@@ -23,21 +24,24 @@ built with Zed's [GPUI](https://gpui.rs) framework.*
 
 <img src="docs/screenshots/demo.gif" alt="typemark 演示：一键切到编辑模式，点进段落直接改、边打边显示的公式，回车续写待办，切回预览整页排好版，拖滚动条看内置的 Mermaid 图" width="100%">
 
+## 为什么选 typemark
+
 现有的 Markdown 工具大多在两个方向上妥协：双栏编辑器的"源码 + 预览"两张皮，
 改一处跳一处；全功能套件又背着 Electron 和上百 MB 的运行时。
 typemark 选了第三条路——**默认就是排好版的纸**，想改哪里，点进去直接改，
 其余内容保持渲染不动。单二进制、原生窗口、GPU 直渲。
 
-## v0.1.8 更新了什么
-
-- **AI 助手支持**：typemark 能当 MCP 服务器，也能一条命令装好技能文件。对 Claude Code、Codex、Cursor
-  这些助手说一句"把这份 Markdown 导出成 PDF""把这个 Word 转成 Markdown 再总结"，它自己调用 typemark 完成——
-  你不用开窗口，不用装 Pandoc / LaTeX / Node；17 家助手外加多家共用的通用目录，一共 18 套现成预设
+- **原地编辑**：光标所在的块按 Markdown 源码显示，其余块照常渲染，光标移走就回到排版效果；
+  表格始终画好，只在光标所在的那一格显示源码。没有源码和预览之间的切换；
+- **高性能、低内存**：Rust 写成，界面由 GPUI 直接画在 GPU 上，不用 Electron，也不嵌 WebView。
+  打开这份 README 常驻内存约 74MB，启动约 0.23 秒；同一份文档 Typora 要约 700MB
+  （[性能对比](#性能对比typemark-与-typora)）；
+- **AI 助手直接调用**：内置 MCP 服务器和命令行。对 Claude Code、Codex、Cursor 说一句
+  "把这份 Markdown 导出成 PDF"，它自己调用 typemark 完成——不用开窗口，不用装 Pandoc / LaTeX / Node
   （[命令行与 AI 助手](#命令行与-ai-助手)）；
-- **命令行**：`typemark export` / `import` / `clip` 在终端、脚本和 CI 里转换文档、把网页存成 Markdown，
-  结果和"文件"菜单里的导入、导出一致；
-- **中英双语**：界面、菜单、命令行帮助和报错都有简体中文和英文，默认跟随系统，设置里改了立即生效
-  （[界面语言](#界面语言)）。
+- **导入、导出不依赖 Pandoc**：PDF、HTML、Word 导出，Word、HTML、PDF 导入；公式是真正的文字，
+  能原样带进 Word，也能从 Word 带回来；
+- **MIT 开源**：单个可执行文件，装好就能用；目前支持 Linux 和 Windows，Windows 版还是实验性质。
 
 ## 比 Typora 强在哪
 
@@ -81,7 +85,7 @@ Typora 里 Word 的导入导出都要先装 Pandoc，PDF 只能导出、不能�
 *左：`fourier-notes.docx` 在 LibreOffice Writer 里，公式是 Word 的公式对象；右：typemark 导入后生成的
 Markdown，公式变回 LaTeX。*
 
-### 一个进程，常驻内存不到 100 MB
+### 高性能：一个进程，常驻内存不到 100 MB
 
 typemark 是原生的单进程程序：打开这份 README，常驻内存约 74 MB（系统监视器里显示的数字），启动
 0.23 秒。Typora 基于 Electron：同一份文档要 7–8 个进程、约 700 MB，启动 0.67 秒。测量方法和完整
@@ -102,6 +106,17 @@ Typora 闭源、付费；typemark 是 MIT 协议的开源软件，免费使用�
 
 话说回来，Typora 的功能面宽得多（多标签、图片上传、主题和插件生态），三个平台都成熟；typemark
 目前只做 Linux 和 Windows，Windows 版还是实验性质。
+
+## v0.1.8 更新了什么
+
+- **AI 助手支持**：typemark 能当 MCP 服务器，也能一条命令装好技能文件。对 Claude Code、Codex、Cursor
+  这些助手说一句"把这份 Markdown 导出成 PDF""把这个 Word 转成 Markdown 再总结"，它自己调用 typemark 完成——
+  你不用开窗口，不用装 Pandoc / LaTeX / Node；17 家助手外加多家共用的通用目录，一共 18 套现成预设
+  （[命令行与 AI 助手](#命令行与-ai-助手)）；
+- **命令行**：`typemark export` / `import` / `clip` 在终端、脚本和 CI 里转换文档、把网页存成 Markdown，
+  结果和"文件"菜单里的导入、导出一致；
+- **中英双语**：界面、菜单、命令行帮助和报错都有简体中文和英文，默认跟随系统，设置里改了立即生效
+  （[界面语言](#界面语言)）。
 
 ## 特性
 
@@ -191,7 +206,7 @@ Typora 闭源、付费；typemark 是 MIT 协议的开源软件，免费使用�
 - **大文档流畅**：正文与目录全部虚拟化，只构建可视区域的元素，滚动全程持平；内存只随文档
   缓慢增长——0.9MB / 12420 块的文档比 18KB 的 README 只多约 8MB（系统监视器里的常驻内存
   约 81MB 对 74MB），源文件超过 1MB 以后大约每 MB 多占 10MB；
-- **轻与快**：启动到窗口出现实测约 0.23 秒（1MB 的文档约 0.29 秒）；空闲内存约 74MB（RSS，就是
+- **高性能**：启动到窗口出现实测约 0.23 秒（1MB 的文档约 0.29 秒）；空闲内存约 74MB（RSS，就是
   系统监视器里显示的数字；按共享页分摊的 PSS 约 67MB），其中进程私有的匿名内存只有约 16MB，其余是
   二进制、驱动和字体文件的映射页，多个窗口之间共享；空闲 CPU 接近 0。用不上的显卡驱动会自动跳过：
   双显卡机器上跳过不可用的 NVIDIA 驱动，有可用的 Vulkan 显卡时连 OpenGL 驱动栈也不加载（它常驻

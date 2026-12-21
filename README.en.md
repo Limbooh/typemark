@@ -2,11 +2,11 @@
 
 # typemark
 
-**A GPU-rendered Markdown reader with Live Preview in-place editing.**
+**A high-performance Markdown editor: native GPU rendering with Rust + GPUI, Obsidian-style Live Preview in-place editing.**
 
-*Typemark is a GPU-rendered Markdown reader & editor for Linux and Windows— Typora-style
-typography for reading, Obsidian-style in-place editing for writing —
-built with Zed's [GPUI](https://gpui.rs) framework.*
+*Typemark is built with Rust and Zed's [GPUI](https://gpui.rs) — a GPU-rendered native UI, no Electron
+and no WebView — with Typora-style reading typography and a built-in MCP server for AI assistants.
+About 74 MB of resident memory and a 0.23 s startup. For Linux and Windows.*
 
 `type` (typography) + `mark`(down) — Markdown, properly typeset.
 
@@ -23,6 +23,8 @@ built with Zed's [GPUI](https://gpui.rs) framework.*
 
 <img src="docs/screenshots/demo.gif" alt="typemark demo: switch to edit mode with one click, edit a paragraph in place, type a formula, continue a task list with Enter, back to the typeset preview, scroll to a built-in Mermaid diagram" width="100%">
 
+## Why typemark
+
 Most Markdown tools compromise in one of two directions: split-pane editors keep
 "source" and "preview" as two separate panes that jump around as you edit, while
 full-featured suites carry an Electron runtime of hundreds of megabytes.
@@ -30,17 +32,20 @@ typemark takes a third path — **by default you are reading a typeset page; to 
 something, click into it and type**, and everything else stays rendered.
 A single binary, a native window, rendered directly on the GPU.
 
-## What's new in v0.1.8
-
-- **AI assistant support**: typemark can run as an MCP server and installs its own skill file with one command.
-  Tell Claude Code, Codex, Cursor or another assistant "export this Markdown to PDF" or "turn this Word document
-  into Markdown and summarise it" and it calls typemark itself — no window to open, no Pandoc / LaTeX / Node to
-  install; 18 ready-made presets (17 assistants plus the shared directory several of them read)
-  ([Command line and AI assistants](#command-line-and-ai-assistants));
-- **Command line**: `typemark export` / `import` / `clip` convert documents and save web pages as Markdown from a
-  terminal, a script or CI, with the same results as Import and Export in the File menu;
-- **Chinese and English**: the interface, menus, command-line help and error messages come in both languages,
-  follow the system by default and switch live in the settings ([Interface language](#interface-language)).
+- **In-place editing**: the block holding the cursor shows its Markdown source and every other block
+  stays rendered; the block returns to its typeset form as soon as the cursor leaves. A table is always
+  drawn as a table, with only the cell holding the cursor showing its source. There is no source/preview
+  split to switch between;
+- **High performance, low memory**: written in Rust, drawn on the GPU by GPUI, with no Electron and no
+  WebView. With this README open typemark holds about 74 MB and starts in about 0.23 s; Typora needs about
+  700 MB for the same document ([Performance](#performance-typemark-vs-typora));
+- **Called directly by AI assistants**: a built-in MCP server and command line. Tell Claude Code, Codex
+  or Cursor "export this Markdown to PDF" and it calls typemark itself — no window to open, no
+  Pandoc / LaTeX / Node to install ([Command line and AI assistants](#command-line-and-ai-assistants));
+- **Import and export without Pandoc**: export to PDF, HTML and Word; import Word, HTML and PDF.
+  Formulas are real text — they travel into Word as native equations and come back from Word as LaTeX;
+- **MIT licensed**: a single executable that works as soon as it is installed; Linux and Windows today,
+  with the Windows build still experimental.
 
 ## Why typemark over Typora
 
@@ -90,7 +95,7 @@ imported. typemark does every conversion in-process — it works as soon as it i
 *Left: `fourier-notes.docx` in LibreOffice Writer, its equations are Word equation objects;
 right: the Markdown typemark generated on import, with every equation back as LaTeX.*
 
-### One process, under 100 MB resident
+### High performance: one process, under 100 MB resident
 
 typemark is a native single-process program: with this README open it holds about 74 MB of resident
 memory (the number a system monitor shows) and starts in 0.23 s. Typora is an Electron app: the
@@ -118,6 +123,18 @@ pull requests are welcome.
 To be fair, Typora does far more (tabs, image upload, themes and a plugin ecosystem) and is mature
 on all three platforms; typemark currently targets Linux and Windows only, and the Windows build is
 still experimental.
+
+## What's new in v0.1.8
+
+- **AI assistant support**: typemark can run as an MCP server and installs its own skill file with one command.
+  Tell Claude Code, Codex, Cursor or another assistant "export this Markdown to PDF" or "turn this Word document
+  into Markdown and summarise it" and it calls typemark itself — no window to open, no Pandoc / LaTeX / Node to
+  install; 18 ready-made presets (17 assistants plus the shared directory several of them read)
+  ([Command line and AI assistants](#command-line-and-ai-assistants));
+- **Command line**: `typemark export` / `import` / `clip` convert documents and save web pages as Markdown from a
+  terminal, a script or CI, with the same results as Import and Export in the File menu;
+- **Chinese and English**: the interface, menus, command-line help and error messages come in both languages,
+  follow the system by default and switch live in the settings ([Interface language](#interface-language)).
 
 ## Features
 
@@ -243,7 +260,7 @@ still experimental.
   document (a 0.9 MB / 12,420-block document takes only about 8 MB more than the 18 KB README —
   about 81 MB vs 74 MB of resident memory as a system monitor shows it; beyond 1 MB of source
   it is roughly 10 MB more per MB);
-- **Light and fast**: about 0.23 s from launch to the window appearing (about 0.29 s for the
+- **High performance**: about 0.23 s from launch to the window appearing (about 0.29 s for the
   1 MB document); ~74 MB idle memory (RSS, the number a system monitor shows; about 67 MB as
   PSS, which splits shared pages) — only about 16 MB of it is private anonymous memory, the rest
   is file-backed pages of the binary, drivers and font files, shared between windows; near-zero
