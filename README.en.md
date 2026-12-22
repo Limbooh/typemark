@@ -124,6 +124,23 @@ To be fair, Typora does far more (tabs, image upload, themes and a plugin ecosys
 on all three platforms; typemark currently targets Linux and Windows only, and the Windows build is
 still experimental.
 
+## What's new in v0.1.9
+
+- **More math syntax**: `\(…\)`, `\[…\]` delimiters and ```` ```math ```` fenced blocks are now
+  formulas (same style as OpenIDEA); `\newcommand` / `\def` macro definitions expand before typesetting;
+- **Price ranges no longer turn into formulas**: `$5-$10` — a closing `$` followed by a digit —
+  stays text, with the same rule in the live preview and in HTML / Word / PDF exports
+  (OpenIDEA's currency guard);
+- **Multi-line `$$…$$` inside a paragraph typesets as a display block** (it previously showed the
+  raw LaTeX); `<br>` / `<br/>` / `</br>` in tables and paragraphs render as line breaks; multi-line
+  formulas (`aligned` etc.) get Typora-style row spacing; the linear-text mode spaces ellipses and
+  commas the way math typesetting does;
+- **Shift+Enter breaks a line inside a table cell** (written as `<br>`, rendered as a break in
+  reading mode);
+- **Legacy-encoding documents open read-only**: UTF-16, GB18030 / GBK, Big5 and Shift_JIS are
+  detected and decoded automatically, the status bar names the encoding, and the file is protected
+  from edits (the original bytes stay untouched); Save As writes a UTF-8 copy.
+
 ## What's new in v0.1.8
 
 - **AI assistant support**: typemark can run as an MCP server and installs its own skill file with one command.
@@ -741,6 +758,80 @@ Checkboxes mark what the current version already supports.
 The other known gaps (table row/column commands, `[[note]]` wiki-link navigation, macOS
 support, …) are listed under [Known limitations](#known-limitations).
 
+## Release plan
+
+A to-do list scheduled by small releases (based on the competitive research of 2026-12-21:
+41 candidates on Gitee, 12 read in depth). The ordering principle is the
+[project ground rules](AGENTS.md): binary size and memory first — measure before landing
+anything, and cutting a dependency beats adding one.
+
+### 0.1.9 — Math and parsing gaps
+
+Benchmarked against OpenIDEA (KaTeX route: five delimiters + misidentification guards +
+formula masking) and TizuMark (983 LaTeX completions):
+
+- [x] Multi-line `$$…$$` inside a paragraph typeset as a display block; `<br>`/`<br/>`/`</br>`
+  in tables and paragraphs rendered as line breaks; row spacing of multi-line formulas;
+  spacing after ellipses and commas in linear-text mode (fixed in 0.1.8-dev);
+- [x] Shift+Enter inside a table cell inserts a line break (written as `<br>`, rendered as a
+  break in reading mode);
+- [x] `\(…\)` and `\[…\]` delimiters and ```` ```math ```` fenced blocks;
+- [x] Currency guard for inline `$…$`: `$5-$10` stays text with the same rule on screen and in
+  exports (OpenIDEA's Pandoc-style matching; `$5 and $10` is guarded by pulldown-cmark itself);
+- [x] Markdown masking inside formulas: the `*` in `$a*b*c$` does not trigger emphasis
+  (built into pulldown-cmark);
+- [x] LaTeX macros (`\newcommand`/`\def` with `[n]` arguments) expand before typesetting;
+- [x] Read-only recognition of legacy encodings (UTF-16, GBK / GB18030, Big5, Shift_JIS);
+  `encoding_rs` was already in the dependency tree — no new dependencies (benchmarked against
+  ChainNote).
+
+### 0.1.10 — Editor catch-up
+
+Benchmarked against Rustdown (find & replace, table handles) and Obsidian (callouts):
+
+- [ ] Find & replace: regex, whole words, case sensitivity, replace all (search only today);
+- [ ] Commands and drag handles for inserting/deleting table rows and columns;
+- [ ] Callouts (`> [!NOTE]` — supported by Obsidian / GitHub / Velotype / SamMD);
+- [ ] Paste HTML → Markdown (the converter exists; first verify gpui's clipboard can
+  deliver the HTML flavor; benchmarked against NoteLume's paste cleanup);
+- [ ] Crash recovery: autosaved drafts + reopening the last file (benchmarked against
+  inkling's three-round kill tests).
+
+### 0.2.0 — Large-document performance
+
+typemark currently re-parses the whole document on every keystroke (only the height table
+is incremental); Rustdown parses just the active block per keystroke, and Rymo's block-level
+incremental parser measures p50 4.1 ms on a 10 MB document. This release turns "smooth on
+large documents" from a slogan into numbers:
+
+- [ ] Keystroke-to-frame latency benchmark: input p50 / p95 on 1 MB / 5 MB documents,
+  into benchmarks/ and the README (benchmarked against Quiet.md's PERFORMANCE.md);
+- [ ] Block-level incremental parsing: re-parse only the edited block and its neighbours
+  (the document tree already carries each block's source range; the hard parts are
+  continuation lines of lists/quotes, footnotes and reference-style definitions;
+  design first, then code);
+- [ ] Line-by-line Live Preview: lists and quotes switch only the cursor's line
+  (benchmarked against Rymo/NoteFlow/Obsidian);
+- [ ] lite / full builds: lite drops Office/PDF import-export and Mermaid, installer
+  target under 25 MB (Quiet.md, also GPUI, ships 14–18 MB installers — proof it's doable).
+
+### 0.2.x — Workspace
+
+Benchmarked against Rustdown / Quiet.md multi-tab and vault features (the biggest functional
+gap typemark has; one step at a time):
+
+- [ ] Recent files → folder sidebar → tabs, in three steps;
+- [ ] `[[note]]` wiki-link navigation and backlinks (the `![[image]]` embed groundwork exists);
+- [ ] Version history: snapshots on save, one-click restore (Quiet.md keeps 20 by default).
+
+### Idea pool (unscheduled)
+
+Update checks (Gitee Releases, off by default), AppImage / deb / AUR packages, LaTeX and
+emoji completions (the 979-formula audit test makes a ready vocabulary), focus and
+presentation modes, CJK typography cleanup and writing lint (Rymo has a kernel for it),
+differentiated MCP tools (LaTeX → Word equations, Mermaid → SVG — all existing in-process
+capabilities).
+
 ## Known limitations
 
 - Linux (Wayland / X11) is the primary platform; the Windows build is a cross-compiled
@@ -753,7 +844,8 @@ support, …) are listed under [Known limitations](#known-limitations).
   blocks without text (images, rules) places the caret at the block's start or end;
 - Table editing stops at the cell level — no commands to insert/delete rows or columns
   (add a row with Enter on the last row or Tab on the last cell; to delete a row you
-  edit the source); tables nested in quotes or lists can't be edited in place;
+  edit the source); Shift+Enter inside a cell inserts a `<br>` line break (rendered as a
+  break in reading mode); tables nested in quotes or lists can't be edited in place;
 - When the caret enters a list or a quote the whole block turns into source (Obsidian
   switches line by line, typemark block by block);
 - Images in the body take a whole line and never flow with text; animated images show

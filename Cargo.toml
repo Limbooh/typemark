@@ -1,6 +1,6 @@
 [package]
 name = "typemark"
-version = "0.1.8"
+version = "0.1.9"
 edition = "2024"
 description = "Typemark —— 用 Zed GPUI 渲染的 Typora 风格 Markdown 阅读器与 Live Preview 编辑器"
 publish = false
