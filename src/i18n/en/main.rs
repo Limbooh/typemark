@@ -3,6 +3,11 @@
 pub(super) const TEXTS: &[(&str, &str)] = &[
     ("读取 {} 失败：{}，改用内置示例", "Failed to read {}: {}; using the built-in sample instead"),
     ("读取 {} 失败：{}", "Failed to read {}: {}"),
+    ("{} 不是 UTF-8，也解不出 GB18030 / Big5 / Shift_JIS / UTF-16，改用内置示例", "{} is not UTF-8 and cannot be decoded as GB18030 / Big5 / Shift_JIS / UTF-16; using the built-in sample instead"),
+    ("{} 不是 UTF-8，也解不出 GB18030 / Big5 / Shift_JIS / UTF-16", "{} is not UTF-8 and cannot be decoded as GB18030 / Big5 / Shift_JIS / UTF-16"),
+    ("{} · {} 只读", "{} · {} (read-only)"),
+    ("只读文档：{} 是旧编码 {} 解码出来的，编辑后保存会改掉原文件字节", "Read-only document: {} was decoded from legacy encoding {}; editing and saving would change the original file bytes"),
+    ("只读文档：{} 是旧编码 {} 解码出来的，用「另存为」写成 UTF-8 后才能编辑", "Read-only document: {} was decoded from legacy encoding {}; use Save As to write a UTF-8 copy before editing"),
     ("保存失败:{}", "Save failed: {}"),
     ("登记数学字体失败：{}", "Failed to register the math font: {}"),
     ("selfcheck ok：{} 个块、{} 个目录条目，残缺输入不 panic，元素树构建正常", "selfcheck ok: {} blocks, {} outline entries; malformed input does not panic, element tree builds fine"),

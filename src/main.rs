@@ -209,6 +209,27 @@ impl gpui::AssetSource for FsAssetSource {
     }
 }
 
+/// 读文档字节并解出文本：UTF-8 原样返回 `None`；带 BOM 的 UTF-16、GB18030、Big5、Shift_JIS
+/// 解出编码名（这类文档以只读方式打开，保存会改掉原文件字节）。都解不出来时报错。
+fn decode_document(bytes: &[u8]) -> Result<(String, Option<&'static str>), ()> {
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return Ok((text.to_string(), None));
+    }
+    if let Some((encoding, bom_len)) = encoding_rs::Encoding::for_bom(bytes) {
+        let (decoded, _, had_errors) = encoding.decode(&bytes[bom_len..]);
+        if !had_errors {
+            return Ok((decoded.into_owned(), Some(encoding.name())));
+        }
+    }
+    for encoding in [encoding_rs::GB18030, encoding_rs::BIG5, encoding_rs::SHIFT_JIS] {
+        let (decoded, _, had_errors) = encoding.decode(bytes);
+        if !had_errors {
+            return Ok((decoded.into_owned(), Some(encoding.name())));
+        }
+    }
+    Err(())
+}
+
 /// 窗口标题:有未保存的修改时星号前缀,之后是"文件名 - Typemark"。
 fn window_title(file_name: &str, dirty: bool) -> String {
     if dirty {
@@ -269,18 +290,26 @@ fn main() {
     let dark = args.iter().any(|a| a == "--dark");
 
     let file_arg = args.iter().find(|a| !a.starts_with("--"));
-    let (source, label, base_dir, file_path, title_name) = match file_arg {
-        Some(path) => match std::fs::read_to_string(path) {
-            Ok(text) => {
+    // (文本, 状态栏标签, 文档目录, 文件路径, 标题, 解码用的旧编码名)
+    let (source, label, base_dir, file_path, title_name, read_only_encoding) = match file_arg {
+        Some(path) => match std::fs::read(path).map_err(|err| tr!("读取 {} 失败：{}", path, err)).and_then(|bytes| {
+            decode_document(&bytes)
+                .map_err(|()| tr!("{} 不是 UTF-8，也解不出 GB18030 / Big5 / Shift_JIS / UTF-16，改用内置示例", path))
+        }) {
+            Ok((text, encoding)) => {
                 let path = std::path::Path::new(path);
                 let base = path.parent().map(|p| p.to_path_buf());
                 let file_path = PathBuf::from(path);
                 let name = file_name_of(&file_path);
-                (text, name.clone(), base, Some(file_path), name)
+                let label = match encoding {
+                    Some(encoding) => tr!("{} · {} 只读", name, encoding),
+                    None => name.clone(),
+                };
+                (text, label, base, Some(file_path), name, encoding)
             }
-            Err(err) => {
-                eprintln!("{}", tr!("读取 {} 失败：{}，改用内置示例", path, err));
-                (sample_text().to_string(), tr!("内置示例（读取 {} 失败）", path), None, None, "sample.md".to_string())
+            Err(message) => {
+                eprintln!("{}", message);
+                (sample_text().to_string(), tr!("内置示例（读取 {} 失败）", path), None, None, "sample.md".to_string(), None)
             }
         },
         None => (
@@ -289,6 +318,7 @@ fn main() {
             None,
             None,
             "sample.md".to_string(),
+            None,
         ),
     };
 
@@ -347,7 +377,9 @@ fn main() {
                 None,
             );
             let viewer = cx.new(|cx| {
-                Viewer::new(source, label, title_name, theme, base_dir, attachments.clone(), config, file_path, cx)
+                let mut viewer = Viewer::new(source, label, title_name, theme, base_dir, attachments.clone(), config, file_path, cx);
+                viewer.read_only_encoding = read_only_encoding;
+                viewer
             });
             keybind::install_recorder(cx, &viewer);
             // Wayland 后端开窗时不应用初始标题，打开后立刻补一次（之后标题变了才再设）；
@@ -535,6 +567,8 @@ struct Viewer {
     title_name: String,
     /// 上次设置给系统的窗口标题:没变就不重复设置。
     last_title: Option<String>,
+    /// 旧编码文档（GBK 等）解码后只读打开：编辑/保存都会改掉原文件的字节。记下编码名。
+    read_only_encoding: Option<&'static str>,
     stats: SharedString,
     list_state: ListState,
     toc_list_state: ListState,
@@ -736,6 +770,7 @@ impl Viewer {
             toc: Arc::new(Vec::new()),
             theme,
             source_label: label.into(),
+            read_only_encoding: None,
             title_name,
             last_title: None,
             stats: String::new().into(),
@@ -1184,17 +1219,28 @@ impl Viewer {
     }
 
     fn open_path(&mut self, path: &PathBuf, cx: &mut Context<Self>) {
-        match std::fs::read_to_string(path) {
-            Ok(text) => {
+        self.open_decoded(path, cx);
+    }
+
+    /// 读文件并按编码解出文本：旧编码（UTF-16 / GB18030 / Big5 / Shift_JIS）只读打开。
+    fn open_decoded(&mut self, path: &Path, cx: &mut Context<Self>) {
+        match std::fs::read(path).map_err(|err| tr!("读取 {} 失败：{}", path.display(), err)).and_then(|bytes| {
+            decode_document(&bytes).map_err(|()| tr!("{} 不是 UTF-8，也解不出 GB18030 / Big5 / Shift_JIS / UTF-16", path.display()))
+        }) {
+            Ok((text, encoding)) => {
                 let name = file_name_of(path);
-                self.source_label = name.clone().into();
+                self.read_only_encoding = encoding;
+                self.source_label = match encoding {
+                    Some(encoding) => tr!("{} · {} 只读", name, encoding).into(),
+                    None => name.clone().into(),
+                };
                 self.title_name = name;
                 self.base_dir = path.parent().map(|p| p.to_path_buf());
-                self.file_path = Some(path.clone());
+                self.file_path = Some(path.to_path_buf());
                 self.load_source(text, cx);
                 cx.notify();
             }
-            Err(err) => eprintln!("{}", tr!("读取 {} 失败：{}", path.display(), err)),
+            Err(message) => eprintln!("{}", message),
         }
     }
 
@@ -1314,7 +1360,12 @@ impl Viewer {
 
     /// 编辑模式且已落下光标:这时键盘/剪贴板操作才生效。
     fn editing(&self) -> bool {
-        self.edit_mode && self.caret_shown && !self.quit_prompt && !self.about_open
+        self.edit_mode && self.caret_shown && !self.quit_prompt && !self.about_open && self.read_only_encoding.is_none()
+    }
+
+    /// 旧编码解码出来的文档（只读）。
+    fn read_only(&self) -> bool {
+        self.read_only_encoding.is_some()
     }
 
     /// 光标可以到达的最小位置:有 frontmatter 时不进入 frontmatter(阅读态不显示它)。
@@ -1529,7 +1580,11 @@ impl Viewer {
     // ──────────────── 编辑:动作 ────────────────
 
     /// Ctrl+E 或顶栏的切换:预览(只读)↔ 编辑。切到编辑模式后点一下正文落下光标。
-    fn toggle_editing(&mut self, _action: &ToggleEditing, _window: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_editing(&mut self, _action: &ToggleEditing, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(encoding) = self.read_only_encoding {
+            self.inform(tr!("只读文档：{} 是旧编码 {} 解码出来的，编辑后保存会改掉原文件字节", self.title_name, encoding), false, window, cx);
+            return;
+        }
         self.edit_mode = !self.edit_mode;
         self.caret_shown = false;
         self.cell = None;
@@ -1542,6 +1597,9 @@ impl Viewer {
 
     /// 顶栏的切换按钮:已经是这个模式就不动。
     fn set_edit_mode(&mut self, edit: bool, cx: &mut Context<Self>) {
+        if edit && self.read_only() {
+            return;
+        }
         if self.edit_mode != edit {
             self.edit_mode = edit;
             self.caret_shown = false;
@@ -1589,6 +1647,10 @@ impl Viewer {
 
     /// 保存:已有路径直接写盘,还没有路径(或想换个名字)走另存为。
     fn save_file(&mut self, _action: &SaveFile, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(encoding) = self.read_only_encoding {
+            self.inform(tr!("只读文档：{} 是旧编码 {} 解码出来的，用「另存为」写成 UTF-8 后才能编辑", self.title_name, encoding), false, window, cx);
+            return;
+        }
         match self.file_path.clone() {
             Some(path) => self.write_to(&path, cx),
             None => self.save_as(window, cx),
@@ -1648,6 +1710,8 @@ impl Viewer {
                 self.saved_hash = Some(text_hash(&self.buf.text));
                 self.dirty = false;
                 self.save_error = None;
+                // 只读文档另存成新文件（写出去的是 UTF-8）：新文件可编辑
+                self.read_only_encoding = None;
                 // 退出确认开着时按 Ctrl+S 保存成功:改动已落盘,收起确认接着编辑
                 self.quit_prompt = false;
             }
@@ -1769,7 +1833,10 @@ impl Viewer {
             "end" => self.move_line_edge(false, shift, ctrl, window, cx),
             "pageup" => self.move_page(-1, shift, window, cx),
             "pagedown" => self.move_page(1, shift, window, cx),
-            "enter" | "return" | "kp-enter" if in_cell && !ctrl => self.table_enter(window, cx),
+            "enter" | "return" | "kp-enter" if in_cell && !ctrl => {
+                // Shift+回车在格子里换行（写作 `<br>`，阅读态渲染成换行）；回车是下一行/加行
+                if shift { self.table_line_break(window, cx) } else { self.table_enter(window, cx) }
+            }
             "tab" if in_cell && !ctrl => self.table_tab(shift, window, cx),
             "backspace" if in_cell => self.table_erase(true, ctrl, window, cx),
             "delete" if in_cell => self.table_erase(false, ctrl, window, cx),
@@ -2371,6 +2438,12 @@ impl Viewer {
         self.table_new_row(pos.col, window, cx);
     }
 
+    /// Shift+回车：在光标所在的格里插一个 `<br>`。Markdown 表格的一格只有一行，
+    /// 格内换行就写 `<br>`，阅读态渲染成换行（与 Typora 一致）；插入后照常重落格子。
+    fn table_line_break(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.edit(|buf| buf.insert("<br>"), window, cx);
+    }
+
     /// Tab / Shift+Tab:去下一格(光标落到格的开头)/ 上一格(光标落到格的末尾);末格再按 Tab 在下面加一行。
     fn table_tab(&mut self, backward: bool, window: &mut Window, cx: &mut Context<Self>) {
         let ix = self.block_at(self.buf.cursor);
@@ -2748,7 +2821,7 @@ impl Viewer {
     fn formula_at(&self, position: Point<Pixels>) -> Option<String> {
         let src = self.math_hits.borrow().iter().rev().find(|hit| hit.bounds.contains(&position)).map(|hit| hit.src.clone())?;
         let source: &str = &self.buf.text;
-        Some(source.get(src)?.trim_matches('$').trim().to_string())
+        Some(markdown::strip_math_delimiters(source.get(src)?).to_string())
     }
 
     /// 右键菜单的"复制为 Word 公式"：以 HTML 的形式放进剪贴板，里面是 Word 的原生公式，粘进 Word 就是能编辑的公式。
@@ -5332,6 +5405,68 @@ mod tests {
             let (before, pressed) = press_last_block(cx, src, caret).await;
             assert_eq!(pressed, before, "按下鼠标时版面不能变(光标在字节 {caret})");
         }
+    }
+
+    /// 旧编码文档解码：UTF-8 原样（无编码名），UTF-16LE BOM 与 GB18030 解出编码名（只读打开）。
+    #[test]
+    fn legacy_encodings_decode_read_only() {
+        let text = "中文标题\n\n正文一段。\n";
+        assert_eq!(decode_document(text.as_bytes()), Ok((text.to_string(), None)));
+        // UTF-16LE 带 BOM
+        let mut bytes = vec![0xFF, 0xFE];
+        for unit in text.encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        let (decoded, encoding) = decode_document(&bytes).unwrap();
+        assert_eq!(decoded, text);
+        assert_eq!(encoding, Some("UTF-16LE"));
+        // GB18030（"中" 的编码）
+        let (decoded, encoding) = decode_document(&[0xD6, 0xD0]).unwrap();
+        assert_eq!(decoded, "中");
+        assert_eq!(encoding, Some("gb18030"));
+        // 随机字节（无效序列）解不出来
+        assert!(decode_document(&[0x81, 0x9f, 0xff, 0xfe, 0x81]).is_err());
+    }
+
+    /// 表格单元格里 Shift+回车插 `<br>`(阅读态渲染成换行),回车仍是下一行/加行。
+    #[gpui::test]
+    async fn table_cell_shift_enter_inserts_a_br(cx: &mut TestAppContext) {
+        let src = "| 甲 | 乙 |\n|---|---|\n| 丙 | 丁 |\n";
+        let (viewer, cx) = viewer_for_dialog_test(cx, src, None);
+        cx.update(|window, cx| {
+            viewer.update(cx, |v, cx| {
+                v.focus_handle.focus(window, cx);
+                v.buf.set_cursor(v.buf.text.find("甲").unwrap() + "甲".len(), false);
+                v.after_caret_move(window, cx);
+            })
+        });
+        cx.run_until_parked();
+        assert_eq!(viewer.read_with(cx, |v, _| v.active_cell()), Some(CellPos { row: 0, col: 0 }));
+
+        // Shift+回车:插入 <br>,光标跟在后面,活跃格不动
+        cx.simulate_keystrokes("shift-enter");
+        cx.run_until_parked();
+        viewer.read_with(cx, |v, _| {
+            assert!(v.buf.text.contains("| 甲<br> |"), "实际：{:?}", v.buf.text);
+            assert_eq!(v.active_cell(), Some(CellPos { row: 0, col: 0 }));
+            assert_eq!(&v.buf.text[v.buf.cursor - 4..v.buf.cursor], "<br>", "光标在 <br> 之后");
+        });
+
+        // 回车:从表头跳到数据行同列(行为不变)
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        viewer.read_with(cx, |v, _| {
+            assert_eq!(v.active_cell(), Some(CellPos { row: 1, col: 0 }));
+            assert_eq!(&v.buf.text[v.buf.cursor..v.buf.cursor + "丙".len()], "丙");
+        });
+
+        // 数据行的格里同样能 Shift+回车换行:此时光标在丙的前面,<br> 就插在光标处
+        cx.simulate_keystrokes("shift-enter");
+        cx.run_until_parked();
+        viewer.read_with(cx, |v, _| {
+            assert!(v.buf.text.contains("| <br>丙 |"), "实际：{:?}", v.buf.text);
+            assert_eq!(v.active_cell(), Some(CellPos { row: 1, col: 0 }));
+        });
     }
 
     /// 光标落到文首后敲一段字(走真实的输入通路,未保存标记会置上)。
