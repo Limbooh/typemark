@@ -4114,6 +4114,18 @@ impl Render for Viewer {
                                             &self.theme,
                                         )),
                                     )
+                                    // 公式设成"线性文本"时在此标记:没有这个标记,公式会看起来"没渲染"
+                                    .children(self.config.math_linear().then(|| {
+                                        div()
+                                            .text_size(px(12.))
+                                            .ml(px(10.))
+                                            .child(status_label_el(
+                                                &tr!("公式：线性文本（设置里可切回排版效果）"),
+                                                false,
+                                                self.theme.muted,
+                                                &self.theme,
+                                            ))
+                                    }))
                                     .child(div().flex_1())
                                     .child(self.status_controls(cx)),
                             ),

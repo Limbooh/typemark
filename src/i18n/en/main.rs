@@ -3,6 +3,7 @@
 pub(super) const TEXTS: &[(&str, &str)] = &[
     ("读取 {} 失败：{}，改用内置示例", "Failed to read {}: {}; using the built-in sample instead"),
     ("读取 {} 失败：{}", "Failed to read {}: {}"),
+    ("公式：线性文本（设置里可切回排版效果）", "Math: linear text (switch to typeset in settings)"),
     ("{} 不是 UTF-8，也解不出 GB18030 / Big5 / Shift_JIS / UTF-16，改用内置示例", "{} is not UTF-8 and cannot be decoded as GB18030 / Big5 / Shift_JIS / UTF-16; using the built-in sample instead"),
     ("{} 不是 UTF-8，也解不出 GB18030 / Big5 / Shift_JIS / UTF-16", "{} is not UTF-8 and cannot be decoded as GB18030 / Big5 / Shift_JIS / UTF-16"),
     ("{} · {} 只读", "{} · {} (read-only)"),
