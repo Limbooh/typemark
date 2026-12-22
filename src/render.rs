@@ -2085,7 +2085,7 @@ fn render_block(ix: usize, blocks_slice: &[Block], block: &Block, theme: &Theme,
                 render_heading(ix, *level, inlines, theme, &ctx, opts).into_any_element()
             }
             Block::Paragraph(inlines) if crate::markdown::display_math(inlines).is_some() => {
-                render_math_block(ix, inlines, theme, &ctx, opts)
+                render_math_block(ix, block, theme, &ctx, opts)
             }
             Block::Paragraph(inlines) => render_paragraph(ix, inlines, theme, &ctx, opts).into_any_element(),
             Block::Code { lang, lines } => {
@@ -2104,7 +2104,7 @@ fn render_block(ix: usize, blocks_slice: &[Block], block: &Block, theme: &Theme,
                     render_footnote_section(ix, blocks_slice, theme, &ctx, opts).into_any_element()
                 }
             }
-            Block::Math(text) => render_code(ix, "", &[text.clone()], theme, &ctx, opts).into_any_element(),
+            Block::Math(_) => render_math_block(ix, block, theme, &ctx, opts),
             Block::Quote(blocks) => render_quote(blocks, theme, &ctx, opts).into_any_element(),
             Block::List { ordered, start, tight, items } => {
                 render_list(*ordered, *start, *tight, items, theme, &ctx, opts).into_any_element()
@@ -2134,10 +2134,16 @@ enum Part {
 /// 段落:纯文本直接渲染;含图片时图片独占固定槽位,其余内容按连续文本段,段间距 gap。
 /// 块级公式:排出来的逐字形绘制,居中,高度 = 基线以上 + 基线以下;还没排出来时先按源码显示;
 /// 排不出来时源码下面加一行原因。高度与高度表是同一种算法(见 `paragraph_height`)。
-fn render_math_block(ix: usize, inlines: &[Inline], theme: &Theme, ctx: &RenderCtx, opts: &RenderOptions) -> AnyElement {
+fn render_math_block(ix: usize, block: &Block, theme: &Theme, ctx: &RenderCtx, opts: &RenderOptions) -> AnyElement {
     let m = opts.metrics;
-    let Some(text) = crate::markdown::display_math(inlines) else {
-        return render_paragraph(ix, inlines, theme, ctx, opts).into_any_element();
+    // 两种入口:只由一条 `$$…$$` 组成的段落(带源码区间),或解析后拆出来的公式块
+    let (text, inlines) = match block {
+        Block::Paragraph(inlines) => match crate::markdown::display_math(inlines) {
+            Some(text) => (text.clone(), inlines.to_vec()),
+            None => return render_paragraph(ix, inlines, theme, ctx, opts).into_any_element(),
+        },
+        Block::Math(text) => (text.clone(), vec![Inline::Math(text.clone())]),
+        _ => return div().into_any_element(),
     };
     // 设置里选了"线性文本"：整条公式显示成一行居中的文字
     if opts.inline_math.linear {
@@ -2146,7 +2152,7 @@ fn render_math_block(ix: usize, inlines: &[Inline], theme: &Theme, ctx: &RenderC
             .flex()
             .justify_center()
             .w_full()
-            .child(selectable_block(("md-math", ix), ix, None, ctx.top_ix, inlines, theme, color, m.em(1.0), LINE_H, opts))
+            .child(selectable_block(("md-math", ix), ix, None, ctx.top_ix, &inlines, theme, color, m.em(1.0), LINE_H, opts))
             .into_any_element();
     }
     let source = crate::markdown::math_source(&text.s);
@@ -2195,7 +2201,7 @@ fn render_math_block(ix: usize, inlines: &[Inline], theme: &Theme, ctx: &RenderC
         Some(MathState::Failed(reason)) => div()
             .flex()
             .flex_col()
-            .child(render_paragraph(ix, inlines, theme, ctx, opts))
+            .child(render_paragraph(ix, &inlines, theme, ctx, opts))
             .child(
                 div()
                     .pt(px(m.math_error_gap()))
@@ -2205,7 +2211,7 @@ fn render_math_block(ix: usize, inlines: &[Inline], theme: &Theme, ctx: &RenderC
                     .child(tr!("公式排不出来：{}", reason)),
             )
             .into_any_element(),
-        _ => render_paragraph(ix, inlines, theme, ctx, opts).into_any_element(),
+        _ => render_paragraph(ix, &inlines, theme, ctx, opts).into_any_element(),
     }
 }
 

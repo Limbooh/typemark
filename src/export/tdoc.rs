@@ -191,17 +191,17 @@ impl<'a> Builder<'a> {
     }
 
     /// 走到与 `end` 配对的结束事件为止，中间的内容按块处理。
-    fn blocks_until(&mut self, events: &mut Events, end: TagEnd) {
+    fn blocks_until(&mut self, events: &mut Events<'_>, end: TagEnd) {
         events.until(end, |events, event| self.block(events, event));
     }
 
-    fn blocks(&mut self, events: &mut Events) {
+    fn blocks(&mut self, events: &mut Events<'_>) {
         while let Some(event) = events.next() {
             self.block(events, event);
         }
     }
 
-    fn block(&mut self, events: &mut Events, event: Event<'static>) {
+    fn block(&mut self, events: &mut Events<'_>, event: Event<'static>) {
         match event {
             Event::Start(tag) => match tag {
                 Tag::Paragraph => {
@@ -273,7 +273,7 @@ impl<'a> Builder<'a> {
         }
     }
 
-    fn list(&mut self, events: &mut Events, start: Option<u64>) {
+    fn list(&mut self, events: &mut Events<'_>, start: Option<u64>) {
         // 有任务项的列表不画列表符号（勾选框就是它的符号），普通项自己补一个圆点
         let tasks = events.any_until(TagEnd::List(start.is_some()), |event| matches!(event, Event::TaskListMarker(_)));
         self.out.push_str(if start.is_none() { "#list(" } else { "#enum(" });
@@ -284,7 +284,7 @@ impl<'a> Builder<'a> {
             let _ = write!(self.out, "start: {start}, ");
         }
         let mut first = true;
-        let mut on_event = |this: &mut Self, events: &mut Events, event: Event<'static>| {
+        let mut on_event = |this: &mut Self, events: &mut Events<'_>, event: Event<'static>| {
             if let Event::Start(Tag::Item) = event {
                 if !first {
                     this.out.push_str(",\n");
@@ -310,7 +310,7 @@ impl<'a> Builder<'a> {
         self.out.push_str(")\n\n");
     }
 
-    fn table(&mut self, events: &mut Events, aligns: &[Alignment]) {
+    fn table(&mut self, events: &mut Events<'_>, aligns: &[Alignment]) {
         let align = aligns
             .iter()
             .map(|align| match align {
@@ -327,7 +327,7 @@ impl<'a> Builder<'a> {
              fill: (_, y) => if y == 0 {{ luma(238) }} else {{ none }},",
             aligns.len().max(1)
         );
-        let on_event = |this: &mut Self, events: &mut Events, event: Event<'static>| match event {
+        let on_event = |this: &mut Self, events: &mut Events<'_>, event: Event<'static>| match event {
             Event::Start(Tag::TableHead) => this.in_head = true,
             Event::End(TagEnd::TableHead) => this.in_head = false,
             Event::Start(Tag::TableRow) => this.out.push('\n'),
@@ -424,7 +424,7 @@ impl<'a> Builder<'a> {
     }
 
     /// 一张图片。`inline`：行内的小图；否则当块，居中，题注在下面。
-    fn image(&mut self, events: &mut Events, dest_url: &str, title: &str, inline: bool) {
+    fn image(&mut self, events: &mut Events<'_>, dest_url: &str, title: &str, inline: bool) {
         let mut alt = String::new();
         events.until(TagEnd::Image, |_, event| {
             if let Event::Text(text) = event {
@@ -509,7 +509,7 @@ impl<'a> Builder<'a> {
         self.out.push_str("]\n\n");
     }
 
-    fn inline(&mut self, events: &mut Events, event: Event<'static>) {
+    fn inline(&mut self, events: &mut Events<'_>, event: Event<'static>) {
         match event {
             Event::Text(text) => self.text(&text),
             Event::Code(text) => self.raw(&text),

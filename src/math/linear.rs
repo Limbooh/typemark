@@ -292,11 +292,22 @@ const SIZE: &[&str] = &[
 const DROP: &[&str] = &[
     "notag", "nonumber", "qedhere", "displaystyle", "textstyle", "scriptstyle", "scriptscriptstyle", "limits", "nolimits", "small",
     "tiny", "footnotesize", "scriptsize", "normalsize", "large", "huge", "Huge", "bigskip", "medskip", "smallskip", "newline", "noindent",
+    // 多行环境里的表格线：折成一行文字后没有对应物
+    "hline", "hdashline", "omit",
 ];
 
 /// 连着几个参数一起丢掉的命令。
-const DROP_ARGUMENT: &[(&str, usize)] =
-    &[("label", 1), ("tag", 1), ("phantom", 1), ("hphantom", 1), ("vphantom", 1), ("pdfsave", 0), ("pdfrestore", 0)];
+const DROP_ARGUMENT: &[(&str, usize)] = &[
+    ("label", 1),
+    ("tag", 1),
+    ("phantom", 1),
+    ("hphantom", 1),
+    ("vphantom", 1),
+    ("pdfsave", 0),
+    ("pdfrestore", 0),
+    ("cline", 1),
+    ("noalign", 1),
+];
 
 /// 只留某一个参数内容的命令：`\boxed{x}`、`\color{red}{x}`、`\raisebox{1em}{x}`。
 const KEEP_ARGUMENT: &[(&str, usize)] = &[
@@ -363,7 +374,7 @@ pub(crate) fn mathml(latex: &str, display: bool) -> Option<String> {
 
 /// LaTeX → MathML：改写、转换、把摘出来的文字放回去。转换器报错或者输出里留着它的报错标记都返回 `None`。
 fn convert(latex: &str, style: latex2mathml::DisplayStyle) -> Option<String> {
-    let (prepared, texts) = prepare(latex);
+    let (prepared, texts) = prepare(&crate::math::expand_macros(latex));
     let xml = sanitize(&latex2mathml::latex_to_mathml(&prepared, style).ok()?);
     if xml.contains("[PARSE ERROR") {
         return None;
@@ -466,9 +477,13 @@ fn sequence(nodes: Vec<Node>) -> String {
         }
         let prev = parts[..ix].iter().rev().find(|(_, text)| !text.is_empty());
         let binary = is_spaced_operator(part, prev);
+        // 逗号、分号后面空一格：`1, −1, 2, −2`；紧跟右括号或另一个标点时不空
+        let after_punct = prev.is_some_and(|(node, text)| is_punctuation(node, text))
+            && !part.starts_with([')', ']', '}', '⟩', ',', ';', ':']);
         if !out.is_empty()
             && (binary
                 || after_operator
+                || after_punct
                 || starts_operand(node, part, prev)
                 || is_big_operator(prev))
         {
@@ -478,6 +493,11 @@ fn sequence(nodes: Vec<Node>) -> String {
         after_operator = binary;
     }
     out
+}
+
+/// 逗号、分号、冒号这类标点：后面留一个空格。
+fn is_punctuation(node: &Node, text: &str) -> bool {
+    node.has_tag_name("mo") && matches!(text, "," | ";" | ":")
 }
 
 fn is_matrix_fence(node: &Node) -> bool {
@@ -550,12 +570,17 @@ fn is_spaced_operator(part: &str, prev: Option<&(Node, String)>) -> bool {
 
 fn ends_with_operator_or_open_fence<'a, 'input>(node: Node<'a, 'input>, text: &str) -> bool {
     if node.has_tag_name("mo") {
-        // 右括号后面是二元
-        !text.ends_with([')', ']', '}', '⟩'])
+        // 右括号后面是二元；省略号算一个操作数，`⋯ = 1/2` 的等号两侧照常留空
+        !text.ends_with([')', ']', '}', '⟩']) && !is_ellipsis(text)
     } else {
         // 一对括号包起来的一串以右括号结尾，算操作数
         node.has_tag_name("mrow") && text.ends_with(['(', '[', '{', '⟨'])
     }
+}
+
+/// 省略号：`\ldots`、`\cdots`、`\vdots`、`\ddots` 转出来的记号。
+fn is_ellipsis(text: &str) -> bool {
+    !text.is_empty() && text.chars().all(|c| "…⋯⋮⋱".contains(c))
 }
 
 /// 带上下标、上下限的记号：`lim_(x → 0)`、`∑_(i = 1)^n`。它们的主体是第一个子节点。
@@ -637,6 +662,7 @@ fn render(node: &Node) -> String {
         },
         "msup" | "msub" | "msubsup" | "munder" | "mover" | "munderover" => script(node),
         "mtable" => {
+            // 最后一行后面的 `\\` 不算一行
             let rows: Vec<String> = children(node)
                 .into_iter()
                 .filter(|row| row.has_tag_name("mtr"))
@@ -648,6 +674,7 @@ fn render(node: &Node) -> String {
                         .collect::<Vec<_>>()
                         .join(" ")
                 })
+                .filter(|row| !row.trim().is_empty())
                 .collect();
             format!("({})", rows.join("; "))
         }
@@ -815,6 +842,12 @@ mod tests {
             (r"a \oplus b \otimes c", "a ⊕ b ⊗ c"),
             (r"\langle x \rangle", "⟨x⟩"),
             (r"\hbar \omega", "ℏω"),
+            // 省略号、逗号当操作数：后面的运算符与标点两侧照常留空
+            (r"1-2+3-4+\cdots=\frac14", "1 − 2 + 3 − 4 + ⋯ = 1/4"),
+            (r"1,-1,2,-2,3,-3,\dots", "1, −1, 2, −2, 3, −3, …"),
+            (r"\zeta(2)=\frac{\pi^2}{6},\quad \zeta(4)=\frac{\pi^4}{90}", "ζ(2) = (π^2)/6,  ζ(4) = (π^4)/90"),
+            // 表格线折成一行文字后没有对应物：连同环境一起照常转换
+            (r"\begin{aligned} a &= b \\ \hline c &= d \end{aligned}", "(a = b; c = d)"),
         ];
         for (latex, want) in cases {
             assert_eq!(linear(latex), want, "latex: {latex}");
@@ -827,6 +860,8 @@ mod tests {
         for latex in [
             r"\begin{cases} a & p \\ b & q \end{cases}",
             r"\begin{aligned} a &= b \\ c &= d \end{aligned}",
+            // 多行写法（`$$…$$` 里的真实换行）与表格线
+            "\n\\begin{aligned}\nT &= 1-2+3 \\\\\n\\hline 2T &= 4 \\\\\n\\end{aligned}\n",
             r"f(x)=\begin{cases} 1 & x>0 \\ 0 & \text{否则} \end{cases}",
             r"\xrightarrow[a]{b}", r"a \Big( b \bigr)", r"\boxed{x}", r"\color{red}{x}", r"x \tag{1}", r"\varnothing",
             r"\deg x", r"1, \dots, n", r"\begin{pmatrix} a & b \\ c & d \end{pmatrix}", r"\sum_{\substack{i<j \\ k}} a",

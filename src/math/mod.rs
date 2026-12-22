@@ -25,7 +25,203 @@ pub fn mathml(latex: &str, display: bool) -> Option<String> {
 
 /// LaTeX → Typst 的数学源码，PDF 导出把它写进整篇文档里排版。命令名已按 typst 当前版本的符号名替换。
 pub(crate) fn typst_math(latex: &str) -> Result<String, MathError> {
-    convert(&with_current_symbols(latex))
+    convert(&with_current_symbols(&expand_macros(latex)))
+}
+
+/// 展开公式里的宏定义：`\newcommand{\x}{…}`、`\renewcommand*{\x}{…}`、`\providecommand`、`\def\x{…}`，
+/// 可带 `[n]`（或 `\def` 的 `#1…#n`）参数个数，宏体里的 `#1`–`#9` 换成调用点的实参；
+/// 定义本身从源码里移除。宏引用宏时逐轮展开，最多 8 轮兜底自引用。没有定义的公式原样返回。
+pub(crate) fn expand_macros(latex: &str) -> std::borrow::Cow<'_, str> {
+    const ROUNDS: usize = 8;
+    let wanted = ["\\newcommand", "\\renewcommand", "\\providecommand", "\\def"];
+    if !wanted.iter().any(|key| latex.contains(key)) {
+        return std::borrow::Cow::Borrowed(latex);
+    }
+    let mut macros: Vec<Macro> = Vec::new();
+    let mut current = latex.to_string();
+    let mut rounds = 0usize;
+    while rounds < ROUNDS {
+        rounds += 1;
+        let (found, rest) = collect_macros(&current);
+        if !found.is_empty() {
+            macros.extend(found);
+            let next = apply_macros(&rest, &macros);
+            if next == current {
+                break;
+            }
+            current = next;
+        } else if !macros.is_empty() {
+            let next = apply_macros(&current, &macros);
+            if next == current {
+                break;
+            }
+            current = next;
+        } else {
+            break;
+        }
+    }
+    if current == *latex {
+        std::borrow::Cow::Borrowed(latex)
+    } else {
+        std::borrow::Cow::Owned(current)
+    }
+}
+
+/// 一个宏：名字（不带反斜杠）、参数个数、宏体。
+type Macro = (String, usize, String);
+
+/// 扫一遍源码，摘出全部宏定义，返回（定义列表，去掉定义之后的源码）。
+/// 不完整的定义（缺宏名或缺宏体）原样保留，不再往下扫（防误吃后面的内容）。
+fn collect_macros(latex: &str) -> (Vec<Macro>, String) {
+    let mut macros: Vec<Macro> = Vec::new();
+    let mut kept = String::with_capacity(latex.len());
+    let mut rest = latex;
+    while let Some(at) = rest.find('\\') {
+        kept.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let (name, after) = command_name(&rest[1..]);
+        let is_def = name == "def";
+        if !is_def && name != "newcommand" && name != "renewcommand" && name != "providecommand" {
+            kept.push('\\');
+            kept.push_str(name);
+            rest = after;
+            continue;
+        }
+        let mut cursor = after;
+        if !is_def {
+            cursor = cursor.strip_prefix('*').unwrap_or(cursor);
+        }
+        // 宏名：`{\x}` 或直接 `\x`
+        let macro_name = if let Some(stripped) = cursor.trim_start().strip_prefix('{') {
+            let (inner, after_name) = command_name(stripped.strip_prefix('\\').unwrap_or(stripped));
+            let Some(close) = after_name.find('}') else { break };
+            cursor = &after_name[close + 1..];
+            inner.to_string()
+        } else if let Some(stripped) = cursor.strip_prefix('\\') {
+            let (inner, after_name) = command_name(stripped);
+            if inner.is_empty() {
+                break;
+            }
+            cursor = after_name;
+            inner.to_string()
+        } else {
+            break;
+        };
+        // `\newcommand{\x}[2]` 的参数个数
+        let mut arity = 0usize;
+        let trimmed = cursor.trim_start();
+        if let Some(stripped) = trimmed.strip_prefix('[') {
+            if let Some(close) = stripped.find(']') {
+                if let Ok(n) = stripped[..close].trim().parse::<usize>() {
+                    arity = n.min(9);
+                    cursor = &stripped[close + 1..];
+                }
+            }
+        }
+        if is_def {
+            // `\def\x#1#2{…}`：连着的 `#n`，最后一个 n 就是参数个数
+            let mut digits = cursor.trim_start();
+            while let Some(n) = digits.strip_prefix('#').and_then(|t| t.chars().next().and_then(|c| c.to_digit(10))) {
+                arity = n as usize;
+                digits = &digits[1 + 1..];
+            }
+            cursor = digits;
+        }
+        let Some((body, after_body)) = balanced_group(cursor) else { break };
+        macros.push((macro_name, arity, body.to_string()));
+        rest = after_body;
+    }
+    kept.push_str(rest);
+    (macros, kept)
+}
+
+/// `\` 后面的命令名（字母串；单个非字母字符自成一条命令）与剩余部分。
+fn command_name(rest: &str) -> (&str, &str) {
+    let letters = rest.chars().take_while(|c| c.is_alphabetic()).count();
+    if letters > 0 {
+        rest.split_at(letters)
+    } else {
+        let len = rest.chars().next().map_or(0, char::len_utf8);
+        rest.split_at(len)
+    }
+}
+
+/// 平衡的花括号组：`{…}` 里面的内容与组之后的剩余部分。
+fn balanced_group(rest: &str) -> Option<(&str, &str)> {
+    let inner = rest.trim_start().strip_prefix('{')?;
+    let mut depth = 1usize;
+    for (at, c) in inner.char_indices() {
+        match c {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((&inner[..at], &inner[at + 1..]));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// 把源码里的宏调用换成宏体（`#1`–`#9` 换成实参）。名字最长的宏先匹配：`\m` 不会吞掉 `\mat`。
+fn apply_macros(latex: &str, macros: &[Macro]) -> String {
+    let mut ordered: Vec<&Macro> = macros.iter().collect();
+    ordered.sort_by_key(|(name, _, _)| std::cmp::Reverse(name.len()));
+    let mut out = String::with_capacity(latex.len());
+    let mut rest = latex;
+    while let Some(at) = rest.find('\\') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let (name, after) = command_name(&rest[1..]);
+        let Some((_, arity, body)) = ordered.iter().find(|(known, _, _)| *known == name) else {
+            out.push('\\');
+            out.push_str(name);
+            rest = after;
+            continue;
+        };
+        let mut cursor = after;
+        let mut args: Vec<&str> = Vec::with_capacity(*arity);
+        let mut complete = true;
+        for _ in 0..*arity {
+            match balanced_group(cursor) {
+                Some((arg, after_arg)) => {
+                    args.push(arg);
+                    cursor = after_arg;
+                }
+                None => {
+                    complete = false;
+                    break;
+                }
+            }
+        }
+        if !complete {
+            out.push('\\');
+            out.push_str(name);
+            rest = after;
+            continue;
+        }
+        let mut body_rest = body.as_str();
+        while let Some(at) = body_rest.find('#') {
+            out.push_str(&body_rest[..at]);
+            let after_hash = &body_rest[at + 1..];
+            match after_hash.chars().next().and_then(|c| c.to_digit(10)) {
+                Some(n) if n >= 1 && (n as usize) <= args.len() => {
+                    out.push_str(args[n as usize - 1]);
+                    body_rest = &after_hash[1..];
+                }
+                _ => {
+                    out.push('#');
+                    body_rest = after_hash;
+                }
+            }
+        }
+        out.push_str(body_rest);
+        rest = cursor;
+    }
+    out.push_str(rest);
+    out
 }
 
 /// 内嵌数学字体在 typst 里的族名。gpui 登记的族名不一样，要用 `gpui_family` 查。
@@ -254,7 +450,7 @@ pub fn typeset(
     display: bool,
     body_family: Option<&str>,
 ) -> Result<Formula, MathError> {
-    let code = convert(&with_current_symbols(latex))?;
+    let code = convert(&with_current_symbols(&expand_macros(latex)))?;
     // 公式里有数学字体不认的字符（中文等）时，带上能画出它们的系统字体
     let missing = world::missing_chars(latex);
     let assets = match body_family.filter(|_| !missing.is_empty()) {
@@ -282,7 +478,8 @@ pub fn typeset(
 /// 排在最前面的基线标记的字号（typst 的 pt）：小到看不见，提取时按它的纵坐标定基线，然后丢掉。
 const MARK_PT: f64 = 0.1;
 
-/// 主文档：零边距、行间不留空（否则行框会把上下超出的笔画裁掉），公式按 mitex 的作用域求值。
+/// 主文档：零边距、块间不留空，公式按 mitex 的作用域求值。行距保留 typst 默认（0.65em）：
+/// 多行公式（aligned 等）的行与行之间取的正是 par leading，设成 0 会把行挤在一起。
 /// 一律用行内公式：块级公式的 frame 可能被 typst 摊平进页面、基线信息丢失；块级样式改由
 /// `display()` 在公式内部强制。开头的 `#text` 是基线标记。
 fn document(code: &str, display: bool, fallback_families: &[String]) -> String {
@@ -304,7 +501,7 @@ fn document(code: &str, display: bool, fallback_families: &[String]) -> String {
     format!(
         "#set page(width: auto, height: auto, margin: 0pt, fill: none)\n\
          #set text(size: {BASE_PT}pt, font: {font})\n\
-         #set par(leading: 0pt, spacing: 0pt)\n\
+         #set par(spacing: 0pt)\n\
          #set block(above: 0pt, below: 0pt)\n\
          #import \"/mitex/mod.typ\": mitex-scope\n\
          #math.equation(block: false, eval({}, mode: \"math\", scope: mitex-scope))\n",
@@ -1084,6 +1281,31 @@ mod tests {
         );
         let error = typeset(r"\label", false, None).expect_err("不带参数的 \\label 排不出来");
         assert!(error.to_string().contains("label"), "{error}");
+    }
+
+    /// 宏定义展开：`\newcommand` / `\def`、带参数、宏引用宏、自引用有轮数上限；展开后能真的排版。
+    #[test]
+    fn macro_definitions_expand() {
+        let expand = |s: &str| expand_macros(s).into_owned();
+        // 没有定义的公式原样返回
+        assert!(matches!(expand_macros("x \\in \\R"), std::borrow::Cow::Borrowed(_)));
+        assert_eq!(expand(r"\newcommand{\R}{\mathbb{R}} x\in\R^2"), r" x\in\mathbb{R}^2");
+        assert_eq!(expand(r"\newcommand{\avg}[2]{\frac{#1}{#2}}\avg{a}{b}"), r"\frac{a}{b}");
+        // 展开是字面替换（LaTeX 数学模式本就不看空格）
+        assert_eq!(expand(r"\def\eq{=} a\eq b"), r" a= b");
+        // `\def\x#1{…}` 的参数个数写法
+        assert_eq!(expand(r"\def\sq#1{#1^2} \sq{x}"), r" x^2");
+        // 宏引用宏：多轮展开
+        assert_eq!(expand(r"\newcommand{\RR}{\R}\newcommand{\R}{\mathbb{R}} x\in\RR"), r" x\in\mathbb{R}");
+        // 名字最长先匹配：定义了 \m 之后 \mat 不受影响
+        assert_eq!(expand(r"\newcommand{\m}{!} \mat{a}"), r" \mat{a}");
+        // 实参不够：调用点原样保留
+        assert_eq!(expand(r"\newcommand{\p}[2]{(#1,#2)} \p{a}"), r" \p{a}");
+        // 自引用：轮数上限兜底，不悬挂、定义被移除
+        let self_ref = expand(r"\newcommand{\x}{\x y}\x");
+        assert!(!self_ref.contains("\\newcommand"), "{self_ref}");
+        // 展开后的公式真的能排版
+        typeset(&expand(r"\newcommand{\RR}{\mathbb{R}} x\in\RR"), false, None).expect("宏展开后能排版");
     }
 
     /// 占位里各个空格在数学字体里的步进（em）：按字体实际给出的值算占位总宽。

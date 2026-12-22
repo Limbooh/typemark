@@ -101,8 +101,8 @@ pub enum Block {
     RawHtml(String),
     /// 脚注定义体 `[^名称]: 内容`（渲染时在文末汇总，正文只留引用标）。
     FootnoteDefinition { label: String, blocks: Vec<Block> },
-    /// 块级公式 `$$…$$`（含定界符）。
-    Math(String),
+    /// 块级公式 `$$…$$`（含定界符，`src` 是它在全文里的区间：复制 LaTeX、Live Preview 靠它定位）。
+    Math(Text),
 }
 
 /// 表格每个单元格在原文里的字节区间：从前一个竖线之后到下一个竖线/行尾，连两侧空白一起算。
@@ -267,7 +267,7 @@ pub fn parse_document(source: &str) -> Document {
                 }),
                 _ => {}
             },
-            Event::End(tag_end) => finish_tag(tag_end, span, &mut stack, &mut document),
+            Event::End(tag_end) => finish_tag(tag_end, span, &mut stack, &mut document, source),
             Event::Text(text) => match stack.last_mut() {
                 Some(Frame::CodeBlock { buf, .. } | Frame::HtmlBlock { buf }) => buf.push_str(&text),
                 _ => push_inline(Inline::Text(Text::new(text, Some(span))), &mut stack),
@@ -308,11 +308,487 @@ pub fn parse_document(source: &str) -> Document {
 
     document.extend(drain_frames(&mut stack));
     rewrite_wikilink_embeds(&mut document);
+    // 先折 `<br>` 换行（`…$$<br>` 的尾部才会变成空白），再认 `\(...\)` / `\[...\]` 数学与货币，
+    // 最后拆块级公式；几个改写互不影响
+    hard_breaks_in_place(&mut document);
+    math_brackets_in_place(&mut document, source);
+    currency_guard_in_place(&mut document, source);
+    split_display_math(&mut document, &mut ranges);
+    debug_assert_eq!(document.len(), ranges.len(), "块数与区间数在改写后必须一致");
     // 逐块 push 时容量翻倍增长，尾部多余的部分裁掉
     let (mut document, mut ranges) = (document, ranges);
     document.shrink_to_fit();
     ranges.shrink_to_fit();
     Document { blocks: document, ranges, meta_end }
+}
+
+/// 把段落按其中的 `$$…$$` 拆开：pulldown-cmark 把 `$$…$$` 一律给成行内事件，夹在文字中间的
+/// 多行公式不拆开就没法按块级公式排版。返回（块, 该块在源码里的区间）；段落里没有公式时
+/// 就是原段落本身。
+fn split_paragraph_pieces(inlines: Vec<Inline>, full: Range<usize>) -> Vec<(Block, Range<usize>)> {
+    let mut pieces: Vec<(Block, Range<usize>)> = Vec::new();
+    let mut text: Vec<Inline> = Vec::new();
+    // 文字部分在源码里的范围（首尾行内的区间并起来），`$$` 前后只有空白时整段丢掉
+    let mut span: Option<Range<usize>> = None;
+    fn flush_text(
+        text: &mut Vec<Inline>,
+        span: &mut Option<Range<usize>>,
+        pieces: &mut Vec<(Block, Range<usize>)>,
+        full: &Range<usize>,
+    ) {
+        if text.iter().all(|inline| matches!(inline, Inline::Text(t) if t.s.trim().is_empty())) {
+            text.clear();
+            *span = None;
+            return;
+        }
+        let range = span.take().unwrap_or_else(|| full.clone());
+        pieces.push((Block::Paragraph(std::mem::take(text)), range));
+    }
+    for inline in inlines {
+        match inline {
+            Inline::Math(t) if t.s.starts_with("$$") => {
+                flush_text(&mut text, &mut span, &mut pieces, &full);
+                let range = t.src.clone().unwrap_or_else(|| full.clone());
+                pieces.push((Block::Math(t), range));
+            }
+            other => {
+                let inline_span = match &other {
+                    Inline::Text(t) | Inline::Math(t) | Inline::Code(t) => t.src.clone(),
+                    Inline::Image { alt, .. } => alt.src.clone(),
+                    _ => None,
+                };
+                if let Some(s) = inline_span {
+                    match &mut span {
+                        Some(cur) => cur.end = cur.end.max(s.end),
+                        None => span = Some(s),
+                    }
+                }
+                text.push(other);
+            }
+        }
+    }
+    flush_text(&mut text, &mut span, &mut pieces, &full);
+    pieces
+}
+
+/// 把段落里的 `$$…$$` 拆成独立的公式块。`ranges` 是与 `blocks` 一一对应的顶层块区间，
+/// 拆开段落时区间也跟着拆（Live Preview 与点击定位都靠它们对上源码）；容器内部没有区间，
+/// 递归进去只拆块。
+fn split_display_math(blocks: &mut Vec<Block>, ranges: &mut Vec<Range<usize>>) {
+    debug_assert_eq!(blocks.len(), ranges.len());
+    let mut ix = 0;
+    while ix < blocks.len() {
+        match blocks.get_mut(ix) {
+            Some(Block::Quote(inner) | Block::FootnoteDefinition { blocks: inner, .. }) => {
+                split_display_math_in_place(inner);
+            }
+            Some(Block::List { items, .. }) => {
+                items.iter_mut().for_each(split_display_math_in_place);
+            }
+            Some(Block::Paragraph(_)) => {}
+            _ => {
+                ix += 1;
+                continue;
+            }
+        }
+        let Block::Paragraph(inlines) = &mut blocks[ix] else {
+            ix += 1;
+            continue;
+        };
+        let full = ranges[ix].clone();
+        let inlines = std::mem::take(inlines);
+        let mut pieces = split_paragraph_pieces(inlines, full);
+        match pieces.len() {
+            0 => blocks[ix] = Block::Paragraph(Vec::new()),
+            1 => {
+                let (block, _) = pieces.pop().expect("pieces 不为空");
+                // 还是普通段落时保持原块（区间不动）；整段只有公式时换成公式块
+                blocks[ix] = block;
+            }
+            count => {
+                // 第一块顶掉原段落（此刻它的行内已被 take 空），其余插在后面
+                let (mut new_blocks, mut new_ranges): (Vec<_>, Vec<_>) = pieces.into_iter().unzip();
+                blocks[ix] = new_blocks.remove(0);
+                ranges[ix] = new_ranges.remove(0);
+                let tail_blocks = blocks.split_off(ix + 1);
+                let tail_ranges = ranges.split_off(ix + 1);
+                blocks.extend(new_blocks);
+                ranges.extend(new_ranges);
+                blocks.extend(tail_blocks);
+                ranges.extend(tail_ranges);
+                ix += count;
+                continue;
+            }
+        }
+        ix += 1;
+    }
+}
+
+/// 容器（引用/列表项/脚注定义）内部的同款拆分：容器不记顶层区间，只拆块。
+fn split_display_math_in_place(blocks: &mut Vec<Block>) {
+    let mut ix = 0;
+    while ix < blocks.len() {
+        match blocks.get_mut(ix) {
+            Some(Block::Quote(inner) | Block::FootnoteDefinition { blocks: inner, .. }) => {
+                split_display_math_in_place(inner);
+            }
+            Some(Block::List { items, .. }) => {
+                items.iter_mut().for_each(split_display_math_in_place);
+                ix += 1;
+                continue;
+            }
+            Some(Block::Paragraph(_)) => {}
+            _ => {
+                ix += 1;
+                continue;
+            }
+        }
+        let Block::Paragraph(inlines) = &mut blocks[ix] else {
+            ix += 1;
+            continue;
+        };
+        let inlines = std::mem::take(inlines);
+        let mut pieces: Vec<Block> =
+            split_paragraph_pieces(inlines, 0..0).into_iter().map(|(block, _)| block).collect();
+        match pieces.len() {
+            0 => blocks[ix] = Block::Paragraph(Vec::new()),
+            1 => blocks[ix] = pieces.pop().expect("pieces 不为空"),
+            count => {
+                // 第一块顶掉原段落（此刻它的行内已被 take 空），其余插在后面
+                blocks[ix] = pieces.remove(0);
+                let tail = blocks.split_off(ix + 1);
+                blocks.append(&mut pieces);
+                blocks.extend(tail);
+                ix += count;
+                continue;
+            }
+        }
+        ix += 1;
+    }
+}
+
+/// 行内 HTML `<br>`、`<br/>`、`<br />`、`</br>`（大小写不限）改成硬换行，`<b>`/`<i>`/`<sub>` 等
+/// 与导出同一套口径（`export::inline_tag`）。Typora 同样在单元格里把 `<br>` 排成换行；
+/// pulldown-cmark 只在行尾反斜杠处给硬换行，不认这些标签。
+fn hard_breaks_in_place(blocks: &mut [Block]) {
+    for block in blocks {
+        match block {
+            Block::Paragraph(inlines) | Block::Heading { inlines, .. } => {
+                hard_breaks_in_inlines(inlines)
+            }
+            Block::Quote(inner) => hard_breaks_in_place(inner),
+            Block::List { items, .. } => items.iter_mut().for_each(|item| hard_breaks_in_place(item)),
+            Block::Table { header, rows, .. } => {
+                header.iter_mut().for_each(hard_breaks_in_inlines);
+                rows.iter_mut().for_each(|row| row.iter_mut().for_each(hard_breaks_in_inlines));
+            }
+            Block::FootnoteDefinition { blocks: inner, .. } => hard_breaks_in_place(inner),
+            _ => {}
+        }
+    }
+}
+
+/// 源码里 `\(`…`\)`、`\[...\]` 定界符的数学。pulldown 把 `\(` 当转义括号，事件文本里反斜杠已经
+/// 被吃掉，靠"文本节点源码区间的前一字节是反斜杠"认出定界符；公式内容取源码原文（LaTeX 的
+/// `\%` 这类转义原样保留）。`\(...\)` 在一个节点内（行内公式），`\[...\]` 可以跨节点跨行
+/// （块级公式，整段只有它时按块级排版）。pulldown-cmark 只认 `$`，这里补齐 OpenIDEA 那套写法。
+fn math_brackets_in_place(blocks: &mut [Block], source: &str) {
+    for block in blocks {
+        match block {
+            Block::Paragraph(inlines) | Block::Heading { inlines, .. } => {
+                math_brackets_in_inlines(inlines, source)
+            }
+            Block::Quote(inner) => math_brackets_in_place(inner, source),
+            Block::List { items, .. } => {
+                items.iter_mut().for_each(|item| math_brackets_in_place(item, source))
+            }
+            Block::Table { header, rows, .. } => {
+                header.iter_mut().for_each(|cell| math_brackets_in_inlines(cell, source));
+                rows.iter_mut().for_each(|row| row.iter_mut().for_each(|cell| math_brackets_in_inlines(cell, source)));
+            }
+            Block::FootnoteDefinition { blocks: inner, .. } => math_brackets_in_place(inner, source),
+            _ => {}
+        }
+    }
+}
+
+/// 起点定界符：节点源码区间开头是被转义的 `(` 或 `[`。返回（配对的终点字符，内容的源码起点）。
+fn bracket_opener(inline: &Inline, source: &str) -> Option<(char, usize)> {
+    let Inline::Text(text) = inline else { return None };
+    let range = text.src.as_ref()?;
+    let start = range.start;
+    let first = source[start..].chars().next()?;
+    let pair = match first {
+        '(' => ')',
+        '[' => ']',
+        _ => return None,
+    };
+    (start > 0 && source.as_bytes()[start - 1] == b'\\').then_some((pair, start + first.len_utf8()))
+}
+
+/// 在 `range`（源码区间）里找被转义的 `pair`：返回（内容终点 = 反斜杠的位置，终点字符之后的字节）。
+fn escaped_closer(source: &str, range: Range<usize>, pair: char) -> Option<(usize, usize)> {
+    let bytes = source.as_bytes();
+    let pair_bytes = pair.len_utf8();
+    let mut at = range.start + 1;
+    while at + pair_bytes <= range.end {
+        if bytes[at] == b'\\' {
+            // 反斜杠后面正好是配对字符才算终点；其余跳过反斜杠和它后面的字符
+            if source[at + 1..].starts_with(pair) {
+                return Some((at, at + 1 + pair_bytes));
+            }
+            at += 1 + source[at + 1..].chars().next()?.len_utf8();
+            continue;
+        }
+        at += 1;
+    }
+    None
+}
+
+/// 把 `\(...\)` / `\[...\]` 折成行内公式。内容取源码原文，显示文本包上 `$` / `$$`。
+fn math_brackets_in_inlines(inlines: &mut Vec<Inline>, source: &str) {
+    let candidate = inlines.iter().any(|inline| match inline {
+        Inline::Text(text) => text.src.clone().map_or(false, |r| {
+            r.start > 0
+                && matches!(source[r.start..].chars().next(), Some('(' | '['))
+                && source.as_bytes()[r.start - 1] == b'\\'
+        }),
+        _ => false,
+    });
+    if !candidate {
+        return;
+    }
+    let mut out: Vec<Inline> = Vec::with_capacity(inlines.len());
+    let mut ix = 0usize;
+    while ix < inlines.len() {
+        // 起点定界符：`开括号` 前一字节是反斜杠，内容从括号之后开始
+        let Some((pair, content_start)) = bracket_opener(&inlines[ix], source) else {
+            out.push(inlines[ix].clone());
+            ix += 1;
+            continue;
+        };
+        let Inline::Text(text) = &inlines[ix] else { unreachable!("bracket_opener 只认 Text") };
+        let node_range = text.src.clone().unwrap_or(0..0);
+        let open_backslash = node_range.start - 1;
+        // 先看终点是否在同一个节点里
+        if let Some((content_end, after_close)) = escaped_closer(source, node_range.clone(), pair) {
+            let content = &source[content_start..content_end];
+            let framing = if pair == ')' { ("$", "$") } else { ("$$", "$$") };
+            let src_range = open_backslash..after_close;
+            // 终点之后的显示文本（源码区间对得上）
+            let tail_text = &text.s[after_close - node_range.start..];
+            let tail_src = after_close..node_range.end;
+            out.push(Inline::Math(Text::new(format!("{}{}{}", framing.0, content, framing.1), Some(src_range))));
+            if !tail_text.is_empty() {
+                out.push(Inline::Text(Text::new(tail_text.to_string(), Some(tail_src))));
+            }
+            ix += 1;
+            continue;
+        }
+        // 跨节点（`\[...\]` 跨行，`\(...\)` 被 pulldown 切开）：终点是"源码区间开头那个配对字符
+        // 前面带反斜杠"的文本节点；中间的内容节点跳过继续找，遇到强调/图片这类节点就放弃
+        let mut end = None;
+        for probe in ix + 1..inlines.len() {
+            match &inlines[probe] {
+                Inline::Text(t) => {
+                    let is_closer_head = t.src.clone().map_or(false, |r| {
+                        r.start > 0
+                            && source[r.start..].starts_with(pair)
+                            && source.as_bytes()[r.start - 1] == b'\\'
+                    });
+                    if is_closer_head {
+                        let r = t.src.clone().unwrap_or(0..0);
+                        let close_len = 1 + pair.len_utf8();
+                        // 内容到终点括号之前的反斜杠为止
+                        end = Some((probe, r.start - 1, r.start + close_len));
+                    }
+                }
+                _ => break,
+            }
+            if end.is_some() {
+                break;
+            }
+        }
+        let Some((end_ix, content_end, after_close)) = end else {
+            out.push(inlines[ix].clone());
+            ix += 1;
+            continue;
+        };
+        // 内容含中间节点的换行：直接切源码
+        let content = source[content_start..content_end].to_string();
+        let src_range = open_backslash..after_close;
+        let framing = if pair == ')' { ("$", "$") } else { ("$$", "$$") };
+        out.push(Inline::Math(Text::new(format!("{}{}{}", framing.0, content, framing.1), Some(src_range))));
+        // 终点节点的剩余文本（`\]` 自成节点时它没有剩余）
+        if let Inline::Text(t) = &inlines[end_ix] {
+            let r = t.src.clone().unwrap_or(0..0);
+            if after_close < r.end {
+                let tail_text = &t.s[after_close - r.start..];
+                if !tail_text.is_empty() {
+                    out.push(Inline::Text(Text::new(tail_text.to_string(), Some(after_close..r.end))));
+                }
+            }
+        }
+        ix = end_ix + 1;
+    }
+    *inlines = out;
+}
+
+/// 闭合 `$` 之后紧跟数字的行内公式还原成文字：`$5-$10` 是价格区间不是数学
+/// （pulldown 只挡了 `$5 and $10` 这种中间有空白的）。导出侧用同一判定（`currency_math_at`）。
+fn currency_guard_in_place(blocks: &mut [Block], source: &str) {
+    for block in blocks {
+        match block {
+            Block::Paragraph(inlines) | Block::Heading { inlines, .. } => {
+                for inline in inlines.iter_mut() {
+                    if let Inline::Math(t) = inline
+                        && !t.s.starts_with("$$")
+                        && t.src.clone().is_some_and(|r| currency_math_at(source, r.end))
+                    {
+                        *inline = Inline::Text(t.clone());
+                    }
+                }
+            }
+            Block::Quote(inner) => currency_guard_in_place(inner, source),
+            Block::List { items, .. } => {
+                items.iter_mut().for_each(|item| currency_guard_in_place(item, source))
+            }
+            Block::Table { header, rows, .. } => {
+                let mut fix = |inlines: &mut Vec<Inline>| {
+                    for inline in inlines.iter_mut() {
+                        if let Inline::Math(t) = inline
+                            && !t.s.starts_with("$$")
+                            && t.src.clone().is_some_and(|r| currency_math_at(source, r.end))
+                        {
+                            *inline = Inline::Text(t.clone());
+                        }
+                    }
+                };
+                header.iter_mut().for_each(fix);
+                rows.iter_mut().for_each(|row| row.iter_mut().for_each(&mut fix));
+            }
+            Block::FootnoteDefinition { blocks: inner, .. } => currency_guard_in_place(inner, source),
+            _ => {}
+        }
+    }
+}
+
+/// `after_content` 是行内公式的内容终点（屏幕侧是闭合 `$` 之后，导出侧的事件区间是闭合 `$`
+/// 之前），跳过一个 `$` 再看：下一个字符是数字就当货币文字。
+pub(crate) fn currency_math_at(source: &str, after_content: usize) -> bool {
+    source
+        .get(after_content..)
+        .and_then(|rest| Some(rest.strip_prefix('$').unwrap_or(rest)))
+        .is_some_and(|next| next.chars().next().is_some_and(|c| c.is_ascii_digit()))
+}
+
+/// ```math 围栏的内容行区间：跳过开头围栏行，到结尾围栏行之前。
+fn math_fence_content_span(source: &str, span: Range<usize>) -> Range<usize> {
+    let block = source.get(span.start..span.end).unwrap_or("");
+    let start = span.start + block.find('\n').map_or(0, |at| at + 1);
+    let end = span.start + block.rfind("```").unwrap_or(block.len());
+    start..end.max(start)
+}
+
+/// 公式（带定界符）的源码原文去掉定界符：`$…$`、`$$…$$`、`\(...\)`、`\[...\]`、```math 的内容都适用。
+pub fn strip_math_delimiters(raw: &str) -> &str {
+    let s = raw.trim();
+    let s = s.strip_prefix("$$").or_else(|| s.strip_prefix('$')).unwrap_or(s);
+    let s = s.strip_suffix("$$").or_else(|| s.strip_suffix('$')).unwrap_or(s);
+    let s = s.strip_prefix(r"\[").or_else(|| s.strip_prefix(r"\(")).unwrap_or(s);
+    let s = s.strip_suffix(r"\]").or_else(|| s.strip_suffix(r"\)")).unwrap_or(s);
+    s.trim()
+}
+
+fn hard_breaks_in_inlines(inlines: &mut Vec<Inline>) {    if !inlines.iter().any(|inline| match inline {
+        Inline::Text(t) => t.s.contains('<'),
+        _ => false,
+    }) {
+        return;
+    }
+    let mut out: Vec<Inline> = Vec::with_capacity(inlines.len());
+    // 刚改写过硬换行：紧随其后的软换行（源码换行折成的空格）不再保留
+    let mut after_break = false;
+    for inline in std::mem::take(inlines) {
+        if after_break && matches!(&inline, Inline::Text(t) if t.s.chars().all(char::is_whitespace)) {
+            continue;
+        }
+        after_break = false;
+        match inline {
+            Inline::Text(text) => {
+                // 相邻文本先并起来（pulldown 会把 `a<br>b` 拆成几个节点），`src` 不相接的不并
+                let append = |out: &mut Vec<Inline>, text: Text| {
+                    if let Some(Inline::Text(prev)) = out.last_mut()
+                        && merge_text(prev, &text)
+                    {
+                        return;
+                    }
+                    out.push(Inline::Text(text));
+                };
+                let mut rest: &str = &text;
+                let base = text.src.clone();
+                let mut consumed = 0usize;
+                while let Some(at) = rest.find('<') {
+                    let tag_end = rest[at..].find('>').map(|end| at + end + 1);
+                    let Some(tag_end) = tag_end else { break };
+                    let tag = &rest[at..tag_end];
+                    if matches!(crate::export::inline_tag(tag), crate::export::InlineTag::Break) {
+                        // `<` 之前的文字（去掉紧跟着的空格）先落进去
+                        let head = &rest[..at];
+                        let head = head.strip_suffix(' ').unwrap_or(head);
+                        if !head.is_empty() {
+                            let src = base.clone().map(|r| r.start + consumed..r.start + consumed + head.len());
+                            append(&mut out, Text::new(head.to_string(), src));
+                        }
+                        // 换行符的源码区间取标签本身
+                        let src = base.clone().map(|r| r.start + consumed + at..r.start + consumed + tag_end);
+                        out.push(Inline::Text(Text::new("\n".to_string(), src)));
+                        after_break = true;
+                        // 标签后面同一行/下一行的行首空白按 HTML 语义折叠掉
+                        let after = rest[tag_end..].trim_start();
+                        consumed += tag_end + (rest[tag_end..].len() - after.len());
+                        rest = after;
+                    } else {
+                        let head = &rest[..tag_end];
+                        let src = base.clone().map(|r| r.start + consumed..r.start + consumed + head.len());
+                        append(&mut out, Text::new(head.to_string(), src));
+                        consumed += tag_end;
+                        rest = &rest[tag_end..];
+                    }
+                }
+                if !rest.is_empty() {
+                    let src = base.clone().map(|r| r.start + consumed..r.start + consumed + rest.len());
+                    append(&mut out, Text::new(rest.to_string(), src));
+                }
+            }
+            Inline::Strong(children) => {
+                let mut children = children;
+                hard_breaks_in_inlines(&mut children);
+                out.push(Inline::Strong(children));
+            }
+            Inline::Emphasis(children) => {
+                let mut children = children;
+                hard_breaks_in_inlines(&mut children);
+                out.push(Inline::Emphasis(children));
+            }
+            Inline::Strikethrough(children) => {
+                let mut children = children;
+                hard_breaks_in_inlines(&mut children);
+                out.push(Inline::Strikethrough(children));
+            }
+            Inline::Link { url, children } => {
+                let mut children = children;
+                hard_breaks_in_inlines(&mut children);
+                out.push(Inline::Link { url, children });
+            }
+            other => out.push(other),
+        }
+    }
+    // 末尾的换行标记不算内容：`行尾<br>` 不多出一行
+    while matches!(out.last(), Some(Inline::Text(t)) if t.s == "\n") {
+        out.pop();
+    }
+    *inlines = out;
 }
 
 /// 把行内文本里的 Obsidian 双链图片嵌入 `![[目标]]` 改写为图片元素。
@@ -521,7 +997,7 @@ enum Frame {
 }
 
 /// End 事件：从栈里弹出对应帧，折叠成 Block/Inline 挂到上层。`span` 是该 End 事件的源码区间。
-fn finish_tag(tag_end: TagEnd, span: Range<usize>, stack: &mut Vec<Frame>, document: &mut Vec<Block>) {
+fn finish_tag(tag_end: TagEnd, span: Range<usize>, stack: &mut Vec<Frame>, document: &mut Vec<Block>, source: &str) {
     match tag_end {
         TagEnd::Paragraph => {
             if let Some(Frame::Paragraph(inlines)) = stack.pop() {
@@ -540,8 +1016,18 @@ fn finish_tag(tag_end: TagEnd, span: Range<usize>, stack: &mut Vec<Frame>, docum
         }
         TagEnd::CodeBlock => {
             if let Some(Frame::CodeBlock { lang, buf }) = stack.pop() {
-                let lines = buf.lines().map(str::to_string).collect();
-                push_block(Block::Code { lang, lines }, stack, document);
+                // ```math 围栏是块级公式（内容行是 LaTeX 源码），不是代码块
+                if lang.as_deref() == Some("math") {
+                    let content = math_fence_content_span(source, span);
+                    push_block(
+                        Block::Math(Text::new(format!("$$\n{buf}$$"), Some(content))),
+                        stack,
+                        document,
+                    );
+                } else {
+                    let lines = buf.lines().map(str::to_string).collect();
+                    push_block(Block::Code { lang, lines }, stack, document);
+                }
             }
         }
         TagEnd::HtmlBlock => {
@@ -888,13 +1374,21 @@ pub fn marker_digits(ordered: bool, start: u64, item_count: usize) -> usize {
     }
 }
 
-/// 段落里只有一个 `$$…$$`:整段是一条独立成块的公式(解析器把它给成行内事件)。
-/// 返回带定界符的原文。
+/// 段落里只有一条 `$$…$$`（整段是独立成块的公式）时返回带定界符的原文。
+/// 夹在文字中间的 `$$…$$` 已在解析后拆成独立的公式块；段落尾部全是 `<br>` 折出的
+/// 换行（外加空白）不算正文，`…$$<br>` 也按整块公式算。
 pub fn display_math(inlines: &[Inline]) -> Option<&Text> {
-    match inlines {
-        [Inline::Math(text)] if text.s.starts_with("$$") => Some(text),
-        _ => None,
-    }
+    let math = match inlines {
+        [Inline::Math(text)] => text,
+        [Inline::Math(text), .., Inline::Text(trailing)] if is_blank_breaks(&trailing.s) => text,
+        _ => return None,
+    };
+    math.s.starts_with("$$").then_some(math)
+}
+
+/// 全是换行与空白的文本：`<br>` 改写出的硬换行标记。
+fn is_blank_breaks(text: &str) -> bool {
+    !text.is_empty() && text.chars().all(|c| c == '\n' || c.is_whitespace())
 }
 
 /// `$…$`、`$$…$$` 里的 LaTeX 源码(去掉定界符)。
@@ -939,6 +1433,20 @@ pub fn paragraph_height(inlines: &[Inline], m: &Metrics, width: f32, sizer: Size
                 total += image(url).size(m).1;
                 parts += 1;
             }
+            // 夹在文字中间的 `$$…$$`（解析后已拆块的残留入口）：按块级公式算高度，
+            // 还没排出来时按源码文字折行；`<br>` 折出的换行标记高度为 0
+            Inline::Math(t) if t.s.starts_with("$$") => match math(&t.s, width, m) {
+                Some(height) => {
+                    flush(&mut text, &mut total, &mut parts);
+                    if parts > 0 {
+                        total += m.gap();
+                    }
+                    total += height;
+                    parts += 1;
+                }
+                None => text.push(inline.clone()),
+            },
+            Inline::Text(t) if is_blank_breaks(&t.s) => {}
             other => text.push(other.clone()),
         }
     }
@@ -1028,8 +1536,8 @@ fn est_block_height(block: &Block, m: &Metrics, width: f32, ctx: EstCtx, sizer: 
         }
         Block::Math(text) => {
             let (mt, mb) = est_margins(ctx, m, m.gap());
-            let content = math(text, width, m)
-                .unwrap_or_else(|| count(&[Inline::Text(text.clone().into())], m.code_font(), width).max(1.0) * m.line());
+            let content = math(&text.s, width, m)
+                .unwrap_or_else(|| count(std::slice::from_ref(&Inline::Text(text.clone())), m.code_font(), width).max(1.0) * m.line());
             mt + content + mb
         }
         Block::Rule => {
@@ -1389,7 +1897,7 @@ pub fn document_to_plain_text(blocks: &[Block]) -> String {
                 out.push_str("\n\n");
             }
             Block::Math(text) => {
-                out.push_str(text);
+                out.push_str(&text.s);
                 out.push_str("\n\n");
             }
             Block::Rule => {
@@ -1716,24 +2224,161 @@ let blocks = parse(&source);
         } else {
             panic!("expected paragraph");
         }
-        // pulldown 的 DisplayMath 事件不产生块级结构：$$…$$ 独立成段时是段落里的
-        // 一个 DisplayMath 行内事件
-        let all: Vec<String> = doc
-            .blocks
-            .iter()
-            .flat_map(|b| match b {
-                Block::Paragraph(inlines) => inlines
-                    .iter()
-                    .filter_map(|i| match i {
-                        Inline::Math(t) => Some(t.s.clone()),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>(),
-                _ => Vec::new(),
-            })
-            .collect();
-        assert!(all.iter().any(|t| t == "$a^2$"), "实际：{:?}", all);
-        assert!(all.iter().any(|t| t.starts_with("$$") && t.contains("x = 1")), "实际：{:?}", all);
+        // pulldown 的 DisplayMath 事件不产生块级结构，解析后把整段只有 $$…$$ 的段落
+        // 拆成 Block::Math（多行公式夹在文字中间时同理，见 split_display_math_in_place）
+        assert!(
+            matches!(&doc.blocks[1], Block::Math(text) if text.contains("x = 1") && text.starts_with("$$")),
+            "实际：{:?}",
+            doc.blocks[1]
+        );
+
+        // 夹在文字中间的多行 $$…$$：拆成 正文 + 公式块 + 正文，公式按块级排版
+        let doc = parse_document("设为 $T$。错开一位相加：$$\\begin{aligned}\nT &= 1 \\\\\n\\end{aligned}$$所以 $T=\\frac14$。\n");
+        assert_eq!(doc.blocks.len(), 3);
+        assert!(matches!(&doc.blocks[0], Block::Paragraph(_)));
+        assert!(matches!(&doc.blocks[1], Block::Math(text) if text.contains("aligned")));
+        assert!(matches!(&doc.blocks[2], Block::Paragraph(_)));
+    }
+
+    #[test]
+    fn display_math_with_trailing_br_and_text_pieces() {
+        // 公式后跟 `<br>`：换行标记不算正文，不留下只剩标签的段落
+        let doc = parse_document("$$\nx = 1\n$$<br>\n");
+        assert_eq!(doc.blocks.len(), 1, "实际：{:?}", doc.blocks);
+        assert!(matches!(&doc.blocks[0], Block::Math(t) if t.contains("x = 1")), "实际：{:?}", doc.blocks);
+        // 公式前后都有正文：三块，区间一一对齐
+        let src = "前文。$$a+b$$中文。\n";
+        let doc = parse_document(src);
+        assert_eq!(doc.blocks.len(), 3, "实际：{:?}", doc.blocks);
+        assert_eq!(doc.blocks.len(), doc.ranges.len());
+        assert_eq!(&src[doc.ranges[0].clone()], "前文。");
+        assert_eq!(&src[doc.ranges[1].clone()], "$$a+b$$");
+        assert_eq!(&src[doc.ranges[2].clone()], "中文。");
+    }
+
+    #[test]
+    fn bracket_math_delimiters_become_formulas() {
+        // \(…\) 行内公式，前后夹文字
+        let doc = parse_document("值 \\(x=1\\) 结束。\n");
+        let Block::Paragraph(inlines) = &doc.blocks[0] else { panic!("expected paragraph: {:?}", doc.blocks) };
+        assert!(
+            inlines.iter().any(|i| matches!(i, Inline::Math(t) if t.s == "$x=1$")),
+            "实际：{:?}",
+            inlines
+        );
+        // src 区间覆盖定界符：剥掉后是 LaTeX 原文
+        let src = "值 \\(x=1\\) 结束。\n";
+        let doc = parse_document(src);
+        if let Block::Paragraph(inlines) = &doc.blocks[0]
+            && let Some(Inline::Math(t)) = inlines.iter().find(|i| matches!(i, Inline::Math(_)))
+        {
+            assert_eq!(strip_math_delimiters(&src[t.src.clone().unwrap()]), "x=1");
+        }
+        // \[…\] 独立成段：块级公式
+        let doc = parse_document("\\[\nE = mc^2\n\\]\n");
+        assert!(
+            matches!(&doc.blocks[0], Block::Math(t) if t.s.contains("E = mc^2")),
+            "实际：{:?}",
+            doc.blocks[0]
+        );
+        // \[…\] 夹在文字里：和 $…$ 一样拆成 正文 + display 公式块 + 正文
+        let doc = parse_document("甲 \\[a+b\\] 乙\n");
+        assert_eq!(doc.blocks.len(), 3, "实际：{:?}", doc.blocks);
+        assert!(matches!(&doc.blocks[0], Block::Paragraph(_)));
+        assert!(matches!(&doc.blocks[1], Block::Math(t) if t.s == "$$a+b$$"), "实际：{:?}", doc.blocks[1]);
+        assert!(matches!(&doc.blocks[2], Block::Paragraph(_)));
+        // 普通括号不受影响
+        let doc = parse_document("写个 (括号) 与 [方括号]。\n");
+        if let Block::Paragraph(inlines) = &doc.blocks[0] {
+            assert!(!inlines.iter().any(|i| matches!(i, Inline::Math(_))), "实际：{:?}", inlines);
+        }
+    }
+
+    #[test]
+    fn math_fence_blocks_become_display_math() {
+        let src = "```math\nE = mc^2\n```\n";
+        let doc = parse_document(src);
+        assert!(
+            matches!(&doc.blocks[0], Block::Math(t) if t.s.contains("E = mc^2")),
+            "实际：{:?}",
+            doc.blocks[0]
+        );
+        // src 指向内容行
+        if let Block::Math(t) = &doc.blocks[0] {
+            assert_eq!(&src[t.src.clone().unwrap()], "E = mc^2\n");
+        }
+    }
+
+    #[test]
+    fn currency_after_closing_dollar_stays_text() {
+        let doc = parse_document("区间 $5-$10 元。\n");
+        let Block::Paragraph(inlines) = &doc.blocks[0] else { panic!("expected paragraph: {:?}", doc.blocks) };
+        assert!(!inlines.iter().any(|i| matches!(i, Inline::Math(_))), "实际：{:?}", inlines);
+        assert!(flatten_inlines(inlines).contains("$5-$10"));
+        // 真公式不受影响
+        let doc = parse_document("设 $x=1$，则 $10x$。\n");
+        let Block::Paragraph(inlines) = &doc.blocks[0] else { panic!("expected paragraph: {:?}", doc.blocks) };
+        assert_eq!(inlines.iter().filter(|i| matches!(i, Inline::Math(_))).count(), 2);
+    }
+
+    #[test]
+    fn display_math_split_keeps_block_ranges_aligned() {
+        // 拆开段落里的 $$…$$ 后：块数与区间数一致、区间按序不越界
+        let src = "设为 $T$。相加：$$\nT &= 1 \\\\\n2T &= 2\n$$所以 $T=\\frac14$。\n\n| 表<br>格 | $x^2$ |\n|-|-|\n| a | b |\n\n> 引用里的 $$\ny=z\n$$公式\n";
+        let doc = parse_document(src);
+        assert_eq!(doc.blocks.len(), doc.ranges.len(), "块数与区间数一致：{:?}", doc.ranges);
+        let mut end = 0;
+        for r in &doc.ranges {
+            assert!(r.start >= end && r.end <= src.len(), "区间有序: {r:?}");
+            end = r.end;
+        }
+        // 顶层段落拆出了公式块，正文与公式各成一块
+        assert!(matches!(&doc.blocks[1], Block::Math(_)), "实际：{:?}", doc.blocks[1]);
+        assert!(matches!(&doc.blocks[2], Block::Paragraph(_)));
+        // 引用里的公式同样拆出来（容器内没有顶层区间）
+        let last = doc.blocks.last().expect("有引用块");
+        let Block::Quote(inner) = last else { panic!("expected quote: {last:?}") };
+        assert!(inner.iter().any(|b| matches!(b, Block::Math(_))), "实际：{:?}", inner);
+    }
+
+    #[test]
+    fn br_tags_render_as_line_breaks() {
+        // 各种写法都换成硬换行；`<br>` 后面紧跟的源码换行不再补成空格
+        let doc = parse_document("前<br>后\n\n前<br/> 后\n\n前<br />后\n\n前</br>后\n\n前<br>\n后\n");
+        for block in &doc.blocks {
+            let Block::Paragraph(inlines) = block else { panic!("expected paragraph: {block:?}") };
+            assert_eq!(flatten_inlines(inlines), "前\n后", "实际：{:?}", inlines);
+            // 普通文本节点仍与源码逐字节对应（换行标记与被吞掉的空白不算）
+            let src = "前<br>后\n\n前<br/> 后\n\n前<br />后\n\n前</br>后\n\n前<br>\n后\n";
+            for inline in inlines {
+                let Inline::Text(t) = inline else { continue };
+                if t.s.contains('\n') || t.s.chars().all(char::is_whitespace) {
+                    continue;
+                }
+                let range = t.src.clone().expect("改写后的文本节点都带源码区间");
+                assert_eq!(&src[range], t.s.as_str(), "节点 {t:?}");
+            }
+        }
+        // 表格单元格里同样生效；行尾的 `<br>` 不留空行
+        let doc = parse_document("| a<br>b | c<br/>d |\n|---|---|\n| 行尾<br> | 甲<br> |\n");
+        let Block::Table { header, rows, .. } = &doc.blocks[0] else { panic!("expected table") };
+        assert_eq!(flatten_inlines(&header[0]), "a\nb");
+        assert_eq!(flatten_inlines(&header[1]), "c\nd");
+        assert_eq!(flatten_inlines(&rows[0][0]), "行尾");
+        assert_eq!(flatten_inlines(&rows[0][1]), "甲");
+        // 段落尾部的 `<br>` 同样不算正文
+        let doc = parse_document("段尾<br>\n");
+        assert_eq!(doc.blocks.len(), 1);
+        let Block::Paragraph(inlines) = &doc.blocks[0] else { panic!("expected paragraph") };
+        assert_eq!(flatten_inlines(inlines), "段尾");
+    }
+
+    #[test]
+    fn br_tags_keep_inline_styles_and_other_html() {
+        // `<br>` 混在样式标签里：换行生效，其余行内 HTML 原样保留
+        let doc = parse_document("a<br><b>粗</b><br/>尾\n");
+        let Block::Paragraph(inlines) = &doc.blocks[0] else { panic!("expected paragraph") };
+        assert_eq!(flatten_inlines(inlines), "a\n<b>粗</b>\n尾");
     }
 
     #[test]
@@ -1931,7 +2576,7 @@ let blocks = parse(&source);
                     Block::Code { lines, .. } => out.push_str(&lines.join("\n")),
                     Block::Quote(inner) => walk(inner, out),
                     Block::FootnoteDefinition { blocks: inner, .. } => walk(inner, out),
-                    Block::Math(text) => out.push_str(text),
+                    Block::Math(text) => out.push_str(&text.s),
                     Block::List { items, .. } => items.iter().for_each(|i| walk(i, out)),
                     Block::Table { header, rows, .. } => {
                         header.iter().for_each(|c| out.push_str(&flatten_inlines(c)));

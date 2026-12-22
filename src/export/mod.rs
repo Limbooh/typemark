@@ -7,6 +7,7 @@ mod omml;
 mod pdf;
 mod tdoc;
 
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use pulldown_cmark::{Event, Parser, Tag, TagEnd};
@@ -148,15 +149,30 @@ fn encode_png(rgba: &image::RgbaImage) -> Result<Vec<u8>, String> {
 }
 
 /// 解析事件放进向量，转换器按下标来回走（脚注要先收集，容器要递归）。
-pub(crate) struct Events {
+pub(crate) struct Events<'a> {
     items: Vec<Event<'static>>,
+    /// 各事件在源码里的区间（与 items 下标一一对应）。
+    spans: Vec<Range<usize>>,
     at: usize,
+    /// 最近一次取走的事件的源码区间。
+    last_span: Range<usize>,
+    source: &'a str,
 }
 
-impl Events {
-    pub(crate) fn new(source: &str) -> Self {
-        let items = Parser::new_ext(source, crate::markdown::parser_options()).map(Event::into_static).collect();
-        Self { items, at: 0 }
+impl<'a> Events<'a> {
+    pub(crate) fn new(source: &'a str) -> Self {
+        let mut items = Vec::new();
+        let mut spans = Vec::new();
+        for (event, span) in Parser::new_ext(source, crate::markdown::parser_options()).into_offset_iter() {
+            items.push(event.into_static());
+            spans.push(span);
+        }
+        Self { items, spans, at: 0, last_span: 0..0, source }
+    }
+
+    /// 最近一次 [`Self::next`] 取走的事件在源码里的区间。
+    pub(crate) fn last_span(&self) -> Range<usize> {
+        self.last_span.clone()
     }
 
     #[cfg(test)]
@@ -166,8 +182,16 @@ impl Events {
 
     pub(crate) fn next(&mut self) -> Option<Event<'static>> {
         let event = self.items.get(self.at).cloned();
-        if event.is_some() {
+        if let Some(event) = &event {
+            self.last_span = self.spans.get(self.at).cloned().unwrap_or(0..0);
             self.at += 1;
+            // 与屏幕同一套货币守卫：闭合 `$` 之后紧跟数字的"公式"按文字输出（`$5-$10` 是价格区间）
+            if let Event::InlineMath(text) = event
+                && crate::markdown::currency_math_at(self.source, self.last_span.end)
+            {
+                let original = self.source.get(self.last_span.clone()).map(str::to_string).unwrap_or_else(|| text.to_string());
+                return Some(Event::Text(original.into()));
+            }
         }
         event
     }
@@ -446,6 +470,17 @@ mod tests {
             Image::Remote(_) => "remote",
             Image::Missing => "missing",
         }
+    }
+
+    #[test]
+    fn currency_math_exports_as_text() {
+        let opts = Options { base_dir: None, attachments: &[], title: "", dark: false, out_dir: None, body_font: "" };
+        let page = html("区间 $5-$10 元。\n", &opts);
+        assert!(page.contains("$5-$10"), "{page}");
+        assert!(!page.contains("MathML"), "货币不该变成公式：{page}");
+        // 真公式照常输出 MathML
+        let page = html("设 $x=1$。\n", &opts);
+        assert!(page.contains("<math"), "{page}");
     }
 
     #[test]

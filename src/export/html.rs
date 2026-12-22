@@ -222,7 +222,14 @@ fn body(source: &str, opts: &Options, out: &mut String) {
         anchors: super::heading_anchors(source),
         headings: 0,
     };
-    for event in Parser::new_ext(source, crate::markdown::parser_options()) {
+    for (event, span) in Parser::new_ext(source, crate::markdown::parser_options()).into_offset_iter() {
+        // 与屏幕同一套货币守卫：闭合 `$` 之后紧跟数字的“公式”按文字输出（`$5-$10` 是价格区间）
+        if let Event::InlineMath(text) = &event
+            && crate::markdown::currency_math_at(source, span.end)
+        {
+            writer.escaped(source.get(span.clone()).unwrap_or(text));
+            continue;
+        }
         match event {
             Event::Start(tag) => start(&mut writer, tag),
             Event::End(end) => end_tag(&mut writer, end),

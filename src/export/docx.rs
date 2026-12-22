@@ -266,17 +266,17 @@ impl<'a> Builder<'a> {
         sink.push(block);
     }
 
-    fn blocks(&mut self, events: &mut Events) {
+    fn blocks(&mut self, events: &mut Events<'_>) {
         while let Some(event) = events.next() {
             self.block(events, event);
         }
     }
 
-    fn blocks_until(&mut self, events: &mut Events, end: TagEnd) {
+    fn blocks_until(&mut self, events: &mut Events<'_>, end: TagEnd) {
         events.until(end, |events, event| self.block(events, event));
     }
 
-    fn block(&mut self, events: &mut Events, event: Event<'static>) {
+    fn block(&mut self, events: &mut Events<'_>, event: Event<'static>) {
         match event {
             Event::Start(tag) => {
                 let end = tag.to_end();
@@ -373,13 +373,13 @@ impl<'a> Builder<'a> {
         }
     }
 
-    fn list(&mut self, events: &mut Events, start: Option<u64>) {
+    fn list(&mut self, events: &mut Events<'_>, start: Option<u64>) {
         self.flush();
         let id = self.numbering.len() + 1;
         self.numbering.push((start.is_some(), start.unwrap_or(1)));
         let level = self.lists.len();
         self.lists.push((id, level));
-        let on_event = |this: &mut Self, events: &mut Events, event: Event<'static>| {
+        let on_event = |this: &mut Self, events: &mut Events<'_>, event: Event<'static>| {
             if let Event::Start(Tag::Item) = event {
                 this.flush();
                 events.until(TagEnd::Item, |events, event| this.block(events, event));
@@ -391,7 +391,7 @@ impl<'a> Builder<'a> {
         self.flush();
     }
 
-    fn table(&mut self, events: &mut Events, aligns: &[Alignment]) {
+    fn table(&mut self, events: &mut Events<'_>, aligns: &[Alignment]) {
         self.flush();
         struct Rows {
             rows: Vec<Vec<Cell>>,
@@ -399,7 +399,7 @@ impl<'a> Builder<'a> {
             head: bool,
         }
         let mut rows = Rows { rows: Vec::new(), row: Vec::new(), head: false };
-        let on_event = |this: &mut Self, events: &mut Events, event: Event<'static>, rows: &mut Rows| match event {
+        let on_event = |this: &mut Self, events: &mut Events<'_>, event: Event<'static>, rows: &mut Rows| match event {
             Event::Start(Tag::TableHead) => rows.head = true,
             // 表头那一行没有自己的行事件，表头结束就是这一行结束
             Event::End(TagEnd::TableHead) => {
@@ -478,7 +478,7 @@ impl<'a> Builder<'a> {
         }
     }
 
-    fn inline(&mut self, events: &mut Events, event: Event<'static>) {
+    fn inline(&mut self, events: &mut Events<'_>, event: Event<'static>) {
         match event {
             Event::Text(text) => self.text(&text),
             Event::Code(text) => {
