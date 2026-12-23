@@ -172,6 +172,9 @@ pub(super) const TEXTS: &[(&str, &str)] = &[
     ("已导入：{}", "Imported: {}"),
     ("写不进 {}：{}", "Cannot write {}: {}"),
     ("未命名", "Untitled"),
+    ("未命名的草稿", "Untitled draft"),
+    ("恢复了上次没有保存的修改：保存才会写进文件，退出时选“不保存”就放弃",
+     "Restored unsaved changes from the last session: save to keep them, or choose Discard on quit to drop them"),
     ("已导出：{}", "Exported: {}"),
     (
         "这是旧的 Word 格式（.doc），读不了：在 Word 里另存为 .docx 再导入",

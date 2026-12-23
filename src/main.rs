@@ -37,6 +37,7 @@ use typemark::editor::{
 use typemark::image::{self, decode_scaled, ImageBox, ImageKind, ImageKey, ImageStore};
 use typemark::markdown::{self, Block, HeightTable, Sizer, TocEntry};
 use typemark::markdown::LineCounter;
+use typemark::session;
 use typemark::math::{self, MathFont, MathRequest, MathState};
 use typemark::mermaid::{self, MermaidState};
 use typemark::metrics::{self, COLUMN_PAD, COLUMN_W};
@@ -76,6 +77,9 @@ const SAMPLE_EN: &str = include_str!("sample.en.md");
 
 /// 光标闪烁周期。光标动一下就亮满一个周期再进入明暗交替。
 const CARET_BLINK: std::time::Duration = std::time::Duration::from_millis(530);
+
+/// 崩溃恢复草稿的写盘间隔:有未写盘的修改时至多这么久就落一次盘。
+const DRAFT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// 应用图标(与仓库 docs/typemark.svg 同一份),"关于"对话框里按原色光栅化显示。
 const APP_ICON_SVG: &str = include_str!("../docs/typemark.svg");
@@ -291,12 +295,16 @@ fn main() {
     let dark = args.iter().any(|a| a == "--dark");
 
     let file_arg = args.iter().find(|a| !a.starts_with("--"));
-    // (文本, 状态栏标签, 文档目录, 文件路径, 标题, 解码用的旧编码名)
-    let (source, label, base_dir, file_path, title_name, read_only_encoding) = match file_arg {
-        Some(path) => match std::fs::read(path).map_err(|err| tr!("读取 {} 失败：{}", path, err)).and_then(|bytes| {
+    // (文本, 状态栏标签, 文档目录, 文件路径, 标题, 解码用的旧编码名, 是否从草稿恢复)
+    let mut restored_from_draft = false;
+    let open_from_disk = |path: &str| -> Result<(String, Option<&'static str>), String> {
+        std::fs::read(path).map_err(|err| tr!("读取 {} 失败：{}", path, err)).and_then(|bytes| {
             decode_document(&bytes)
                 .map_err(|()| tr!("{} 不是 UTF-8，也解不出 GB18030 / Big5 / Shift_JIS / UTF-16，改用内置示例", path))
-        }) {
+        })
+    };
+    let (source, label, base_dir, file_path, title_name, read_only_encoding) = match file_arg {
+        Some(path) => match open_from_disk(path) {
             Ok((text, encoding)) => {
                 let path = std::path::Path::new(path);
                 let base = path.parent().map(|p| p.to_path_buf());
@@ -306,6 +314,12 @@ fn main() {
                     Some(encoding) => tr!("{} · {} 只读", name, encoding),
                     None => name.clone(),
                 };
+                // 上次没存完的修改还在草稿里:草稿顶上来,存不存由用户决定
+                let text = match encoding {
+                    None if session::draft_differs(&file_path) => session::read_draft(Some(&file_path)).unwrap_or(text),
+                    _ => text,
+                };
+                restored_from_draft = encoding.is_none() && session::draft_differs(&file_path);
                 (text, label, base, Some(file_path), name, encoding)
             }
             Err(message) => {
@@ -313,14 +327,39 @@ fn main() {
                 (sample_text().to_string(), tr!("内置示例（读取 {} 失败）", path), None, None, "sample.md".to_string(), None)
             }
         },
-        None => (
-            sample_text().to_string(),
-            tr!("内置示例 sample.md").to_string(),
-            None,
-            None,
-            "sample.md".to_string(),
-            None,
-        ),
+        None => {
+            // 没带参数:接着上次打开的文档(草稿一并恢复);没有就试试未命名草稿;都没有用内置示例
+            match session::last_file().and_then(|path| open_from_disk(&path.to_string_lossy()).ok().map(|opened| (path, opened))) {
+                Some((path, (text, encoding))) => {
+                    let base = path.parent().map(|p| p.to_path_buf());
+                    let name = file_name_of(&path);
+                    let label = match encoding {
+                        Some(encoding) => tr!("{} · {} 只读", name, encoding),
+                        None => name.clone(),
+                    };
+                    let text = match encoding {
+                        None if session::draft_differs(&path) => session::read_draft(Some(&path)).unwrap_or(text),
+                        _ => text,
+                    };
+                    restored_from_draft = encoding.is_none() && session::draft_differs(&path);
+                    (text, label, base, Some(path.clone()), name, encoding)
+                }
+                None => match session::read_draft(None) {
+                    Some(draft) => {
+                        restored_from_draft = true;
+                        (draft, tr!("未命名的草稿").to_string(), None, None, tr!("未命名").to_string(), None)
+                    }
+                    None => (
+                        sample_text().to_string(),
+                        tr!("内置示例 sample.md").to_string(),
+                        None,
+                        None,
+                        "sample.md".to_string(),
+                        None,
+                    ),
+                },
+            }
+        }
     };
 
     // SVG 资源从本地文件系统读取(gpui 默认 AssetSource 只认打包资源,
@@ -377,6 +416,7 @@ fn main() {
                 &plain_runs(warm, font(theme.body_font.clone()), gpui::black(), &theme),
                 None,
             );
+            let opened_path = file_path.clone();
             let viewer = cx.new(|cx| {
                 let mut viewer = Viewer::new(source, label, title_name, theme, base_dir, attachments.clone(), config, file_path, cx);
                 viewer.read_only_encoding = read_only_encoding;
@@ -388,6 +428,8 @@ fn main() {
             // 焦点放到根节点，快捷键动作（on_action）才能被接收；关闭按钮先确认
             let focus_handle = viewer.read(cx).focus_handle.clone();
             viewer.update(cx, |viewer, _cx| viewer.sync_title(window));
+            // 记下这次打开的文档,下次不带参数启动就接着它
+            viewer.update(cx, |_viewer, _cx| session::set_last_file(opened_path.as_deref()));
             window.set_app_id("typemark");
             window.focus(&focus_handle, cx);
             #[cfg(debug_assertions)]
@@ -442,7 +484,21 @@ fn main() {
             window.on_window_should_close(cx, move |_window, cx| {
                 entity.update(cx, |viewer, cx| viewer.confirm_before_close(cx)).unwrap_or(true)
             });
-            cx.new(|cx| gpui_component::Root::new(viewer, window, cx))
+            let doc_viewer = viewer.clone();
+            let viewer = cx.new(|cx| gpui_component::Root::new(viewer, window, cx));
+            if restored_from_draft {
+                // 恢复出来的内容还没写进文件:按"有未保存的修改"算(标题星号、退出确认都靠它);
+                // saved_hash 置空 + dirty 置真,下次保存之后自然对上
+                doc_viewer.update(cx, |viewer, _cx| {
+                    viewer.saved_hash = None;
+                    viewer.dirty = true;
+                });
+                // 通知要等组件库的窗口状态注册完(Root 建好)才能弹
+                doc_viewer.update(cx, |viewer, cx| {
+                    viewer.inform(tr!("恢复了上次没有保存的修改：保存才会写进文件，退出时选“不保存”就放弃"), false, window, cx)
+                });
+            }
+            viewer
         },
     )
     .detach_and_log_err(cx);
@@ -750,6 +806,10 @@ struct Viewer {
     key_hint: Option<String>,
     /// "保存并退出"要等另存为对话框回来:保存成功才退,取消或失败就留在确认层里。
     quit_after_save: bool,
+    /// 崩溃恢复的草稿:有没写盘的修改要记(节流写),清掉的时机见 `flush_draft`。
+    draft_dirty: bool,
+    /// 上次写草稿的时刻:编辑节流用,约两秒一次。
+    draft_written_at: Option<std::time::Instant>,
 }
 
 impl Viewer {
@@ -884,8 +944,20 @@ impl Viewer {
             about_open: false,
             recording_key: None,
             key_hint: None,
+            draft_dirty: false,
+            draft_written_at: None,
         };
         viewer.load_source(source, cx);
+        // 草稿节流写盘的循环:kill -9 也不丢超过一个间隔的输入;实体没了(update 失败)就收摊
+        cx.spawn(async move |viewer, cx| {
+            loop {
+                cx.background_executor().timer(DRAFT_INTERVAL).await;
+                if viewer.update(cx, |viewer, cx| viewer.flush_draft(cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
         viewer
     }
 
@@ -992,6 +1064,23 @@ impl Viewer {
         }
         // 解析过程的临时分配都已释放，裁一次，常驻内存回到文档本身的占用
         trim_heap();
+    }
+
+    /// 崩溃恢复的草稿落盘(或清理)。没有未写盘的修改时把旧草稿删掉;
+    /// 保存过就说明草稿和文件一致了,也删。
+    fn flush_draft(&mut self, _cx: &mut Context<Self>) {
+        if !std::mem::take(&mut self.draft_dirty) {
+            return;
+        }
+        self.draft_written_at = Some(std::time::Instant::now());
+        match self.file_path.as_deref() {
+            // 改完又撤销回存过的样子:草稿没有存在的意义了
+            Some(path) if !self.dirty => session::remove_draft(Some(path)),
+            Some(path) => session::write_draft(Some(path), &self.buf.text),
+            // 内置示例上写的东西:未命名槽位,下次不带参数启动才恢复
+            None if !self.dirty => session::remove_draft(None),
+            None => session::write_draft(None, &self.buf.text),
+        }
     }
 
     /// 采纳一次解析结果:块、块区间、frontmatter 位置、目录。
@@ -1198,6 +1287,8 @@ impl Viewer {
     }
 
     fn quit_discard(&mut self, _event: &gpui::ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        // 用户明确不要这些修改:崩溃恢复的草稿直接清掉(不能走 flush_draft,那是"该写"的语义)
+        session::remove_draft(self.file_path.as_deref());
         cx.quit();
     }
 
@@ -1244,11 +1335,16 @@ impl Viewer {
     }
 
     fn open_path(&mut self, path: &PathBuf, cx: &mut Context<Self>) {
+        // 换文档:上一篇还没写盘的修改先把草稿落了(此刻的 dirty 还属于上一篇)
+        self.draft_dirty = true;
+        self.flush_draft(cx);
         self.open_decoded(path, cx);
     }
 
     /// 读文件并按编码解出文本：旧编码（UTF-16 / GB18030 / Big5 / Shift_JIS）只读打开。
     fn open_decoded(&mut self, path: &Path, cx: &mut Context<Self>) {
+        // 菜单 / 拖入打开的文档也是"上次的文档":会话跟着更新(上一篇的草稿由 load_source 收尾)
+        session::set_last_file(Some(path));
         match std::fs::read(path).map_err(|err| tr!("读取 {} 失败：{}", path.display(), err)).and_then(|bytes| {
             decode_document(&bytes).map_err(|()| tr!("{} 不是 UTF-8，也解不出 GB18030 / Big5 / Shift_JIS / UTF-16", path.display()))
         }) {
@@ -1566,6 +1662,11 @@ impl Viewer {
         self.apply_parsed(doc);
         self.dirty = self.saved_hash != Some(text_hash(&self.buf.text));
         self.stats = tr!("{} 块 · {} 字符", self.blocks.len(), self.buf.text.chars().count()).into();
+        // 崩溃恢复的草稿:到点就写,没到点等后台循环
+        self.draft_dirty = true;
+        if self.draft_written_at.is_none_or(|at| at.elapsed() >= DRAFT_INTERVAL) {
+            self.flush_draft(cx);
+        }
         // 这次编辑带进或删掉了 `\r`:换行符标记可能变了,全文重查一次
         if op.inserted.contains('\r') || op.removed.contains('\r') {
             self.crlf = self.buf.text.contains("\r\n");
@@ -1739,6 +1840,9 @@ impl Viewer {
                 self.saved_hash = Some(text_hash(&self.buf.text));
                 self.dirty = false;
                 self.save_error = None;
+                // 存进文件了:崩溃恢复的草稿没有存在的意义
+                self.draft_dirty = true;
+                self.flush_draft(cx);
                 // 只读文档另存成新文件（写出去的是 UTF-8）：新文件可编辑
                 self.read_only_encoding = None;
                 // 退出确认开着时按 Ctrl+S 保存成功:改动已落盘,收起确认接着编辑

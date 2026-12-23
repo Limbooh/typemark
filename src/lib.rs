@@ -9,6 +9,7 @@ pub mod config;
 pub mod dialog;
 pub mod export;
 pub mod search;
+pub mod session;
 pub mod highlight;
 pub mod i18n;
 pub mod image;
