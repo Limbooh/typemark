@@ -182,8 +182,8 @@ actions!(
         CopySelection, CopyAllText, CopyMarkdown, ClearSelection, ToggleEditing, SaveFile, SaveFileAs, Undo,
         Redo, Cut, Paste, SelectAll, Heading1, Heading2, Heading3, Heading4, Heading5, Heading6,
         ClearHeading, UnorderedList, OrderedList, TaskList, QuoteBlock, CodeBlock, Table, Link, Image,
-        Settings, InsertTab, Find, FindNext, FindPrev, CopyLatex, CopyMathMl, ImportHtml, ImportWord, ImportPdf, ExportHtml,
-        ExportPdf, ExportWord, ShowAbout
+        Settings, InsertTab, Find, FindNext, FindPrev, FindReplace, CopyLatex, CopyMathMl, ImportHtml, ImportWord, ImportPdf,
+        ExportHtml, ExportPdf, ExportWord, ShowAbout
     ]
 );
 
@@ -456,6 +456,8 @@ enum MenuKind {
     Edit,
     /// 右键弹出的插入菜单（在光标位置弹开）。
     Context,
+    /// 查找栏的搜索历史（历史按钮弹开）。
+    SearchHistory,
 }
 
 /// 文件菜单里"导入""导出"两个二级菜单父项和"关于"的元素编号。
@@ -626,6 +628,12 @@ struct Viewer {
     last_query: String,
     /// 上次选的"区分大小写",重新打开查找栏时沿用。
     find_case_sensitive: bool,
+    /// 上次选的"全词匹配",重新打开查找栏时沿用。
+    find_whole_word: bool,
+    /// 上次选的"正则模式",重新打开查找栏时沿用。
+    find_regex: bool,
+    /// 本会话的搜索历史(最新的在前):查找栏的历史按钮弹出来选用。会话级,不写进配置。
+    search_history: Vec<String>,
     /// 当前项还差几拍才滚到位(预览模式要先滚到块、下一帧才对得到行)。
     find_reveal: u8,
     _find_subscriptions: Vec<gpui::Subscription>,
@@ -815,6 +823,9 @@ impl Viewer {
             find: None,
             last_query: String::new(),
             find_case_sensitive: false,
+            find_whole_word: false,
+            find_regex: false,
+            search_history: Vec::new(),
             find_reveal: 0,
             _find_subscriptions: Vec::new(),
             pending_images: None,
@@ -3876,6 +3887,7 @@ impl Render for Viewer {
             .on_action(cx.listener(Viewer::toggle_sidebar))
             .on_action(cx.listener(Self::editor_only(Viewer::copy_selection)))
             .on_action(cx.listener(Self::editor_only(Viewer::open_find)))
+            .on_action(cx.listener(Self::editor_only(Viewer::open_find_replace)))
             .on_action(cx.listener(Viewer::find_next))
             .on_action(cx.listener(Viewer::find_prev))
             .on_action(cx.listener(Viewer::copy_all_text))
@@ -4510,7 +4522,7 @@ impl Viewer {
             .child(self.menu_button(tr!("文件"), MenuKind::File, cx))
             .child(self.menu_button(tr!("编辑"), MenuKind::Edit, cx))
             .child(self.menu_button(tr!("视图"), MenuKind::View, cx))
-            // 查找栏开在菜单栏右侧的空位上,不盖正文
+            // 查找栏开在菜单栏右侧的空位上,不盖正文;搜索历史从它往下弹
             .child(
                 div()
                     .flex_1()
@@ -4520,7 +4532,13 @@ impl Viewer {
                     .items_center()
                     .justify_end()
                     .pr(px(8.))
-                    .children(self.find_bar(cx)),
+                    .children(self.find_bar(cx))
+                    .when(self.open_menu == Some(MenuKind::SearchHistory), |holder| {
+                        holder.child(
+                            deferred(anchored().anchor(Anchor::BottomLeft).child(self.menu_popup(MenuKind::SearchHistory, cx)))
+                                .with_priority(1),
+                        )
+                    }),
             )
             .child(self.mode_switch(cx))
     }
@@ -4817,6 +4835,7 @@ impl Viewer {
                 self.menu_item_action(9, tr!("全选"), &["select_all"], Viewer::select_all, Box::new(SelectAll), cx),
                 sep(),
                 self.menu_item_action(32, tr!("查找..."), &["find"], Viewer::open_find, Box::new(Find), cx),
+                self.menu_item_action(35, tr!("替换..."), &["find_replace"], Viewer::open_find_replace, Box::new(FindReplace), cx),
                 self.menu_item_action(33, tr!("查找下一处"), &["find_next"], Viewer::find_next, Box::new(FindNext), cx),
                 self.menu_item_action(34, tr!("查找上一处"), &["find_prev"], Viewer::find_prev, Box::new(FindPrev), cx),
                 sep(),
@@ -4838,6 +4857,49 @@ impl Viewer {
                 self.menu_item_action(30, tr!("链接"), &["link"], Viewer::insert_link_action, Box::new(Link), cx),
                 self.menu_item_action(31, tr!("图片"), &["image"], Viewer::insert_image_action, Box::new(Image), cx),
             ],
+            MenuKind::SearchHistory => {
+                // 查找栏历史按钮弹出的搜索历史:点一条就把查找词填回去(输入框的 Change 订阅会重跑查找)
+                let (fg, muted, hover) = (self.theme.chrome_fg, self.theme.muted, self.theme.menu_item_hover_bg);
+                let entries = self.search_history.clone();
+                if entries.is_empty() {
+                    vec![div()
+                        .px(px(12.))
+                        .py(px(6.))
+                        .text_size(px(13.))
+                        .text_color(muted)
+                        .child(tr!("还没有搜索历史"))
+                        .into_any_element()]
+                } else {
+                    entries
+                        .into_iter()
+                        .enumerate()
+                        .map(|(ix, query)| {
+                            let picked = query.clone();
+                            div()
+                                .id(("find-history-item", ix))
+                                .flex()
+                                .items_center()
+                                .px(px(12.))
+                                .py(px(6.))
+                                .text_size(px(13.))
+                                .text_color(fg)
+                                .hover(move |style| style.bg(hover).cursor_pointer())
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |viewer, _event, window, cx| {
+                                    viewer.open_menu = None;
+                                    if let Some(find) = &viewer.find {
+                                        let input = find.input.clone();
+                                        input.update(cx, |input, cx| input.set_value(picked.clone(), window, cx));
+                                    }
+                                    viewer.find_reveal = find::REVEAL_STEPS;
+                                    cx.notify();
+                                }))
+                                .child(div().flex_1().whitespace_nowrap().truncate().child(query))
+                                .into_any_element()
+                        })
+                        .collect()
+                }
+            }
             MenuKind::Context => {
                 let mut items = if self.edit_mode {
                     vec![
@@ -6067,6 +6129,52 @@ mod tests {
         cx.update(|window, cx| handle.focus(window, cx));
         cx.simulate_keystrokes("f3");
         assert_eq!(find_state(&viewer, cx).0, "B");
+    }
+
+    /// 查找替换:Ctrl+H 开替换行;全部替换一次编辑(一步撤销退回原文);搜索历史记下查找词。
+    #[gpui::test]
+    async fn find_replace_replaces_all_in_one_undo_step(cx: &mut TestAppContext) {
+        let src = "第一段 alpha。\n\n第二段 beta。\n\n第三段 alpha。\n";
+        let alpha = src.find("alpha").unwrap();
+        let alpha2 = src[alpha + 5..].find("alpha").map(|at| at + alpha + 5).unwrap();
+        let (viewer, cx) = viewer_under_component_root(
+            cx,
+            src,
+            config::Config { default_mode: Some("edit".into()), ..Default::default() },
+        );
+        let handle = viewer.read_with(cx, |v, _| v.focus_handle.clone());
+        cx.update(|window, cx| handle.focus(window, cx));
+        cx.dispatch_action(FindReplace);
+        cx.run_until_parked();
+        assert!(viewer.read_with(cx, |v, _| v.find.as_ref().is_some_and(|f| f.replace_input.is_some())), "替换行开着");
+        cx.simulate_input("alpha");
+        assert_eq!(find_state(&viewer, cx).1, vec![alpha..alpha + 5, alpha2..alpha2 + 5]);
+        // 替换词写进替换输入框(set_value 的 Change 不重跑查找,那只挂在查找输入框上)
+        cx.update(|window, cx| viewer.update(cx, |v, cx| {
+            let input = v.find.as_ref().unwrap().replace_input.clone().unwrap();
+            input.update(cx, |input, cx| input.set_value("omega".to_string(), window, cx));
+        }));
+        cx.run_until_parked();
+        cx.update(|window, cx| viewer.update(cx, |v, cx| v.replace_all(window, cx)));
+        assert_eq!(
+            text_of(&viewer, cx),
+            "第一段 omega。\n\n第二段 beta。\n\n第三段 omega。\n",
+            "两处都替换掉"
+        );
+        assert!(find_state(&viewer, cx).1.is_empty(), "替换完没有残留匹配");
+        // 一步撤销退回原文;重做再来一遍(焦点先还给编辑器,撤销才到得了文档)
+        let handle = viewer.read_with(cx, |v, _| v.focus_handle.clone());
+        cx.update(|window, cx| handle.focus(window, cx));
+        cx.simulate_keystrokes("ctrl-z");
+        cx.run_until_parked();
+        assert_eq!(text_of(&viewer, cx), src, "全部替换是一步撤销");
+        cx.simulate_keystrokes("ctrl-shift-z");
+        cx.run_until_parked();
+        assert_eq!(text_of(&viewer, cx), "第一段 omega。\n\n第二段 beta。\n\n第三段 omega。\n");
+        // 搜索历史:关掉查找栏后记下了查找词
+        cx.simulate_keystrokes("escape");
+        assert!(viewer.read_with(cx, |v, _| v.find.is_none()));
+        assert_eq!(viewer.read_with(cx, |v, _| v.search_history.clone()), vec!["alpha".to_string()]);
     }
 
     /// 让窗口画几帧:测试平台不会自己出帧,查找栏"滚到块 → 等排版 → 按几何对位"要靠这个推进。

@@ -8432,6 +8432,7 @@ dependencies = [
  "mitex",
  "pdf-extract",
  "pulldown-cmark",
+ "regex",
  "resvg 0.47.0",
  "roxmltree",
  "serde",

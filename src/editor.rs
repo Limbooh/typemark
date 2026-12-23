@@ -289,6 +289,27 @@ impl EditorBuf {
         EditOp { start: a, removed, inserted: s.to_string() }
     }
 
+    /// 把若干互不重叠、按起点升序的区间一次替换掉（查找的"全部替换"）：整段算一步撤销，
+    /// 光标落在最后一个替换的新文本之后。`replace` 按区间给出替换文本
+    /// （正则模式在那里展开捕获组）。区间为空返回 None。
+    pub fn replace_ranges(
+        &mut self,
+        ranges: &[Range<usize>],
+        mut replace: impl FnMut(&Range<usize>, &str) -> String,
+    ) -> Option<EditOp> {
+        let start = ranges.first()?.start;
+        let end = ranges[ranges.len() - 1].end.max(start);
+        let mut inserted = String::with_capacity(end - start);
+        let mut at = start;
+        for range in ranges {
+            inserted.push_str(&self.text[at..range.start]);
+            inserted.push_str(&replace(range, &self.text[range.clone()]));
+            at = range.end;
+        }
+        inserted.push_str(&self.text[at..end]);
+        Some(self.apply(start, end, &inserted, None))
+    }
+
     fn end_composition(&mut self) {
         self.marked = None;
         self.composing = false;
@@ -946,6 +967,24 @@ mod tests {
         assert_eq!((op.start, op.removed.as_str(), op.inserted.as_str()), (0, "hello", "goodbye"));
         b.undo();
         assert_eq!(b.text, "hello world");
+    }
+
+    #[test]
+    fn replace_ranges_is_one_undo_step() {
+        let mut b = EditorBuf::new("one two three two".into());
+        let m = crate::search::Matches::find(&b.text, "two", crate::search::Query::default()).unwrap();
+        let op = b.replace_ranges(m.ranges(), |_, _| "2".to_string()).unwrap();
+        assert_eq!(b.text, "one 2 three 2");
+        assert_eq!(op.removed, "two three two");
+        assert_eq!(b.cursor, "one 2 three 2".len());
+        // 一步撤销退回原文,再一步重做
+        b.undo();
+        assert_eq!(b.text, "one two three two");
+        b.redo();
+        assert_eq!(b.text, "one 2 three 2");
+        // 空表:没有编辑
+        let mut c = EditorBuf::new("x".into());
+        assert!(c.replace_ranges(&[], |_, _| String::new()).is_none());
     }
 
     #[test]

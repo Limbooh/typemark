@@ -13,7 +13,7 @@ use crate::Viewer;
 
 use crate::{
     ClearHeading, ClearSelection, CodeBlock, CopyAllText, CopyLatex, CopyMarkdown, CopyMathMl, CopySelection, Cut,
-    ExportHtml, ExportPdf, ExportWord, Find, FindNext, FindPrev, Heading1, Heading2, Heading3, Heading4, Heading5,
+    ExportHtml, ExportPdf, ExportWord, Find, FindNext, FindPrev, FindReplace, Heading1, Heading2, Heading3, Heading4, Heading5,
     Heading6, Image, ImportHtml, ImportPdf, ImportWord, InsertTab, Link, OpenFile, OrderedList, Paste, Quit, QuoteBlock,
     Redo, ReloadSample, SaveFile, SaveFileAs, SelectAll, Settings, Table, TaskList, ToggleEditing, ToggleSidebar,
     ToggleTheme, UnorderedList, Undo, ZoomIn, ZoomOut, ZoomReset,
@@ -79,6 +79,7 @@ static KEYS: &[KeyDef] = &[
     def_key!("copy_math_ml", "复制为 Word 公式", "编辑", "", CopyMathMl),
     def_key!("clear_selection", "取消选择 / 关闭弹层", "编辑", "escape", ClearSelection),
     def_key!("find", "文档内查找", "查找", "ctrl-f", Find),
+    def_key!("find_replace", "查找替换", "查找", "ctrl-h", FindReplace),
     def_key!("find_next", "查找下一处", "查找", "f3", FindNext),
     def_key!("find_prev", "查找上一处", "查找", "shift-f3", FindPrev),
     def_key!("toggle_editing", "切换预览 / 编辑模式", "视图", "ctrl-e", ToggleEditing),

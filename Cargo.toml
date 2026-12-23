@@ -62,6 +62,9 @@ ureq = "3"
 url = "2"
 # MCP 服务器（标准输入输出上的 JSON-RPC）与命令行的 --json 输出
 serde_json = "1"
+# 文档内查找的正则模式。依赖树里 gpui-component / mermaid-rs-renderer 已经带着同一版本,
+# 共用不增体积
+regex = "1"
 
 # Linux：起窗口前先问 wgpu 有没有可用的 Vulkan 显卡，有的话就不再初始化 OpenGL 那一路驱动；
 # 用的是渲染框架自带的那份 wgpu（版本随 gpui），不另外引入。
