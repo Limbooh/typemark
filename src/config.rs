@@ -65,6 +65,9 @@ pub struct Config {
     /// 不认识的动作标识原样留着，只是不生效。
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub keybindings: BTreeMap<String, String>,
+    /// 启动时检查更新（读 Gitee 发行版列表比版本号）。默认关：不联网就不查，请求只发 gitee.com。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub check_updates: bool,
 }
 
 impl Default for Config {
@@ -81,6 +84,7 @@ impl Default for Config {
             math_display: None,
             language: None,
             keybindings: BTreeMap::new(),
+            check_updates: false,
         }
     }
 }

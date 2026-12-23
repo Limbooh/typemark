@@ -15,7 +15,7 @@ use crate::{
     ClearHeading, ClearSelection, CodeBlock, CopyAllText, CopyLatex, CopyMarkdown, CopyMathMl, CopySelection, Cut,
     ExportHtml, ExportPdf, ExportWord, Find, FindNext, FindPrev, FindReplace, Heading1, Heading2, Heading3, Heading4, Heading5,
     Heading6, Image, ImportHtml, ImportPdf, ImportWord, InsertTab, Link, OpenFile, OrderedList, Paste, Quit, QuoteBlock,
-    Redo, ReloadSample, SaveFile, SaveFileAs, SelectAll, Settings, Table, TableDeleteCol, TableDeleteRow, TableInsertColLeft,
+    CheckUpdates, Redo, ReloadSample, SaveFile, SaveFileAs, SelectAll, Settings, Table, TableDeleteCol, TableDeleteRow, TableInsertColLeft,
     TableInsertColRight, TableInsertRowAbove, TableInsertRowBelow, TaskList, ToggleEditing, ToggleSidebar,
     ToggleTheme, UnorderedList, Undo, ZoomIn, ZoomOut, ZoomReset,
 };
@@ -66,6 +66,7 @@ static KEYS: &[KeyDef] = &[
     def_key!("settings", "打开设置", "文件", "ctrl-,", Settings),
     // macOS 上退出习惯用 Cmd+Q;别的平台没有 cmd 键,用 Ctrl+Q
     def_key!("quit", "退出", "文件", if cfg!(target_os = "macos") { "cmd-q" } else { "ctrl-q" }, Quit),
+    def_key!("check_updates", "检查更新", "文件", "", CheckUpdates),
     def_key!("save_file", "保存", "编辑", "ctrl-s", SaveFile),
     def_key!("undo", "撤销", "编辑", "ctrl-z", Undo),
     def_key!("redo", "重做", "编辑", "ctrl-shift-z", Redo),

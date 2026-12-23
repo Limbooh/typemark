@@ -448,6 +448,19 @@ impl Viewer {
                 .child(div().flex_none().w(px(48.)).text_right().child(format!("{percent}%")))
         });
 
+        let updates_field = SettingField::switch(
+            {
+                let v = viewer.clone();
+                move |cx: &App| v.read(cx).config.check_updates
+            },
+            {
+                let v = viewer.clone();
+                move |on: bool, cx: &mut App| {
+                    let _ = v.update(cx, |viewer, cx| viewer.set_check_updates(on, cx));
+                }
+            },
+        );
+
         let mode_field = SettingField::dropdown(
             vec![("preview".into(), tr!("预览模式").into()), ("edit".into(), tr!("编辑模式").into())],
             {
@@ -524,6 +537,12 @@ impl Viewer {
                         .id("language")
                         .keywords(["语言", "language", "english", "中文", "简体中文", "locale", "i18n"])
                         .description(tr!("切换后立即生效，并记住这次的选择。")),
+                ),
+                SettingGroup::new().title(tr!("更新")).item(
+                    SettingItem::new(tr!("启动时检查更新"), updates_field)
+                        .id("check-updates")
+                        .keywords(["更新", "升级", "版本", "update", "upgrade"])
+                        .description(tr!("默认关闭。开着时启动会向 gitee.com 查一次最新发行版（限时 5 秒），有新版本才提示；“文件 → 检查更新”随时可以手动查。")),
                 ),
                 SettingGroup::new().title(tr!("配色")).item(
                     SettingItem::new(tr!("主题"), theme_field)

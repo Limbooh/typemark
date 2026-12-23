@@ -61,6 +61,7 @@ mod io;
 mod keybind;
 mod paste;
 mod settings;
+mod update;
 
 use gpui::{
     actions, anchored, canvas, deferred, div, font, list, point, prelude::*, px, relative, size, Anchor, App,
@@ -188,7 +189,7 @@ actions!(
         ClearHeading, UnorderedList, OrderedList, TaskList, QuoteBlock, CodeBlock, Table, Link, Image,
         Settings, InsertTab, Find, FindNext, FindPrev, FindReplace, CopyLatex, CopyMathMl, ImportHtml, ImportWord, ImportPdf,
         ExportHtml, ExportPdf, ExportWord, ShowAbout, TableInsertRowAbove, TableInsertRowBelow, TableDeleteRow,
-        TableInsertColLeft, TableInsertColRight, TableDeleteCol
+        TableInsertColLeft, TableInsertColRight, TableDeleteCol, CheckUpdates
     ]
 );
 
@@ -417,6 +418,7 @@ fn main() {
                 None,
             );
             let opened_path = file_path.clone();
+            let check_on_startup = config.check_updates;
             let viewer = cx.new(|cx| {
                 let mut viewer = Viewer::new(source, label, title_name, theme, base_dir, attachments.clone(), config, file_path, cx);
                 viewer.read_only_encoding = read_only_encoding;
@@ -498,6 +500,18 @@ fn main() {
                     viewer.inform(tr!("恢复了上次没有保存的修改：保存才会写进文件，退出时选“不保存”就放弃"), false, window, cx)
                 });
             }
+            // 设置里开着才做的启动检查更新:后台请求 gitee.com,有新版本才提示
+            if check_on_startup {
+                let update_viewer = doc_viewer.clone();
+                window
+                    .spawn(cx, async move |cx| {
+                        let result = cx.background_executor().spawn(async move { update::check() }).await;
+                        let _ = cx.update(|window, cx| {
+                            update_viewer.update(cx, |viewer, cx| viewer.update_checked(result, false, window, cx))
+                        });
+                    })
+                    .detach();
+            }
             viewer
         },
     )
@@ -520,6 +534,7 @@ enum MenuKind {
 /// 文件菜单里"导入""导出"两个二级菜单父项和"关于"的元素编号。
 const MENU_IMPORT: usize = 60;
 const MENU_EXPORT: usize = 61;
+const MENU_UPDATES: usize = 71;
 const MENU_ABOUT: usize = 70;
 
 /// 开发自检:调试构建下设 `TYPEMARK_DEBUG_ACTION=open|save-as|settings|find|paste`,启动一秒半后自动派发一次
@@ -1081,6 +1096,34 @@ impl Viewer {
             None if !self.dirty => session::remove_draft(None),
             None => session::write_draft(None, &self.buf.text),
         }
+    }
+
+    /// 更新检查的结论告诉用户。自动检查只在有新版本时说话,失败静默;手动检查都说。
+    fn update_checked(&mut self, result: update::Check, manual: bool, window: &mut Window, cx: &mut Context<Self>) {
+        match result {
+            update::Check::Newer { tag, url, .. } => {
+                self.inform(tr!("发现新版本 {}，下载见 {}", tag, url), false, window, cx);
+            }
+            update::Check::UpToDate if manual => {
+                self.inform(tr!("已是最新版本（v{}）", env!("CARGO_PKG_VERSION")), false, window, cx);
+            }
+            update::Check::Failed(reason) if manual => {
+                self.notify(tr!("检查更新失败：{}", reason), window, cx);
+            }
+            _ => {}
+        }
+    }
+
+    /// "检查更新"(文件菜单 / 快捷键):后台请求 gitee.com 的发行版列表比版本号。
+    fn check_updates(&mut self, _: &CheckUpdates, window: &mut Window, cx: &mut Context<Self>) {
+        let viewer = cx.entity().downgrade();
+        cx.spawn_in(window, async move |_, cx| {
+            let result = cx.background_executor().spawn(async move { update::check() }).await;
+            let _ = cx.update(|window, cx| {
+                viewer.update(cx, |viewer, cx| viewer.update_checked(result, true, window, cx))
+            });
+        })
+        .detach();
     }
 
     /// 采纳一次解析结果:块、块区间、frontmatter 位置、目录。
@@ -2988,6 +3031,14 @@ impl Viewer {
         cx.notify();
     }
 
+    fn set_check_updates(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.config.check_updates != on {
+            self.config.check_updates = on;
+            self.config.save();
+            cx.notify();
+        }
+    }
+
     fn set_caret_blink(&mut self, on: bool, cx: &mut Context<Self>) {
         self.config.caret_blink = on;
         self.config.save();
@@ -4085,6 +4136,7 @@ impl Render for Viewer {
             .on_action(cx.listener(Viewer::table_insert_col_left))
             .on_action(cx.listener(Viewer::table_insert_col_right))
             .on_action(cx.listener(Viewer::table_delete_col))
+            .on_action(cx.listener(Viewer::check_updates))
             .on_action(cx.listener(Viewer::find_next))
             .on_action(cx.listener(Viewer::find_prev))
             .on_action(cx.listener(Viewer::copy_all_text))
@@ -4987,6 +5039,7 @@ impl Viewer {
                 sep(),
                 self.menu_item_action(4, tr!("退出"), &["quit"], Viewer::quit_app, Box::new(Quit), cx),
                 sep(),
+                self.menu_item_action(MENU_UPDATES, tr!("检查更新"), &["check_updates"], Viewer::check_updates, Box::new(CheckUpdates), cx),
                 self.menu_item_action(MENU_ABOUT, tr!("关于 typemark"), &[], Viewer::show_about, Box::new(ShowAbout), cx),
             ],
             MenuKind::View => vec![
