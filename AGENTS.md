@@ -3,6 +3,23 @@
 定位：**高性能、小而快、功能强大**的单文件 Markdown 编辑器（Rust + GPUI，不依赖 WebView / Node / 异步运行时）。
 以下规则对本仓库的一切改动生效，与个人习惯冲突时以这里为准。
 
+## 项目文档（Obsidian vault）
+
+排期、待办、踩坑、调研、Bug、方案、ADR 等项目文档**不在本仓库**，权威位置在本地 Obsidian vault：
+
+- 目录：`~/note/my-nerves/prvt/workspace/typemark/`（vault 根 `~/note/my-nerves/`）
+- 入口：`README.md`（项目主页：基本事实、当前版本、文档索引）
+- 各文档用途：
+  - `排期-typemark-版本计划-20261222.md` — 版本计划：每个小版本做什么、竞品 14 条建议的来源对照（查"接下来做什么"先看它）
+  - `待办-typemark.md` — 任务总清单：本期进度、发布前检查、竞品对标、下一批候选、想法池、已完成历史
+  - `竞品调研-Gitee上的Markdown编辑器对标-20261221.md` — 竞品调研：41 个候选深读 12 个的结论与 14 条建议
+  - `Bug记录-typemark.md` — Bug 清单（BUG-001 起，编号递增）
+  - `发布-typemark-打包与发布流程-20261222.md` — 打包与发布流程（Linux / Windows 安装包 → Gitee Release 的全步骤与踩坑）
+  - `方案-*.md` — 各期实施方案（做什么 / 怎么做，带日期小节追加）
+  - `决策/ADR-*.md` — 决策记录（为什么这么选、放弃了什么备选；新 ADR 编号先 grep 全库最大 id 再 +1，不撞号）
+- 写这些文档遵守 vault 规范（`my-nerves-vault-conventions`：frontmatter 的 `type` 枚举、`related`
+  用带引号的 wikilink 数组、`status` 七值枚举等）；做完任务要回写勾选状态，保证文档与实际一致。
+
 ## 铁律
 
 0. **分支工作流**：`main` 是稳定线，最新的已发布代码必须在 `main` 上并推送到两个远端
