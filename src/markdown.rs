@@ -677,6 +677,28 @@ fn math_brackets_in_place(blocks: &mut [Block], source: &str) {
     }
 }
 
+/// 源码字节偏移 → 节点显示串 `s` 的字节偏移。span 里每个转义序列 `\X`（反斜杠+ASCII 标点）
+/// 在源码里占 2 字节、在 pulldown 给的 `s` 里只占 1 字节（X 本身），两者不能按差值换算，
+/// 得逐字符走。对不上（越界或切在多字节字符中间）返回 `None`，调用方放弃尾段。
+fn s_offset_of(source: &str, span_start: usize, s: &str, src_pos: usize) -> Option<usize> {
+    let mut si = 0usize;
+    let mut p = span_start;
+    while p < src_pos {
+        let ch = source[p..].chars().next()?;
+        if ch == '\\' {
+            let next = source[p + 1..].chars().next()?;
+            if next.is_ascii_punctuation() {
+                si += next.len_utf8();
+                p += 1 + next.len_utf8();
+                continue;
+            }
+        }
+        si += ch.len_utf8();
+        p += ch.len_utf8();
+    }
+    (p == src_pos && si <= s.len() && s.is_char_boundary(si)).then_some(si)
+}
+
 /// 起点定界符：节点源码区间开头是被转义的 `(` 或 `[`。返回（配对的终点字符，内容的源码起点）。
 fn bracket_opener(inline: &Inline, source: &str) -> Option<(char, usize)> {
     let Inline::Text(text) = inline else { return None };
@@ -740,12 +762,14 @@ fn math_brackets_in_inlines(inlines: &mut Vec<Inline>, source: &str) {
             let content = &source[content_start..content_end];
             let framing = if pair == ')' { ("$", "$") } else { ("$$", "$$") };
             let src_range = open_backslash..after_close;
-            // 终点之后的显示文本（源码区间对得上）
-            let tail_text = &text.s[after_close - node_range.start..];
+            // 终点之后的显示文本：源码偏移要按转义序列折算成 s 的偏移（转义在 s 里只占 1 字节）
             let tail_src = after_close..node_range.end;
             out.push(Inline::Math(Text::new(format!("{}{}{}", framing.0, content, framing.1), Some(src_range))));
-            if !tail_text.is_empty() {
-                out.push(Inline::Text(Text::new(tail_text.to_string(), Some(tail_src))));
+            if let Some(skip) = s_offset_of(source, node_range.start, &text.s, after_close) {
+                let tail_text = &text.s[skip..];
+                if !tail_text.is_empty() {
+                    out.push(Inline::Text(Text::new(tail_text.to_string(), Some(tail_src))));
+                }
             }
             ix += 1;
             continue;
@@ -763,9 +787,9 @@ fn math_brackets_in_inlines(inlines: &mut Vec<Inline>, source: &str) {
                     });
                     if is_closer_head {
                         let r = t.src.clone().unwrap_or(0..0);
-                        let close_len = 1 + pair.len_utf8();
-                        // 内容到终点括号之前的反斜杠为止
-                        end = Some((probe, r.start - 1, r.start + close_len));
+                        // span 从配对字符本身开始(反斜杠在 span 外):内容到反斜杠为止,
+                        // 终点之后是配对字符的长度
+                        end = Some((probe, r.start - 1, r.start + pair.len_utf8()));
                     }
                 }
                 _ => break,
@@ -784,11 +808,13 @@ fn math_brackets_in_inlines(inlines: &mut Vec<Inline>, source: &str) {
         let src_range = open_backslash..after_close;
         let framing = if pair == ')' { ("$", "$") } else { ("$$", "$$") };
         out.push(Inline::Math(Text::new(format!("{}{}{}", framing.0, content, framing.1), Some(src_range))));
-        // 终点节点的剩余文本（`\]` 自成节点时它没有剩余）
+        // 终点节点的剩余文本（`\]` 自成节点时它没有剩余）；源码偏移按转义折算成 s 偏移
         if let Inline::Text(t) = &inlines[end_ix] {
             let r = t.src.clone().unwrap_or(0..0);
-            if after_close < r.end {
-                let tail_text = &t.s[after_close - r.start..];
+            if after_close < r.end
+                && let Some(skip) = s_offset_of(source, r.start, &t.s, after_close)
+            {
+                let tail_text = &t.s[skip..];
                 if !tail_text.is_empty() {
                     out.push(Inline::Text(Text::new(tail_text.to_string(), Some(after_close..r.end))));
                 }
@@ -2151,6 +2177,23 @@ mod span_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+
+    /// 回归:文字夹着转义数学(`\(z\)` 在一串中文中间)曾把显示串按源码偏移切开而 panic
+    /// (偏移没算转义序列的 2↔1 字节差)。修复后顺带把尾段文本接回节点。
+    #[test]
+    fn math_bracket_between_text_no_panic() {
+        for s in ["x\\(z\\)y", "一\\(z\\)二", "一 \\(z\\) 二", "\\(z\\)", "x\\[z\\]y", "一\\(z\\)"] {
+            let _ = parse_document(s);
+        }
+        let blocks = parse("一\\(z\\)二");
+        let Block::Paragraph(inlines) = &blocks[0] else { panic!("应为段落") };
+        assert!(inlines.iter().any(|i| matches!(i, Inline::Math(_))), "应识别出公式: {inlines:?}");
+        assert!(
+            inlines.iter().any(|i| matches!(i, Inline::Text(t) if t.s.contains("二"))),
+            "公式后的文字应保留: {inlines:?}"
+        );
+    }
 
     #[test]
     fn headings_and_paragraph() {
