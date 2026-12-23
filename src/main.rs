@@ -183,7 +183,8 @@ actions!(
         Redo, Cut, Paste, SelectAll, Heading1, Heading2, Heading3, Heading4, Heading5, Heading6,
         ClearHeading, UnorderedList, OrderedList, TaskList, QuoteBlock, CodeBlock, Table, Link, Image,
         Settings, InsertTab, Find, FindNext, FindPrev, FindReplace, CopyLatex, CopyMathMl, ImportHtml, ImportWord, ImportPdf,
-        ExportHtml, ExportPdf, ExportWord, ShowAbout
+        ExportHtml, ExportPdf, ExportWord, ShowAbout, TableInsertRowAbove, TableInsertRowBelow, TableDeleteRow,
+        TableInsertColLeft, TableInsertColRight, TableDeleteCol
     ]
 );
 
@@ -3024,6 +3025,92 @@ impl Viewer {
         true
     }
 
+    // ──────────────── 表格的行列命令 ────────────────
+
+    /// 行列命令的公共闸门:编辑模式 + 光标在某个单元格里。返回格与所在行的格区间表。
+    fn table_command_cell(&self) -> Option<(markdown::TableCells, CellPos)> {
+        if !self.editing() {
+            return None;
+        }
+        let pos = self.active_cell()?;
+        let cells = self.table_cells(self.block_at(self.buf.cursor))?.clone();
+        Some((cells, pos))
+    }
+
+    /// 应用 table.rs 算出的多段编辑(一次撤销),光标落到算好的落点(单元格语义由 settle 收拢)。
+    fn apply_table_edits(&mut self, edits: table::SpanEdits, caret: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let ranges: Vec<Range<usize>> = edits.iter().map(|(r, _)| r.clone()).collect();
+        self.edit(
+            move |buf| {
+                let op = buf.replace_ranges(&ranges, |r, _| {
+                    edits.iter().find(|(e, _)| e == r).map(|(_, s)| s.clone()).unwrap_or_default()
+                });
+                buf.set_cursor(caret.min(buf.text.len()), false);
+                op
+            },
+            window,
+            cx,
+        );
+        // 光标收进它该在的单元格里(插进来的新格是空的,settle 会把管道上的落点钳进去)
+        self.sync_cell();
+        self.after_caret_move(window, cx);
+    }
+
+    fn table_insert_row_above(&mut self, _: &TableInsertRowAbove, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((cells, pos)) = self.table_command_cell() else { return };
+        let text = self.buf.text.clone();
+        if let Some((at, new, caret)) = table::insert_row_above(&cells, &text, pos.row, pos.col) {
+            self.edit(
+                move |buf| {
+                    let op = buf.replace_range(at, at, &new);
+                    buf.set_cursor(caret, false);
+                    Some(op)
+                },
+                window,
+                cx,
+            );
+        }
+    }
+
+    fn table_insert_row_below(&mut self, _: &TableInsertRowBelow, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((_, pos)) = self.table_command_cell() else { return };
+        self.table_new_row(pos.col, window, cx);
+    }
+
+    fn table_delete_row(&mut self, _: &TableDeleteRow, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((cells, pos)) = self.table_command_cell() else { return };
+        let text = self.buf.text.clone();
+        if let Some(range) = table::delete_row(&cells, &text, pos.row) {
+            self.edit(|buf| buf.erase_range(range.start, range.end, true), window, cx);
+        }
+    }
+
+    fn table_insert_col_left(&mut self, _: &TableInsertColLeft, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((cells, pos)) = self.table_command_cell() else { return };
+        let text = self.buf.text.clone();
+        if let Some((edits, caret)) = table::insert_column(&cells, &text, pos.col, pos.row) {
+            self.apply_table_edits(edits, caret, window, cx);
+        }
+    }
+
+    fn table_insert_col_right(&mut self, _: &TableInsertColRight, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((cells, pos)) = self.table_command_cell() else { return };
+        let text = self.buf.text.clone();
+        if let Some((edits, caret)) = table::insert_column(&cells, &text, pos.col + 1, pos.row) {
+            self.apply_table_edits(edits, caret, window, cx);
+        }
+    }
+
+    fn table_delete_col(&mut self, _: &TableDeleteCol, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((cells, pos)) = self.table_command_cell() else { return };
+        let text = self.buf.text.clone();
+        if let Some((edits, target)) = table::delete_column(&cells, &text, pos.col, pos) {
+            // 光标落到收拢后的那一格:先按"删完之后的行首格"算,再让 settle 钳进格里的内容
+            let caret = table::raw(&cells, target).map(|r| r.start).unwrap_or(0);
+            self.apply_table_edits(edits, caret, window, cx);
+        }
+    }
+
     // ──────────────── 编辑:鼠标 ────────────────
 
     /// 屏幕位置 → 源码字节 + 光标是否落在所在视觉行的最左边(折行出来的续行行首上的光标归这一行)。
@@ -3888,6 +3975,12 @@ impl Render for Viewer {
             .on_action(cx.listener(Self::editor_only(Viewer::copy_selection)))
             .on_action(cx.listener(Self::editor_only(Viewer::open_find)))
             .on_action(cx.listener(Self::editor_only(Viewer::open_find_replace)))
+            .on_action(cx.listener(Viewer::table_insert_row_above))
+            .on_action(cx.listener(Viewer::table_insert_row_below))
+            .on_action(cx.listener(Viewer::table_delete_row))
+            .on_action(cx.listener(Viewer::table_insert_col_left))
+            .on_action(cx.listener(Viewer::table_insert_col_right))
+            .on_action(cx.listener(Viewer::table_delete_col))
             .on_action(cx.listener(Viewer::find_next))
             .on_action(cx.listener(Viewer::find_prev))
             .on_action(cx.listener(Viewer::copy_all_text))
@@ -4854,6 +4947,14 @@ impl Viewer {
                 self.menu_item_action(27, tr!("引用"), &["quote_block"], Viewer::quote_block, Box::new(QuoteBlock), cx),
                 self.menu_item_action(28, tr!("代码块"), &["code_block"], Viewer::code_block, Box::new(CodeBlock), cx),
                 self.menu_item_action(29, tr!("表格"), &["table"], Viewer::insert_table_action, Box::new(Table), cx),
+                sep(),
+                self.menu_item_action(63, tr!("在上面插入行"), &["table_row_above"], Viewer::table_insert_row_above, Box::new(TableInsertRowAbove), cx),
+                self.menu_item_action(64, tr!("在下面插入行"), &["table_row_below"], Viewer::table_insert_row_below, Box::new(TableInsertRowBelow), cx),
+                self.menu_item_action(65, tr!("删除此行"), &["table_row_delete"], Viewer::table_delete_row, Box::new(TableDeleteRow), cx),
+                self.menu_item_action(66, tr!("在左侧插入列"), &["table_col_left"], Viewer::table_insert_col_left, Box::new(TableInsertColLeft), cx),
+                self.menu_item_action(67, tr!("在右侧插入列"), &["table_col_right"], Viewer::table_insert_col_right, Box::new(TableInsertColRight), cx),
+                self.menu_item_action(68, tr!("删除此列"), &["table_col_delete"], Viewer::table_delete_col, Box::new(TableDeleteCol), cx),
+                sep(),
                 self.menu_item_action(30, tr!("链接"), &["link"], Viewer::insert_link_action, Box::new(Link), cx),
                 self.menu_item_action(31, tr!("图片"), &["image"], Viewer::insert_image_action, Box::new(Image), cx),
             ],
@@ -4930,6 +5031,16 @@ impl Viewer {
                     items.push(sep());
                     items.push(self.menu_item_action(55, tr!("复制 LaTeX"), &["copy_latex"], Viewer::copy_latex, Box::new(CopyLatex), cx));
                     items.push(self.menu_item_action(56, tr!("复制为 Word 公式"), &["copy_math_ml"], Viewer::copy_math_ml, Box::new(CopyMathMl), cx));
+                }
+                // 点在表格单元格里：多一组行列命令
+                if self.table_command_cell().is_some() {
+                    items.push(sep());
+                    items.push(self.menu_item_action(57, tr!("在上面插入行"), &[], Viewer::table_insert_row_above, Box::new(TableInsertRowAbove), cx));
+                    items.push(self.menu_item_action(58, tr!("在下面插入行"), &[], Viewer::table_insert_row_below, Box::new(TableInsertRowBelow), cx));
+                    items.push(self.menu_item_action(59, tr!("删除此行"), &[], Viewer::table_delete_row, Box::new(TableDeleteRow), cx));
+                    items.push(self.menu_item_action(60, tr!("在左侧插入列"), &[], Viewer::table_insert_col_left, Box::new(TableInsertColLeft), cx));
+                    items.push(self.menu_item_action(61, tr!("在右侧插入列"), &[], Viewer::table_insert_col_right, Box::new(TableInsertColRight), cx));
+                    items.push(self.menu_item_action(62, tr!("删除此列"), &[], Viewer::table_delete_col, Box::new(TableDeleteCol), cx));
                 }
                 items
             }

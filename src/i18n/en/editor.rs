@@ -28,4 +28,11 @@ pub(super) const TEXTS: &[(&str, &str)] = &[
     // math/mod.rs
     ("未知原因", "Unknown reason"),
     ("排版引擎不接受这段写法：{}", "The typesetting engine rejects this syntax: {}"),
+    // 表格的行列命令
+    ("在上面插入行", "Insert row above"),
+    ("在下面插入行", "Insert row below"),
+    ("删除此行", "Delete row"),
+    ("在左侧插入列", "Insert column left"),
+    ("在右侧插入列", "Insert column right"),
+    ("删除此列", "Delete column"),
 ];

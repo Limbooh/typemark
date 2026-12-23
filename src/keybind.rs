@@ -15,7 +15,8 @@ use crate::{
     ClearHeading, ClearSelection, CodeBlock, CopyAllText, CopyLatex, CopyMarkdown, CopyMathMl, CopySelection, Cut,
     ExportHtml, ExportPdf, ExportWord, Find, FindNext, FindPrev, FindReplace, Heading1, Heading2, Heading3, Heading4, Heading5,
     Heading6, Image, ImportHtml, ImportPdf, ImportWord, InsertTab, Link, OpenFile, OrderedList, Paste, Quit, QuoteBlock,
-    Redo, ReloadSample, SaveFile, SaveFileAs, SelectAll, Settings, Table, TaskList, ToggleEditing, ToggleSidebar,
+    Redo, ReloadSample, SaveFile, SaveFileAs, SelectAll, Settings, Table, TableDeleteCol, TableDeleteRow, TableInsertColLeft,
+    TableInsertColRight, TableInsertRowAbove, TableInsertRowBelow, TaskList, ToggleEditing, ToggleSidebar,
     ToggleTheme, UnorderedList, Undo, ZoomIn, ZoomOut, ZoomReset,
 };
 use typemark::tr;
@@ -102,6 +103,12 @@ static KEYS: &[KeyDef] = &[
     def_key!("quote_block", "引用", "格式（编辑模式）", "", QuoteBlock),
     def_key!("code_block", "代码块", "格式（编辑模式）", "", CodeBlock),
     def_key!("table", "插入表格", "格式（编辑模式）", "", Table),
+    def_key!("table_row_above", "表格：在上面插入行", "格式（编辑模式）", "", TableInsertRowAbove),
+    def_key!("table_row_below", "表格：在下面插入行", "格式（编辑模式）", "", TableInsertRowBelow),
+    def_key!("table_row_delete", "表格：删除此行", "格式（编辑模式）", "", TableDeleteRow),
+    def_key!("table_col_left", "表格：在左侧插入列", "格式（编辑模式）", "", TableInsertColLeft),
+    def_key!("table_col_right", "表格：在右侧插入列", "格式（编辑模式）", "", TableInsertColRight),
+    def_key!("table_col_delete", "表格：删除此列", "格式（编辑模式）", "", TableDeleteCol),
     def_key!("link", "插入链接", "格式（编辑模式）", "", Link),
     def_key!("image", "插入图片", "格式（编辑模式）", "", Image),
     def_key!("insert_tab", "缩进 / 下一格", "格式（编辑模式）", "tab", ctx EDITOR_CONTEXT, InsertTab),

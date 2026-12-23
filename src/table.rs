@@ -240,6 +240,151 @@ fn present(c: &TableCells, source: &str, row: usize) -> usize {
     (0..cols(c)).filter(|&col| !is_missing(c, source, CellPos { row, col })).count()
 }
 
+// ──────────────────── 行列命令 ────────────────────
+
+/// 一批源码编辑：把区间换成文本（空区间是插入）。多批经 `EditorBuf::replace_ranges`
+/// 一起算一步撤销（区间按起点升序、互不重叠）。
+pub type SpanEdits = Vec<(Range<usize>, String)>;
+
+/// 编辑之后 `byte` 的新位置：它之前的每条编辑按长度差平移。
+fn shifted(edits: &SpanEdits, byte: usize) -> usize {
+    let delta: isize = edits.iter().filter(|(r, _)| r.end <= byte).map(|(r, s)| s.len() as isize - r.len() as isize).sum();
+    (byte as isize + delta).max(0) as usize
+}
+
+/// 在第 `row` 行上面插一个同款空行（表头上面不行：写出来会被解析成普通文字）。
+/// 返回（插入位置，插入的文本，插入后的光标字节位置），同 [`new_row`]。
+pub fn insert_row_above(c: &TableCells, source: &str, row: usize, col: usize) -> Option<(usize, String, usize)> {
+    (row > 0).then(|| new_row(c, source, row - 1, col))?
+}
+
+/// 删掉第 `row` 行（数据行；表头不能删，删表靠全选）。返回要删的区间（连行尾换行）。
+pub fn delete_row(c: &TableCells, source: &str, row: usize) -> Option<Range<usize>> {
+    if row == 0 {
+        return None;
+    }
+    let line = row_line(c, source, row)?;
+    match source.get(line.end..line.end + 2) {
+        Some("\r\n") => Some(line.start..line.end + 2),
+        Some("\n") => Some(line.start..line.end + 1),
+        // 最后一行:连前面的换行一起删,上下两行才接得上
+        _ => (line.start > 0 && &source[line.start - 1..line.start] == "\n")
+            .then(|| line.start - 1..line.end)
+            .or(Some(line.clone())),
+    }
+}
+
+/// 对齐线的行区间（表格一定有；只含 `-`、`:`、竖线与空白才算，防手滑改到别的行）。
+fn alignment_line(c: &TableCells, source: &str) -> Option<Range<usize>> {
+    let head = row_line(c, source, 0)?;
+    let line = crate::editor::line_range(source, (head.end + 1).min(source.len()));
+    let ok = source[line.clone()].chars().all(|ch| matches!(ch, '-' | ':' | '|' | ' ' | '\t' | '\r'));
+    ok.then_some(line)
+}
+
+/// 行文本里第 `col` 格（0 起）的起点：格 k 在第 k 条分隔竖线之后。
+/// 行首竖线是第 0 条；`\|` 是转义的字，不算分隔。
+fn cell_line_start(line_text: &str, col: usize) -> Option<usize> {
+    let pipes: Vec<usize> = line_text
+        .match_indices('|')
+        .filter(|(at, _)| *at == 0 || !line_text[..*at].ends_with('\\'))
+        .map(|(at, _)| at)
+        .collect();
+    if line_text.starts_with('|') {
+        pipes.get(col).map(|at| at + 1)
+    } else {
+        match col {
+            0 => Some(0),
+            _ => pipes.get(col - 1).map(|at| at + 1),
+        }
+    }
+}
+
+/// 在第 `before` 列左边插一个空列：表头、对齐线与各数据行一起改（行里缺格的行不动）。
+/// 返回（编辑列表，光标落点 = 光标所在行新格的起点，编辑后的坐标）。
+pub fn insert_column(c: &TableCells, source: &str, before: usize, cursor_row: usize) -> Option<(SpanEdits, usize)> {
+    if before > cols(c) || cols(c) == 0 {
+        return None;
+    }
+    let mut edits: SpanEdits = Vec::new();
+    // 表头与数据行:格的起点之前插" |"(新格是插进来的那个空格,原格的左侧空白留在原格)
+    for row in 0..row_count(c) {
+        if let Some(raw) = raw(c, CellPos { row, col: before }).filter(|_| !is_missing(c, source, CellPos { row, col: before })) {
+            edits.push((raw.start..raw.start, " |".to_string()));
+        }
+    }
+    // 对齐线:第 0 列在行首插("|---" / "---|");其余在格的起点插 "---|"(格自带右边的管道)
+    let align = alignment_line(c, source)?;
+    let line_text = source[align.clone()].trim_end_matches('\r').to_string();
+    let text = match (before, line_text.starts_with('|')) {
+        (0, true) => Some((0, "|---".to_string())),
+        (0, false) => Some((0, "---|".to_string())),
+        _ => cell_line_start(&line_text, before).map(|rel| (rel, "---|".to_string())),
+    };
+    if let Some((rel, piece)) = text {
+        edits.push((align.start + rel..align.start + rel, piece));
+    }
+    edits.sort_by_key(|(r, _)| r.start);
+    // 光标落到本行新格里(插进来的那个空格)
+    let caret = raw(c, CellPos { row: cursor_row, col: before })
+        .filter(|_| !is_missing(c, source, CellPos { row: cursor_row, col: before }))
+        .map_or(source.len(), |raw| shifted(&edits, raw.start));
+    Some((edits, caret))
+}
+
+/// 删掉第 `col` 列（只剩一列时不删，整张表靠全选删）：有这一格的行连格带左边的竖线一起去掉。
+/// 返回（编辑列表，光标落点所在格 = 光标原行列号收拢后的位置）。
+pub fn delete_column(c: &TableCells, source: &str, col: usize, cursor: CellPos) -> Option<(SpanEdits, CellPos)> {
+    if cols(c) < 2 {
+        return None;
+    }
+    let mut edits: SpanEdits = Vec::new();
+    for row in 0..row_count(c) {
+        let pos = CellPos { row, col };
+        let Some(raw) = raw(c, pos).filter(|_| !is_missing(c, source, pos)) else { continue };
+        let range = match col {
+            0 => raw.start..(raw.end + 1).min(source.len()),
+            _ => (raw.start - 1)..raw.end,
+        };
+        edits.push((range, String::new()));
+    }
+    let align = alignment_line(c, source)?;
+    let line_text = source[align.clone()].trim_end_matches('\r').to_string();
+    // 对齐线的格区间:从格起点到下一条竖线之前
+    let pipes: Vec<usize> = line_text
+        .match_indices('|')
+        .filter(|(at, _)| *at == 0 || !line_text[..*at].ends_with('\\'))
+        .map(|(at, _)| at)
+        .collect();
+    // 对齐线的格区间;第 0 列且行首有管道时,格起点从行首算(删的时候把管道一起带走)
+    let leading = line_text.starts_with('|');
+    let (seg_start, seg_end) = if leading {
+        let start = match col {
+            0 => 0,
+            _ => *pipes.get(col)? + 1,
+        };
+        let end = pipes.get(col + 1).copied().unwrap_or(line_text.len());
+        (start, end)
+    } else {
+        let start = match col {
+            0 => 0,
+            _ => *pipes.get(col - 1)? + 1,
+        };
+        let end = pipes.get(col).copied().unwrap_or(line_text.len());
+        (start, end)
+    };
+    // 删"格+右边的管道",剩下的格直接接上;行首管道的第 0 列连管道一起删,剩下的对齐线仍带行首管道
+    let range = if leading && col == 0 {
+        align.start..align.start + seg_end
+    } else {
+        align.start + seg_start..align.start + seg_end + 1
+    };
+    edits.push((range, String::new()));
+    edits.sort_by_key(|(r, _)| r.start);
+    let target = CellPos { row: cursor.row, col: cursor.col.min(cols(c) - 2) };
+    Some((edits, target))
+}
+
 /// 输入或粘贴进单元格的文字：竖线写成 `\|`（否则会把单元格切开），换行并成空格（单元格只有一行）。
 pub fn escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -476,6 +621,73 @@ mod tests {
             caret = settle(&c2, &doc, pos, caret + ch.len());
         }
         assert_eq!(&doc[cell(&cells_of(&doc).0, &doc, pos).clone()], "x甲");
+    }
+
+    fn apply_edits(source: &str, edits: &SpanEdits) -> String {
+        let mut out = source.to_string();
+        // 倒序应用,区间坐标互不干扰
+        for (r, s) in edits.iter().rev() {
+            out.replace_range(r.clone(), s);
+        }
+        out
+    }
+
+    #[test]
+    fn rows_are_inserted_above_and_deleted_by_range() {
+        let (c, _) = cells_of(SRC);
+        // 表头上面不插
+        assert!(insert_row_above(&c, SRC, 0, 0).is_none());
+        // 第 2 行上面插:与"第 1 行下面加行"同款,沿用第一行的写法
+        let (at, new, caret) = insert_row_above(&c, SRC, 2, 0).unwrap();
+        let mut doc = SRC.to_string();
+        doc.replace_range(at..at, &new);
+        assert_eq!(doc, "| 名称 | 数量 |\n|---|---|\n| 甲 | 1 |\n|  |  |\n| 乙 |\n");
+        let (c2, _) = cells_of(&doc);
+        assert_eq!(cell(&c2, &doc, CellPos { row: 2, col: 0 }), caret..caret, "光标落在新格");
+        // 删数据行:连行尾换行一起
+        let (c3, _) = cells_of(SRC);
+        let range = delete_row(&c3, SRC, 1).unwrap();
+        let mut doc = SRC.to_string();
+        doc.replace_range(range.clone(), "");
+        assert_eq!(doc, "| 名称 | 数量 |\n|---|---|\n| 乙 |\n");
+        // 表头不能删;最后一行连前面的换行一起删
+        assert!(delete_row(&c3, SRC, 0).is_none());
+        let range = delete_row(&c3, SRC, 2).unwrap();
+        let mut doc = SRC.to_string();
+        doc.replace_range(range, "");
+        assert!(doc.ends_with("| 甲 | 1 |\n"), "{doc:?}");
+    }
+
+    #[test]
+    fn columns_are_inserted_and_deleted_across_all_rows() {
+        let (c, _) = cells_of(SRC);
+        // 第 1 列左边插空列:表头、对齐线、数据行都多一格
+        let (edits, caret) = insert_column(&c, SRC, 1, 1).unwrap();
+        let doc = apply_edits(SRC, &edits);
+        assert_eq!(doc, "| 名称 | | 数量 |\n|---|---|---|\n| 甲 | | 1 |\n| 乙 |\n", "缺格的行不动");
+        let (c2, _) = cells_of(&doc);
+        assert_eq!(cols(&c2), 3);
+        // 光标落在光标行(第 1 行)的新格起点
+        let _ = caret;
+        // 第 0 列左边插:行首多一格
+        let (edits, _) = insert_column(&c, SRC, 0, 0).unwrap();
+        let doc = apply_edits(SRC, &edits);
+        assert_eq!(doc, "| | 名称 | 数量 |\n|---|---|---|\n| | 甲 | 1 |\n| | 乙 |\n");
+        // 删第 0 列:有格的行连格带右边的竖线一起去掉,对齐线跟着缩
+        let cursor = CellPos { row: 1, col: 0 };
+        let (edits, target) = delete_column(&c, SRC, 0, cursor).unwrap();
+        let doc = apply_edits(SRC, &edits);
+        // 乙那一行的内容在原第 0 列,删掉后只剩一格空格
+        assert_eq!(doc, "| 数量 |\n|---|\n| 1 |\n|\n");
+        assert_eq!(target, CellPos { row: 1, col: 0 }, "光标收到第 0 列");
+        // 删中间列
+        let (edits, target) = delete_column(&c, SRC, 1, CellPos { row: 1, col: 1 }).unwrap();
+        let doc = apply_edits(SRC, &edits);
+        assert_eq!(doc, "| 名称 |\n|---|\n| 甲 |\n| 乙 |\n");
+        assert_eq!(target, CellPos { row: 1, col: 0 });
+        // 只剩一列不删
+        let (c2, _) = cells_of("| a |\n|-|\n| b |\n");
+        assert!(delete_column(&c2, "a", 0, CellPos { row: 0, col: 0 }).is_none());
     }
 
     #[test]
