@@ -569,6 +569,9 @@ struct Viewer {
     last_title: Option<String>,
     /// 旧编码文档（GBK 等）解码后只读打开：编辑/保存都会改掉原文件的字节。记下编码名。
     read_only_encoding: Option<&'static str>,
+    /// 文档里有没有 CRLF 换行（状态栏的换行符标记）。载入时全文查一次，
+    /// 之后只在编辑真的带进或删掉 `\r` 时重查，大文档不为此逐键扫描。
+    crlf: bool,
     stats: SharedString,
     list_state: ListState,
     toc_list_state: ListState,
@@ -771,6 +774,7 @@ impl Viewer {
             theme,
             source_label: label.into(),
             read_only_encoding: None,
+            crlf: false,
             title_name,
             last_title: None,
             stats: String::new().into(),
@@ -918,6 +922,7 @@ impl Viewer {
         self.stats = tr!("{} 块 · {} 字符", doc.blocks.len(), source.chars().count()).into();
         self.saved_hash = Some(text_hash(&source));
         self.dirty = false;
+        self.crlf = source.contains("\r\n");
         self.buf = EditorBuf::new(source);
         self.buf.fence_autoclose = self.config.fence_autoclose;
         self.caret_shown = false;
@@ -1541,6 +1546,10 @@ impl Viewer {
         self.apply_parsed(doc);
         self.dirty = self.saved_hash != Some(text_hash(&self.buf.text));
         self.stats = tr!("{} 块 · {} 字符", self.blocks.len(), self.buf.text.chars().count()).into();
+        // 这次编辑带进或删掉了 `\r`:换行符标记可能变了,全文重查一次
+        if op.inserted.contains('\r') || op.removed.contains('\r') {
+            self.crlf = self.buf.text.contains("\r\n");
+        }
 
         // 高度表只重算变化的那一段:新旧文档逐块比较,没变的块沿用旧高度
         let m = self.metrics();
@@ -4113,6 +4122,22 @@ impl Render for Viewer {
                                             self.theme.muted,
                                             &self.theme,
                                         )),
+                                    )
+                                    // 编码与换行符：旧编码文档标它的编码名，其余都是 UTF-8；另存成 UTF-8 后跟着变
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .ml(px(10.))
+                                            .child(status_label_el(
+                                                &format!(
+                                                    "{} · {}",
+                                                    self.read_only_encoding.unwrap_or("UTF-8"),
+                                                    if self.crlf { "CRLF" } else { "LF" }
+                                                ),
+                                                false,
+                                                self.theme.muted,
+                                                &self.theme,
+                                            )),
                                     )
                                     // 公式设成"线性文本"时在此标记:没有这个标记,公式会看起来"没渲染"
                                     .children(self.config.math_linear().then(|| {
