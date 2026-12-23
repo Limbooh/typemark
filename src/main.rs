@@ -1788,7 +1788,18 @@ impl Viewer {
         let old_top = self.list_state.logical_scroll_top();
         let Some(op) = edit(&mut self.buf) else { return };
 
-        let doc = parse_doc(&self.buf.text);
+        // 块级增量解析:只重解析被编辑块及其相邻块的切片;拿不准(全篇定义、围栏翻转、
+        // metadata 陷阱)就退全文——与全文解析同一套口径,块数与区间数结构一致
+        let doc = markdown::parse_incremental(
+            &self.buf.text,
+            op.start,
+            op.removed.len(),
+            &op.inserted,
+            &old_blocks,
+            &old_ranges,
+            self.meta_end,
+        )
+        .unwrap_or_else(|| parse_doc(&self.buf.text));
         let toc = markdown::collect_headings(&doc.blocks);
         // 滚动位置:让编辑前贴着视口顶部的那段文字,编辑后还贴着视口顶部
         let top = anchored_top(&old_ranges, old_top, &doc.ranges, &op, &self.height_table, &self.metrics());
