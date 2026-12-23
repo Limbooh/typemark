@@ -397,12 +397,20 @@ fn main() {
                     .ok()
                     .filter(|path| !path.is_empty())
                     .map(PathBuf::from);
+                let debug_html = std::env::var("TYPEMARK_DEBUG_PASTE_HTML")
+                    .ok()
+                    .filter(|path| !path.is_empty())
+                    .map(PathBuf::from);
                 window
                     .spawn(cx, async move |cx| {
                         cx.background_executor().timer(std::time::Duration::from_millis(1500)).await;
                         let _ = cx.update(|window, cx| {
                             if let Some(path) = debug_image {
                                 debug_viewer.update(cx, |viewer, cx| viewer.debug_paste_image(&path, window, cx));
+                                return;
+                            }
+                            if let Some(path) = debug_html {
+                                debug_viewer.update(cx, |viewer, cx| viewer.debug_paste_html(&path, window, cx));
                                 return;
                             }
                             // 不经对话框直接走一遍导入、导出、复制公式

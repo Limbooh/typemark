@@ -31,4 +31,5 @@ pub(super) const TEXTS: &[(&str, &str)] = &[
     ("启动 {} 失败：{}", "Failed to start {}: {}"),
     ("{} 没有正常结束：{}", "{} did not exit normally: {}"),
     ("{} 写剪贴板失败", "{} failed to write to the clipboard"),
+    ("{} 转不出 Markdown", "{} does not convert to Markdown"),
 ];

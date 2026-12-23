@@ -9,6 +9,7 @@ use gpui::{px, ClipboardEntry, ClipboardItem, Context, ExternalPaths, Image, Ima
 use gpui_component::WindowExt as _;
 use gpui_component::notification::Notification;
 use typemark::attachments;
+use typemark::{clipboard, importers};
 use typemark::tr;
 
 use crate::{Paste, Viewer};
@@ -75,11 +76,39 @@ fn is_markdown(path: &Path) -> bool {
     )
 }
 
+/// text/html → 粘贴用的 Markdown。转换成功、且结果跟纯文本不一样才返回 Some
+/// （剪贴板复制纯文字时很多程序也附带一层 HTML 壳，转出来一样就不值得换）。
+fn paste_markdown_from_html(
+    html: &str,
+    plain: &str,
+    base_dir: Option<&Path>,
+    attachments_dir: &str,
+) -> Option<String> {
+    let opts = importers::Options { base_dir, attachments_dir };
+    let document = importers::html(html.as_bytes(), &opts).ok()?;
+    (document.markdown.trim() != plain.trim()).then_some(document.markdown)
+}
+
 impl Viewer {
-    /// Ctrl+V。剪贴板里有文字按文字粘贴；只有图片（位图，或复制进剪贴板的图片文件）时存进附件目录并插入链接。
+    /// Ctrl+V。剪贴板里带 text/html 的（网页、Word 复制的）转成 Markdown 再粘；
+    /// 只有图片（位图，或复制进剪贴板的图片文件）时存进附件目录并插入链接。
     pub(super) fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
         let Some(item) = cx.read_from_clipboard() else { return };
+        if string_text(&item).is_some() && let Some(markdown) = self.paste_markdown_from_clipboard(&item) {
+            self.paste_text(markdown, window, cx);
+            return;
+        }
         self.paste_clipboard(item, window, cx);
+    }
+
+    /// 剪贴板 text/html 那一路转出来的 Markdown：网页、Word 复制的内容比纯文本完整
+    /// （链接、加粗、表格都在，粘贴即清理，对标 NoteLume）。gpui 的剪贴板接口只给得出
+    /// 纯文本，HTML 走子进程读（见 `clipboard` 模块）；读不到、转不动、或者转出来跟
+    /// 纯文本一样（纯文本编辑器附带的 HTML 壳），都返回 None 退回纯文本粘贴。
+    fn paste_markdown_from_clipboard(&self, item: &ClipboardItem) -> Option<String> {
+        let plain = string_text(item)?;
+        let html = clipboard::read_html()?;
+        paste_markdown_from_html(&html, &plain, self.base_dir.as_deref(), self.config.attachments_dir())
     }
 
     pub(super) fn paste_clipboard(&mut self, item: ClipboardItem, window: &mut Window, cx: &mut Context<Self>) {
@@ -310,6 +339,20 @@ impl Viewer {
         let Ok(bytes) = std::fs::read(path) else { return };
         self.paste_clipboard(ClipboardItem::new_image(&Image { format, bytes, id: 0 }), window, cx);
     }
+
+    /// 调试构建：把一个 HTML 文件当作剪贴板的 `text/html` 那一路转出来粘贴
+    /// （配合 `TYPEMARK_DEBUG_PASTE_HTML=路径`，不经过系统剪贴板；
+    /// 没有纯文本对照，转换出来就能用）。
+    #[cfg(debug_assertions)]
+    pub(super) fn debug_paste_html(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        let Ok(html) = std::fs::read_to_string(path) else { return };
+        let Some(markdown) = paste_markdown_from_html(&html, "", self.base_dir.as_deref(), self.config.attachments_dir())
+        else {
+            self.notify(tr!("{} 转不出 Markdown", path.display()), window, cx);
+            return;
+        };
+        self.paste_text(markdown, window, cx);
+    }
 }
 
 #[cfg(test)]
@@ -354,5 +397,26 @@ mod tests {
         assert!(is_markdown(Path::new("/a/b.MARKDOWN")));
         assert!(!is_markdown(Path::new("/a/b.md.txt")));
         assert!(!is_markdown(Path::new("/a/b.png")));
+    }
+
+    #[test]
+    fn pasted_html_becomes_markdown_richer_than_plain_text() {
+        // 网页片段:链接、加粗都在,比纯文本完整
+        let html = "<html><body><!--StartFragment--><p>看<a href=\"https://example.com\">这里</a>和<b>加粗</b></p><!--EndFragment--></body></html>";
+        let markdown = paste_markdown_from_html(html, "看这里和加粗", None, "attachments").unwrap();
+        assert!(markdown.contains("[这里](https://example.com)"), "{markdown}");
+        assert!(markdown.contains("**加粗**"), "{markdown}");
+
+        // 表格(带表头,htmd 才认):纯文本只有制表符,HTML 转出真正的表格
+        let html = "<table><tr><th>名</th><th>数</th></tr><tr><td>甲</td><td>1</td></tr></table>";
+        let markdown = paste_markdown_from_html(html, "名\t数\n甲\t1", None, "attachments").unwrap();
+        assert!(markdown.contains("| 名 |"), "{markdown}");
+
+        // 纯文本编辑器附带的 HTML 壳:转出来和纯文本一样,退回纯文本
+        let html = "<pre>原样的一段文字</pre>";
+        assert_eq!(paste_markdown_from_html(html, "原样的一段文字", None, "attachments"), None);
+        // 转不动 / 空的:同样退回
+        assert_eq!(paste_markdown_from_html("", "文字", None, "attachments"), None);
+        assert_eq!(paste_markdown_from_html("不是 html 的文字", "不是 html 的文字", None, "attachments"), None);
     }
 }

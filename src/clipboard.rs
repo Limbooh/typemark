@@ -1,11 +1,18 @@
-//! 系统剪贴板里 gpui 管不了的格式："复制为 Word 公式"要把公式按 `text/html` 放进去，
-//! HTML 里嵌的是 Word 的原生公式（OMML），粘进 Word 就是能编辑的公式。
-//! Wayland 用 wl-copy，X11 用 xclip，Windows 用 PowerShell。
+//! 系统剪贴板里 gpui 管不了的格式：往里放"复制为 Word 公式"要的 `text/html`（公式是 Word 的
+//! 原生 OMML，粘进 Word 就是能编辑的公式），往外读粘贴时来源带的 `text/html`（网页、Word
+//! 复制的内容转成 Markdown 再粘）。Wayland 用 wl-copy / wl-paste，X11 用 xclip，Windows 用 PowerShell。
+//!
+//! gpui 的剪贴板接口只收发纯文本、位图与文件列表（Wayland 只接受 text/plain 两族 mime，
+//! X11 干脆没把 text/html 编进 atom），HTML 那一路只能绕子进程。
 
 use std::io::Write;
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use crate::tr;
+
+/// 读剪贴板 HTML 最多等多久:来源程序慢慢腾腾不给出数据就放弃,按纯文本粘贴。
+const READ_TIMEOUT: Duration = Duration::from_millis(300);
 
 /// 装着一条 Word 原生公式的 HTML（Word 自己复制公式时放进剪贴板的也是这种写法）。
 pub fn word_math_html(omml: &str) -> String {
@@ -16,6 +23,48 @@ pub fn word_math_html(omml: &str) -> String {
          <head><meta http-equiv=\"Content-Type\" content=\"text/html; charset=utf-8\"></head>\
          <body><!--StartFragment--><p>{omml}</p><!--EndFragment--></body></html>"
     )
+}
+
+/// 读剪贴板里的 `text/html`。工具不存在、来源没提供这一路、超时都返回 None（调用方退回纯文本），
+/// 不打扰用户。
+pub fn read_html() -> Option<String> {
+    let mut command = html_reader();
+    command.stdout(Stdio::piped()).stderr(Stdio::null()).stdin(Stdio::null());
+    let mut child = command.spawn().ok()?;
+    let stdout = child.stdout.take()?;
+    // 输出贴着子进程读完（网页的 HTML 可能超过管道缓冲），读放在单独线程；主线程等结果或超时
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        let _ = std::io::BufReader::new(stdout).read_to_end(&mut bytes);
+        let _ = sender.send(bytes);
+    });
+    let deadline = Instant::now() + READ_TIMEOUT;
+    let bytes = receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())).ok()?;
+    let _ = child.kill();
+    let _ = child.wait();
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    (!text.trim().is_empty()).then_some(text)
+}
+
+/// 读剪贴板 HTML 的命令:Wayland 用 wl-paste,X11 用 xclip,Windows 用 PowerShell。
+fn html_reader() -> Command {
+    if cfg!(target_os = "windows") {
+        let mut command = crate::spawn::command("powershell");
+        command.args(["-NoProfile", "-NonInteractive", "-Command", "Get-Clipboard -TextFormatType Html"]);
+        return command;
+    }
+    let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|display| !display.is_empty());
+    if wayland {
+        let mut command = crate::spawn::command("wl-paste");
+        command.args(["-t", "text/html"]);
+        command
+    } else {
+        let mut command = crate::spawn::command("xclip");
+        command.args(["-selection", "clipboard", "-t", "text/html", "-o"]);
+        command
+    }
 }
 
 /// 把一段 HTML 以 `text/html` 放进系统剪贴板。失败时返回给用户看的原因。
