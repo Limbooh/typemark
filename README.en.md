@@ -365,6 +365,8 @@ Wayland, i5-13420H / 32 GB / Intel integrated graphics, typemark 0.1.6 vs Typora
 | Memory (PSS): 0.94 MB / 12,420-block document | ~75 MB | ~1.1 GB |
 | Memory (RSS, what a system monitor shows): README (18 KB) | **~74 MB** | not recorded separately |
 | Memory (RSS): 0.94 MB / 12,420-block document | **~81 MB** | not recorded separately |
+| Keystroke→frame (typing p50 / p95): 0.94 MB / 12,420-block document | **7 / 12 ms** | not measured (no ready channel) |
+| Keystroke→frame (typing p50 / p95): 5.13 MB / 67,180-block document | **30 / 38 ms** | not measured (no ready channel) |
 
 - **Launch**: from process start until the compositor shows the window, with a warm file cache;
   median of 10 runs (5 for the large document). typemark's window comes up with the document
@@ -382,6 +384,16 @@ Wayland, i5-13420H / 32 GB / Intel integrated graphics, typemark 0.1.6 vs Typora
   on the machine; to compare two versions, measure them back to back in the same session.
 - **Memory vs document size**: beyond 1 MB of source each additional MB costs roughly 10 MB
   (a 5.66 MB document sits at about 130 MB RSS). That part is the document model itself, not rendering.
+- **Keystroke→frame** (measured 2026-12-23, typemark 0.2.0-dev): each keystroke goes straight
+  through the editing path (the same code a real keystroke's insertion takes), and gpui's frame
+  profiler records each frame's invalidation→presentation; p50 / p95 over 60 keystrokes.
+  0.94 MB document: p50 7 ms / p95 12 ms; 5.13 MB document: p50 30 ms / p95 38 ms — every
+  keystroke re-parses the whole document today, so the number grows linearly with document size,
+  which is exactly why 0.2.0 brings block-level incremental parsing. The first frame includes
+  warm-up (~130 ms); the other 59 keystrokes stay within 4.5–13 ms on the 0.94 MB document.
+  The compositor→client transport (sub-millisecond) is not included; Typora is Electron and has
+  no ready profiling channel to compare against. See [benchmarks/](benchmarks/) for method and
+  reproduction.
 - **Idle CPU** (window visible, left alone for 20 s): with the README above, which contains
   screenshots, typemark sits at about 0% and Typora at about 12–15% (measured 2026-12-18); with
   the images removed from the document both are close to 0. When its window is not being
@@ -883,8 +895,10 @@ incremental); Rustdown parses just the active block per keystroke, and Rymo's bl
 incremental parser measures p50 4.1 ms on a 10 MB document. This release turns "smooth on large
 documents" from a slogan into numbers:
 
-- [ ] Keystroke-to-frame latency benchmark: input p50 / p95 on 1 MB / 5 MB documents, into
-  benchmarks/ and the README (benchmarked against Quiet.md's PERFORMANCE.md);
+- [x] Keystroke-to-frame latency benchmark: input p50 / p95 on 1 MB / 5 MB documents, into
+  benchmarks/ and the README (benchmarked against Quiet.md's PERFORMANCE.md) — 0.94 MB document
+  p50 7 ms / p95 12 ms, 5.13 MB document p50 30 ms / p95 38 ms (measured 2026-12-23, see the
+  "Performance" notes);
 - [ ] Block-level incremental parsing: re-parse only the edited block and its neighbours (the
   document tree already carries each block's source range; the hard parts are continuation lines
   of lists/quotes, footnotes and reference-style definitions; design first, then code);

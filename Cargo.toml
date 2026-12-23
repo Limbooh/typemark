@@ -21,6 +21,8 @@ resvg = { version = "0.47", default-features = false, features = ["text", "syste
 usvg = { version = "0.47", default-features = false, features = ["text", "system-fonts"] }
 # 只用 malloc_trim：后台解码的瞬时大块内存用完即还给系统,进程 RSS 不停留在峰值
 libc = "0.2"
+# 只给 bench-profiler 探针用（直方图统计），版本与 gpui 的可选依赖一致，共用同一份
+hdrhistogram = { version = "7", optional = true, default-features = false }
 pulldown-cmark = "0.13.0"
 gpui-component = "=1.0.0"
 # 组件库的内置图标(设置页搜索框等)打包在二进制里,由应用的 AssetSource 顺带提供
@@ -75,6 +77,12 @@ gpui_renderer_wgpu = "0.3.0"
 # Windows 上程序按 GUI 子系统运行：命令行子命令要从父进程借一个控制台，输出才看得见
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_System_Console"] }
+
+# 基准探针：打开 gpui 内置的帧剖析器（击键→上屏、绘制耗时的直方图，hdrhistogram 7 与 gpui 共用），
+# benchmarks/latency_bench.py 用它读 p50/p95。只在基准构建 `cargo build --release --features bench-profiler`
+# 时生效；默认构建不编译任何探针代码，hdrhistogram 也不进依赖，二进制零增量。
+[features]
+bench-profiler = ["gpui/profiler", "dep:hdrhistogram"]
 
 # blade（gpui 的渲染后端）会把 codespan-reporting 的 termcolor 特性 workspace 级统一打开，
 # 体积优先：按体积优化、去符号，fat LTO 把跨 crate 的死代码清干净，二进制比默认设置小四成多。

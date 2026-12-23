@@ -10,6 +10,10 @@
 | 启动 | 进程 spawn 到合成器首次显示窗口。时间戳来自 KWin 脚本观察者(见下),对被测应用零开销 |
 | 内存 | 进程树全部进程的 PSS(按 session 汇总 `/proc/*/smaps_rollup`),稳态值与峰值都记录 |
 | 空闲 CPU | 窗口静置期间的 CPU 时间占比(单核 100%) |
+| 击键到出帧 | 逐键直接走编辑路径(与真实击键的插入同一处理代码),gpui 剖析器(仅
+  `--features bench-profiler` 构建)记每帧"失效→上屏",脚本用打字前的基线 dump 扣掉启动期帧。
+  不依赖窗口焦点;gpui 里字符插入走 text-input 提交,进不了"输入延迟"直方图,所以量的是
+  编辑处理→上屏(输入路由是亚毫秒常量);数字不含合成器到客户端的传输(亚毫秒级) |
 
 ## 准备
 
@@ -42,11 +46,38 @@
 ```bash
 cd benchmarks
 python3 gen_large.py                     # 生成 large/large.md(0.94MB / 12,420 块,种子固定)
+python3 gen_large.py 5                   # 另出 large-5mb.md(约 5MB,延迟基准用)
 python3 bench.py startup 10              # 启动到窗口出现,各 10 次(样例:sample/readme-v0.1.1.md)
 python3 bench.py startup 5 large/large.md
 python3 bench.py steady sample/readme-v0.1.1.md   # 内存 / 空闲 CPU
 python3 large_bench.py                   # 大文档:窗口出现 / CPU 转入空闲 / PSS
 ```
+
+击键到出帧(单独一步,需要探针构建):
+
+```bash
+cd .. && cargo build --release --features bench-profiler   # 探针构建;默认构建不含探针、体积不变
+cd benchmarks && python3 latency_bench.py large/large.md 60 3      # 1MB 文档,60 键,3 轮
+python3 latency_bench.py large/large-5mb.md 60 3                  # 5MB 文档
+```
+
+latency_bench.py 的流程:每轮启动(带 `TYPEMARK_DEBUG_TYPE=键数`)→ 应用自驱动打字:
+启动 3 秒后先落一次基线 dump,再按 120ms/键逐键直接调编辑路径(edit→type_text,与真实击键
+的插入同一条处理代码),完事直方图落盘并退出。全程不需要窗口焦点——外部注入
+(wtype/ydotool/cua-driver)在多显示器活桌面上焦点不稳,wtype 还需要 KWin 不支持的
+virtual-keyboard 协议;ydotool 的 uinput 会卡修饰键,卡住的 Ctrl 让每个字符都变成组合键
+打不进文档。脚本拿基线 dump 把启动期的帧逐值扣掉后精确算分位数;样本数少于键数的轮次
+作废重跑(最多 3 次)。
+
+## 结果(2026-12-23,typemark 0.2.0-dev,i5-13420H)
+
+| 文档 | 击键→上屏 p50 | p95 | 备注 |
+|------|------|------|------|
+| 0.94 MB / 12,420 块 | 7.1 ms | 11.8 ms | 首帧预热约 130 ms,其余 59 键在 4.5–13 ms |
+| 5.13 MB / 67,180 块 | 30.4 ms | 38.2 ms | 每次击键全文重新解析,数字随文档大小线性涨 |
+
+这就是 0.2.0 做块级增量解析的基线:增量解析的目标是让 5 MB 文档的 p50 从 30 ms 降到
+个位数(只重解析被编辑的块)。
 
 样例文档 `sample/readme-v0.1.1.md` 是 v0.1.1 的 README 快照(带截图与 Mermaid 的典型文档),
 冻结进仓库让不同时间的测量有共同的基准;图片路径指向仓库的 `docs/screenshots/`。

@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """生成 0.94MB / 12,420 块的大文档 benchmarks/large/large.md(随机种子固定,可复现)。
 
-    python3 gen_large.py
+    python3 gen_large.py            # 默认 0.94MB 的 large.md
+    python3 gen_large.py 5          # 另出约 5MB 的 large-5mb.md(延迟基准用)
 """
-import os, random
+import os, random, sys
 
 random.seed(20261218)
 words = "性能 测试 文档 渲染 排版 编辑 阅读 光标 滚动 表格 列表 代码 引用 标题 段落 内存 启动 窗口".split()
@@ -12,28 +13,40 @@ zh = "的一是在不了有和人这中大为上个国我以要他时来用们�
 def para(i):
     return "".join(random.choice(zh) for _ in range(30))
 
+target_mb = float(sys.argv[1]) if len(sys.argv) > 1 else None
+limit = None if target_mb is None else int(target_mb * 1e6)
 blocks = []
+total = 0  # 已生成块的字节数,增量累计,不做全量重算
 i = 0
-while len(blocks) < 12420:
+while True:
+    if limit is None:
+        if len(blocks) >= 12420:
+            break
+    elif total >= limit:
+        break
     i += 1
-    blocks.append("## 第 %d 节：性能测试样例" % i)
+    chunk = ["## 第 %d 节：性能测试样例" % i]
     r = i % 9
     if r == 0:
-        blocks.append("%s **加粗** 与 `行内代码 %d` 混排，以及[链接](https://example.com/%d)。" % (para(i)[:16], i % 97, i))
+        chunk.append("%s **加粗** 与 `行内代码 %d` 混排，以及[链接](https://example.com/%d)。" % (para(i)[:16], i % 97, i))
     else:
-        blocks.append(para(i))
+        chunk.append(para(i))
     if i % 4 == 0:
-        blocks.append("- 第一项 %s\n- 第二项 %s\n- 第三项 %s" % (para(i)[:8], para(i + 1)[:8], para(i + 2)[:8]))
+        chunk.append("- 第一项 %s\n- 第二项 %s\n- 第三项 %s" % (para(i)[:8], para(i + 1)[:8], para(i + 2)[:8]))
     if i % 5 == 0:
-        blocks.append("> 引用： %s" % para(i + 3)[:20])
+        chunk.append("> 引用： %s" % para(i + 3)[:20])
     if i % 7 == 0:
-        blocks.append("| 列一 | 列二 | 列三 |\n|---|---|---|\n| %d | %s | %s |\n| %s | %d | %s |" % (i, para(i)[:6], para(i)[:6], para(i)[:6], i * 2, para(i)[:6]))
+        chunk.append("| 列一 | 列二 | 列三 |\n|---|---|---|\n| %d | %s | %s |\n| %s | %d | %s |" % (i, para(i)[:6], para(i)[:6], para(i)[:6], i * 2, para(i)[:6]))
     if i % 10 == 0:
-        blocks.append("```rust\nfn item_%d(x: &str) -> usize {\n    x.len() + %d\n}\n```" % (i, i % 13))
-blocks = blocks[:12420]
+        chunk.append("```rust\nfn item_%d(x: &str) -> usize {\n    x.len() + %d\n}\n```" % (i, i % 13))
+    for c in chunk:
+        blocks.append(c)
+        total += len(c.encode())
+if limit is None:
+    blocks = blocks[:12420]  # 与历史版本逐字节一致
 text = "\n\n".join(blocks) + "\n"
 out = os.path.join(os.path.dirname(os.path.abspath(__file__)), "large")
 os.makedirs(out, exist_ok=True)
-path = os.path.join(out, "large.md")
+path = os.path.join(out, "large.md" if target_mb is None else "large-%gmb.md" % target_mb)
 open(path, "w", encoding="utf-8").write(text)
 print("blocks=%d bytes=%d (%.2f MB) 小节=%d -> %s" % (len(blocks), len(text.encode()), len(text.encode()) / 1e6, i, path))
