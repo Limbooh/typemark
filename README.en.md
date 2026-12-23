@@ -124,6 +124,27 @@ To be fair, Typora does far more (tabs, image upload, themes and a plugin ecosys
 on all three platforms; typemark currently targets Linux and Windows only, and the Windows build is
 still experimental.
 
+## What's new in v0.1.10
+
+- **Find & replace**: Ctrl+H expands a replace row with regex support (`$1` capture references)
+  and whole-word matching; "replace" steps through matches one by one, "replace all" is a single
+  undo step; the find bar gains a search history (last 20 queries of the session, click to refill);
+- **Callout blocks**: `> [!NOTE]`, `> [!WARNING]` and friends render as Obsidian / GitHub style
+  panels — a colored left edge, a low-opacity background, a per-kind icon and a bold title;
+  13 kinds with their own colors and icons (unknown kinds stay regular quotes, same as GitHub);
+- **Table row & column commands**: with the caret in a cell, the context menu and the Edit menu
+  can insert/delete rows and columns — header, separator and every data row change at once,
+  in a single undo step;
+- **Paste HTML → Markdown**: content copied from a web page or Word is converted from the
+  clipboard's `text/html` flavor into Markdown — links, bold and tables all survive; pasting is
+  the cleanup; plain-text sources paste as before;
+- **Crash recovery**: unsaved changes are drafted to the state directory every two seconds
+  (the original file is never touched), so kill -9 loses at most two seconds of typing;
+  reopening the same document restores the draft with a notice, quitting with "discard" drops it;
+  launching `typemark` without a file name resumes the last opened document;
+- **Status bar**: new encoding and line-ending display (`UTF-8 · LF`; legacy-encoding documents
+  name their encoding).
+
 ## What's new in v0.1.9
 
 - **More math syntax**: `\(…\)`, `\[…\]` delimiters and ```` ```math ```` fenced blocks are now
@@ -174,10 +195,12 @@ still experimental.
   (default `attachments/`, configurable in settings) and writes a relative link into the
   text; dropping image files onto the window does the same, and dropping a Markdown file
   opens it; a document that has never been saved asks where to save first;
-- **Find in document**: Ctrl+F opens a find bar with every match highlighted and the
-  current one emphasized, an `n/m` counter and a case-sensitive toggle; Enter /
-  Shift+Enter and F3 / Shift+F3 step through matches and scroll them into view, in both
-  preview and edit mode;
+- **Find & replace in document**: Ctrl+F opens a find bar with every match highlighted and the
+  current one emphasized, an `n/m` counter, plus case-sensitive, whole-word and regex toggles
+  (`$1` in the replacement references capture groups); Enter / Shift+Enter and F3 / Shift+F3
+  step through matches and scroll them into view, in both preview and edit mode; Ctrl+H expands
+  a replace row — "replace" moves on to the next match, "replace all" is one undo step — and the
+  clock icon shows the session's search history (20 entries);
 - **LaTeX math typesetting**: inline `$…$` and display `$$…$$` formulas are typeset in the
   background by a built-in engine (typst + mitex) and drawn glyph by glyph — real text, no
   SVG and no bitmaps, recoloured by the theme and crisp at any zoom; Chinese inside a formula
@@ -186,6 +209,10 @@ still experimental.
   or "复制为 Word 公式" (copy as a Word formula — pasted into Word it is a native, editable equation).
   A formula that cannot be typeset stays as its source (a display formula also prints the reason
   underneath), and a setting switches all formulas to linear text;
+- **Callout blocks**: quotes like `> [!NOTE] Title` render as Obsidian / GitHub style panels
+  (13 kinds plus common aliases — note / tip / warning / danger / bug … — each with its own icon
+  and theme colors; unknown kinds stay regular quotes, and exports treat them as regular quotes
+  just like GitHub);
 - **Built-in Mermaid rendering**: pure Rust (23 diagram types), no Node, browser or
   mmdc required;
 - **YAML frontmatter** is skipped automatically — open Obsidian notes directly;
@@ -235,13 +262,23 @@ still experimental.
   caret shows its inline source. Enter moves to the same column in the next row, Tab
   to the next cell, Enter/Tab in the last cell appends a row; `|` typed inside a
   cell is escaped and pasted multi-line text is merged into one line, so a table
-  can't be broken by accident;
-- **Status bar**: the bottom-right corner always shows the mode & statistics, plus a
-  light/dark theme toggle (sun/moon icon) and zoom controls (− / percent / +, click
-  the percent to reset), with tooltips on hover;
+  can't be broken by accident; with the caret in a cell, the context menu and the Edit
+  menu insert/delete rows and columns (header, separator and data rows change at once,
+  one undo step; no default shortcuts — bind your own in the settings);
+- **Status bar**: the bottom-left shows the file name (italic with an asterisk when
+  unsaved), the encoding and line ending (`UTF-8 · LF`; legacy encodings name themselves)
+  and the statistics; the bottom-right has a light/dark theme toggle (sun/moon icon) and
+  zoom controls (− / percent / +, click the percent to reset), with tooltips on hover;
 - **Full CJK input-method support** (Wayland text-input protocol): pre-edit text is
   underlined, the candidate window follows the caret, and one composition is a
   single undo step;
+- **Paste HTML → Markdown**: content copied from a web page or Word is converted from the
+  clipboard's `text/html` flavor into Markdown (links, bold, tables; embedded images land in
+  the attachments directory) — pasting is the cleanup; plain text pastes as before;
+- **Crash recovery and picking up where you left off**: unsaved changes are drafted to the
+  system state directory about every two seconds (the original file is never touched); after a
+  crash, reopening the same document restores the draft with a notice; quitting with "discard"
+  drops the draft; launching `typemark` without a file name resumes the last opened document;
 - **Details**: drag selection across blocks, double-click selects a word,
   triple-click a block; incremental undo with consecutive typing merged into one
   step; unsaved documents get an italic file name with an asterisk (and a `*` prefix
@@ -753,9 +790,15 @@ Checkboxes mark what the current version already supports.
 - [x] **Convenient fence input**: typing ``` closes the fence automatically, Backspace
   deletes the pair, the caret blinks and the mode switch is icon-based (0.1.2);
 - [x] **Command line and AI assistants** (0.1.8): window-less conversions, web page → Markdown, an MCP server
-  and a skill file; commands and snippets are one click away in the settings page.
+  and a skill file; commands and snippets are one click away in the settings page;
+- [x] **Find & replace** (0.1.10): regex, whole words, case sensitivity, replace all, search history;
+- [x] **Table row & column commands** (0.1.10): insert/delete rows and columns from the Edit and context menus;
+- [x] **Callouts** (0.1.10): `> [!NOTE]` blocks rendered like Obsidian / GitHub;
+- [x] **Paste HTML → Markdown** (0.1.10): web and Word content cleaned up on paste;
+- [x] **Crash recovery + reopen last file** (0.1.10): drafts every two seconds, kill-proof;
+- [x] **Status-bar encoding & line ending** (0.1.10).
 
-The other known gaps (table row/column commands, `[[note]]` wiki-link navigation, macOS
+The other known gaps (table drag handles, `[[note]]` wiki-link navigation, macOS
 support, …) are listed under [Known limitations](#known-limitations).
 
 ## Release plan
@@ -790,14 +833,18 @@ formula masking) and TizuMark (983 LaTeX completions):
 Benchmarked against Rustdown (find & replace, table handles), Obsidian (callouts), inkling (status
 bar) and NoteLume (paste cleanup):
 
-- [ ] Find & replace: regex, whole words, case sensitivity, replace all, search history (search only today);
-- [ ] Commands and drag handles for inserting/deleting table rows and columns;
-- [ ] Callouts (`> [!NOTE]` — supported by Obsidian / GitHub / Velotype / SamMD);
-- [ ] Paste HTML → Markdown (the converter exists; first verify gpui's clipboard can deliver the
-  HTML flavor; benchmarked against NoteLume's paste cleanup);
-- [ ] Crash recovery: autosaved drafts + reopening the last file (benchmarked against inkling's
-  three-round kill tests);
-- [ ] Encoding and line-ending indicators in the status bar.
+- [x] Find & replace: regex, whole words, case sensitivity, replace all, search history
+  (regex via `regex`, already in the dependency tree);
+- [x] Commands for inserting/deleting table rows and columns (Edit + context menus; drag handles
+  not done, kept under known limitations);
+- [x] Callouts (`> [!NOTE]`; 13 kinds, GitHub rendering: exports treat them as regular quotes);
+- [x] Paste HTML → Markdown (verified: gpui's clipboard cannot read the HTML flavor — Wayland only
+  accepts the text/plain family, X11 has no text/html atom; wl-paste / xclip / PowerShell
+  subprocesses read it and the importer does the conversion);
+- [x] Crash recovery: autosaved drafts (two-second throttle) + reopening the last file
+  (inkling's three-round kill tests, run for real on this Wayland machine — four rounds:
+  restore after kill, cleanup on save, discard on quit all pass);
+- [x] Encoding and line-ending indicators in the status bar.
 
 ### 0.1.11 — Distribution and AI integration
 
@@ -895,9 +942,8 @@ money — wait until there are users).
   table cells;
 - Editing is plain-text based: Enter inside code blocks doesn't auto-indent; clicking
   blocks without text (images, rules) places the caret at the block's start or end;
-- Table editing stops at the cell level — no commands to insert/delete rows or columns
-  (add a row with Enter on the last row or Tab on the last cell; to delete a row you
-  edit the source); Shift+Enter inside a cell inserts a `<br>` line break (rendered as a
+- Table row/column commands work next to the caret only (no floating drag handles like
+  Rustdown's); Shift+Enter inside a cell inserts a `<br>` line break (rendered as a
   break in reading mode); tables nested in quotes or lists can't be edited in place;
 - When the caret enters a list or a quote the whole block turns into source (Obsidian
   switches line by line, typemark block by block);
