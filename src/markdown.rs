@@ -2268,6 +2268,36 @@ mod tests {
     }
 
     #[test]
+    fn every_obsidian_callout_kind_and_alias_is_recognised() {
+        // Obsidian 帮助文档列出的 13 个种类与全部别名(GitHub 的 note/tip/important/warning/caution 是子集);
+        // 每个名字都要识别成 callout 并归到同一种
+        const OBSIDIAN: &[(&str, &[&str])] = &[
+            ("note", &[].as_slice()),
+            ("abstract", &["summary", "tldr"]),
+            ("info", &[]),
+            ("todo", &[]),
+            ("tip", &["hint", "important"]),
+            ("success", &["check", "done"]),
+            ("question", &["help", "faq"]),
+            ("warning", &["caution", "attention"]),
+            ("failure", &["fail", "missing"]),
+            ("danger", &["error"]),
+            ("bug", &[]),
+            ("example", &[]),
+            ("quote", &["cite"]),
+        ];
+        for (canonical, aliases) in OBSIDIAN {
+            for name in std::iter::once(*canonical).chain(aliases.iter().copied()) {
+                let blocks = parse(&format!("> [!{name}] 标题\n"));
+                let [Block::Callout { kind, .. }, ..] = &blocks[..] else {
+                    panic!("[!{name}] 没有识别成 callout: {blocks:?}");
+                };
+                assert_eq!(*kind, *canonical, "[!{name}] 应归到 {canonical}");
+            }
+        }
+    }
+
+    #[test]
     fn quotes_without_a_marker_stay_quotes() {
         let blocks = parse("> [!自定义] 不认识的种类\n> 内容\n\n> 普通引用\n\n> [!note]\n");
         assert_eq!(blocks.len(), 3);

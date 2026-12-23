@@ -2355,16 +2355,18 @@ fn callout_default_title(kind: &str) -> String {
 }
 
 /// Callout 种类的图标（24×24 线条 SVG，绘制时染成该种类的主色）。
+/// 逐种类对照 Obsidian 官方的 Lucide 图标（help-circle 就是 ❓；todo=check-circle、
+/// success=plain check、failure=plain x 也按它来）。
 fn callout_icon(kind: &str) -> &'static [u8] {
     match kind {
         "abstract" => include_bytes!("icons/callout/list-clipboard.svg"),
         "info" => include_bytes!("icons/callout/info.svg"),
-        "todo" => include_bytes!("icons/callout/square-check.svg"),
+        "todo" => include_bytes!("icons/callout/circle-check.svg"),
         "tip" => include_bytes!("icons/callout/flame.svg"),
-        "success" => include_bytes!("icons/callout/circle-check.svg"),
+        "success" => include_bytes!("icons/callout/check.svg"),
         "question" => include_bytes!("icons/callout/circle-help.svg"),
         "warning" => include_bytes!("icons/callout/triangle-alert.svg"),
-        "failure" => include_bytes!("icons/callout/circle-x.svg"),
+        "failure" => include_bytes!("icons/callout/x.svg"),
         "danger" => include_bytes!("icons/callout/zap.svg"),
         "bug" => include_bytes!("icons/callout/bug.svg"),
         "example" => include_bytes!("icons/callout/list.svg"),
