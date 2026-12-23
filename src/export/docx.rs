@@ -326,7 +326,7 @@ impl<'a> Builder<'a> {
                             }
                         });
                         self.flush();
-                        if !self.in_note && crate::mermaid::is_mermaid_lang(&lang) {
+                        if !self.in_note && crate::markdown::is_mermaid_lang(&lang) {
                             if let Ok(picture) = mermaid_png(&code) {
                                 let media = self.add(picture);
                                 self.push(Piece::Image { media, alt: tr!("Mermaid 图").into(), title: String::new() });

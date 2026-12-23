@@ -148,6 +148,12 @@ fn tag_end_footnote(event: &pulldown_cmark::Event) -> bool {
 }
 
 /// 各顶层块在原文中的字节区间（与 parse 输出顺序一致）。
+/// 这段代码块是否交给 mermaid 渲染(语言标记 mermaid / mmd)。lite 构建没有 mermaid
+/// 渲染器,这个判定还服务于"mermaid 块的高度槽位"。
+pub fn is_mermaid_lang(lang: &str) -> bool {
+    matches!(lang.trim().to_ascii_lowercase().as_str(), "mermaid" | "mmd")
+}
+
 pub fn block_source_ranges(source: &str) -> Vec<Range<usize>> {
     parse_document(source).ranges
 }
@@ -1974,7 +1980,7 @@ fn est_block_height(block: &Block, m: &Metrics, width: f32, ctx: EstCtx, sizer: 
             let (mt, mb) = est_margins(ctx, m, m.gap());
             mt + paragraph_height(inlines, m, width, sizer) + mb
         }
-        Block::Code { lang: Some(lang), lines } if crate::mermaid::is_mermaid_lang(lang) => {
+        Block::Code { lang: Some(lang), lines } if is_mermaid_lang(lang) => {
             // mermaid 块渲染成固定槽位的图,高度与渲染层一致
             let (mt, mb) = est_margins(ctx, m, m.gap());
             mt + 2.0 * BORDER + m.mermaid_height() + mb

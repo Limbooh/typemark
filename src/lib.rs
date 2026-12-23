@@ -8,14 +8,14 @@ pub mod commands;
 pub mod config;
 pub mod dialog;
 pub mod export;
+pub mod importers;
 pub mod search;
 pub mod session;
 pub mod highlight;
 pub mod i18n;
 pub mod image;
-pub mod importers;
-pub mod markdown;
 pub mod mermaid;
+pub mod markdown;
 pub mod metrics;
 pub mod render;
 pub mod spawn;
@@ -25,4 +25,5 @@ pub mod theme;
 pub mod vulkan;
 
 pub mod editor;
+#[cfg(feature = "office")]
 pub mod zip;

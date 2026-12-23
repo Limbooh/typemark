@@ -144,8 +144,8 @@ fn fallback_fonts(preferred: &str, missing: &[char]) -> Vec<Font> {
                 .map_or(usize::MAX, |at| at + 1)
         }
     };
-    let db = crate::mermaid::system_fontdb();
-    let mut faces: Vec<(usize, &usvg::fontdb::FaceInfo)> = db
+    let db = crate::math::system_fontdb();
+    let mut faces: Vec<(usize, &fontdb::FaceInfo)> = db
         .faces()
         .filter(|face| {
             face.families
@@ -171,7 +171,7 @@ fn fallback_fonts(preferred: &str, missing: &[char]) -> Vec<Font> {
         if remaining.is_empty() {
             break;
         }
-        let usvg::fontdb::Source::File(path) = &face.source else {
+        let fontdb::Source::File(path) = &face.source else {
             continue;
         };
         // 同一个字体文件里的几个 face(简体 / 繁体 / 日文各一格)共用一份字节

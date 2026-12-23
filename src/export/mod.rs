@@ -1,10 +1,13 @@
 //! 导出：以 Markdown 的解析事件为唯一输入，分别生成 HTML、PDF、Word。三种格式各自排版，
 //! 不追求与屏幕一致；公式在 HTML 里是 MathML，在 PDF 里沿用屏幕上的排版，在 Word 里是原生公式。
 
+#[cfg(feature = "office")]
 mod docx;
 mod html;
 mod omml;
+#[cfg(feature = "pdf-io")]
 mod pdf;
+#[cfg(feature = "pdf-io")]
 mod tdoc;
 
 use std::ops::Range;
@@ -15,6 +18,8 @@ use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 use crate::image::ImageKind;
 use crate::tr;
 
+#[cfg(feature = "pdf-io")]
+#[cfg(feature = "pdf-io")]
 pub(crate) use tdoc::MathSite;
 
 /// 导出时要知道的环境：图片按它解析，标题与配色取自当前文档。
@@ -39,13 +44,27 @@ pub fn html(source: &str, opts: &Options) -> String {
 }
 
 /// 导出成 PDF（A4，页码在页脚居中）。失败时返回给用户看的原因。
+/// lite 构建没有 PDF 导出：桩返回给用户看的原因，调用方（菜单/命令行/MCP）不用各自门控。
+#[cfg(feature = "pdf-io")]
 pub fn pdf(source: &str, opts: &Options) -> Result<Vec<u8>, String> {
     pdf::render(source, opts)
 }
 
+#[cfg(not(feature = "pdf-io"))]
+pub fn pdf(_source: &str, _opts: &Options) -> Result<Vec<u8>, String> {
+    Err(tr!("lite 构建不含 PDF 导出").to_string())
+}
+
 /// 导出成 Word 文档（.docx）。
+#[cfg(feature = "office")]
 pub fn docx(source: &str, opts: &Options) -> Result<Vec<u8>, String> {
     docx::render(source, opts)
+}
+
+/// lite 构建没有 Word 导入导出：桩同上。
+#[cfg(not(feature = "office"))]
+pub fn docx(_source: &str, _opts: &Options) -> Result<Vec<u8>, String> {
+    Err(tr!("lite 构建不含 Word 导入导出").to_string())
 }
 
 /// 一条公式（不带 `$`）的 Word 原生写法（`m:oMath`，独立成块的包在 `m:oMathPara` 里）。
@@ -112,6 +131,7 @@ pub(crate) fn load_image(path: &Path) -> Result<Picture, String> {
 }
 
 /// 把一段 mermaid 源码渲染成 PNG（与屏幕上同一套渲染）。
+#[cfg(all(feature = "mermaid", feature = "office"))]
 pub(crate) fn mermaid_png(source: &str) -> Result<Picture, String> {
     let bitmap = crate::mermaid::render_to_bitmap(source, 1600.0, 6000.0)?;
     let size = bitmap.size(0);
@@ -123,7 +143,7 @@ pub(crate) fn mermaid_png(source: &str) -> Result<Picture, String> {
 
 fn rasterize_svg(svg: &str, max_width: f32) -> Result<Picture, String> {
     let mut options = usvg::Options::default();
-    options.fontdb = std::sync::Arc::new(crate::mermaid::system_fontdb());
+    options.fontdb = std::sync::Arc::new(crate::math::system_fontdb());
     let tree = usvg::Tree::from_str(svg, &options).map_err(|err| tr!("SVG 解析失败：{}", err))?;
     let size = tree.size();
     let (w, h) = (size.width(), size.height());

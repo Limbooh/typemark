@@ -2091,10 +2091,9 @@ fn render_block(ix: usize, blocks_slice: &[Block], block: &Block, theme: &Theme,
             Block::Code { lang, lines } => {
                 let lang_str = lang.as_deref().unwrap_or("");
                 if opts.spawn_mermaid.is_some() && mermaid::is_mermaid_lang(lang_str) {
-                    render_mermaid_block(&lines.join("\n"), theme, opts)
-                } else {
-                    render_code(ix, lang_str, lines, theme, &ctx, opts).into_any_element()
+                    return render_mermaid_block(&lines.join("\n"), theme, opts);
                 }
+                render_code(ix, lang_str, lines, theme, &ctx, opts).into_any_element()
             }
             Block::FootnoteDefinition { .. } => {
                 // 连续的脚注定义合并成一个汇总区；只有第一条渲染，后续块跳过

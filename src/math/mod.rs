@@ -14,6 +14,19 @@ use typst::visualize::{CurveItem, Geometry, Shape};
 use typst_layout::PagedDocument;
 
 use crate::tr;
+use fontdb;
+
+/// 系统字体库(只加载一次,后续复用):公式里的中文回退、mermaid 文字标签(resvg)共用同一实例。
+/// 第一次调用要扫一遍系统字体(几百毫秒),只能放在后台线程。
+pub(crate) fn system_fontdb() -> fontdb::Database {
+    static DB: std::sync::OnceLock<fontdb::Database> = std::sync::OnceLock::new();
+    DB.get_or_init(|| {
+        let mut db = fontdb::Database::new();
+        db.load_system_fonts();
+        db
+    })
+    .clone()
+}
 
 pub use linear::linear;
 pub use world::MATH_FONT;

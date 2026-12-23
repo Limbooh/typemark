@@ -17,7 +17,7 @@
 被测二进制要用探针构建:`cargo build --release --features bench-profiler`
 (TYPEMARK_BIN 可覆盖;默认构建没有探针,TYPEMARK_DEBUG_LATENCY 不生效,脚本等落盘超时)。
 """
-import json, os, statistics, subprocess, sys, time
+import json, os, shutil, statistics, subprocess, sys, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -27,8 +27,46 @@ DOC = sys.argv[1] if len(sys.argv) > 1 else os.path.join(HERE, "large", "large.m
 KEYS = int(sys.argv[2]) if len(sys.argv) > 2 else 60
 RUNS = int(sys.argv[3]) if len(sys.argv) > 3 else 3
 TMP = os.path.join("/tmp", "typemark-latency-bench")
+CUA = shutil.which("cua-driver") or os.path.expanduser("~/.local/bin/cua-driver")
+CUA_SOCKET = os.path.expanduser("~/.cache/cua-driver/cua-driver.sock")
 # 启动(5MB 文档可到几十秒)+ 3 秒等待 + 键数×0.12 + 1.5,再放宽到 180 秒
 DUMP_TIMEOUT = 180
+
+
+def cua_ok():
+    """cua-driver daemon 没在跑就按标准方式拉起(Wayland 开关必须有,否则看不到原生窗口)。"""
+    if os.path.exists(CUA_SOCKET):
+        return True
+    subprocess.run(["systemd-run", "--user", "--unit=cua-driver-daemon", "--collect",
+                    "-E", "CUA_DRIVER_RS_ENABLE_WAYLAND=1", CUA, "serve"], capture_output=True)
+    deadline = time.time() + 8
+    while time.time() < deadline and not os.path.exists(CUA_SOCKET):
+        time.sleep(0.3)
+    return os.path.exists(CUA_SOCKET)
+
+
+def place_window(pid):
+    """窗口搬回屏内并置顶。两个坑都踩过:
+    (1) 应用记忆的窗口位置可能在已断开的显示器上——整窗悬在屏幕外时合成器不发帧
+        回调,gpui 不上屏,击键→上屏直方图拿不到样本(轮次作废重跑也救不回来);
+    (2) 遮挡同理。摆位固定对基准也是好事:每次测的可见内容一致。摆不动就报错退出,
+        静默继续只会测出一份全是 0 样本的假数据。"""
+    if not cua_ok():
+        raise SystemExit("cua-driver daemon 起不来,无法把窗口摆回屏内")
+    win = json.loads(subprocess.run([CUA, "call", "get_window_state",
+                                     json.dumps({"pid": pid, "include_accessibility_tree": False})],
+                                    capture_output=True, text=True, timeout=60).stdout)
+    wid = int(win["window_id"])
+    bounds = win.get("window_bounds") or {}
+    r = subprocess.run([CUA, "call", "set_window_frame",
+                        json.dumps({"pid": pid, "window_id": wid, "x": 100, "y": 100,
+                                    "width": bounds.get("width", 1180),
+                                    "height": bounds.get("height", 808)})],
+                       capture_output=True, text=True, timeout=60)
+    if r.returncode != 0:
+        raise SystemExit("set_window_frame 失败: %s" % (r.stderr or r.stdout).strip()[:200])
+    subprocess.run([CUA, "call", "bring_to_front", json.dumps({"pid": pid})],
+                   capture_output=True, text=True, timeout=60)
 
 
 def clear_drafts():
@@ -52,6 +90,8 @@ def once(run):
         p = subprocess.Popen([b.TYPEMARK, DOC], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                              start_new_session=True, env=env)
         try:
+            time.sleep(2.0)  # 探针在启动 3 秒后才开始打字;先把窗口摆回屏内再让它跑
+            place_window(p.pid)
             wait_for(dump, DUMP_TIMEOUT)
             stats = read_stats(dump)
             base = read_stats(dump + ".base")

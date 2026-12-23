@@ -243,7 +243,7 @@ impl<'a> Builder<'a> {
                             code.push_str(&text);
                         }
                     });
-                    if crate::mermaid::is_mermaid_lang(&lang) {
+                    if crate::markdown::is_mermaid_lang(&lang) {
                         if let Ok(picture) = mermaid_png(&code) {
                             self.figure(&picture);
                             return;

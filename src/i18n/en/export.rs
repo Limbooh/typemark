@@ -21,4 +21,6 @@ pub(super) const TEXTS: &[(&str, &str)] = &[
     // tdoc.rs：`#{}` 是 Typst 的字符串表达式，译文里要保留
     ("图片：#{}", "Image: #{}"),
     ("找不到图片：#{}", "Image not found: #{}"),
+    ("lite 构建不含 PDF 导出", "The lite build has no PDF export"),
+    ("lite 构建不含 Word 导入导出", "The lite build has no Word import/export"),
 ];

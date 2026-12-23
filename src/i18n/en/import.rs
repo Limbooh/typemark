@@ -38,4 +38,6 @@ pub(super) const TEXTS: &[(&str, &str)] = &[
     // pdf.rs
     ("PDF 读取失败：{}", "Failed to read PDF: {}"),
     ("PDF 导入只能取到文字：版式、图片、表格都没有带过来", "PDF import extracts text only: layout, images and tables are not imported"),
+    ("lite 构建不含 Word 导入", "The lite build has no Word import"),
+    ("lite 构建不含 PDF 导入", "The lite build has no PDF import"),
 ];

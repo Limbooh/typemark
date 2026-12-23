@@ -108,10 +108,11 @@ fn initialize(params: &Value) -> Value {
         "serverInfo": { "name": "typemark", "version": version() },
         "instructions": tr!(
             "typemark 在本机做文档转换，不开窗口。Markdown 转 PDF / HTML / Word 用 convert_document；把网页存成 Markdown \
-             用 url_to_markdown；LaTeX 公式转成 Word 原生公式（OMML）或 MathML 用 latex_to_word_math；Mermaid 图渲染成 \
-             SVG 用 mermaid_to_svg；版本和支持的格式看 typemark_info。导入 PDF 只拿得到文字；网页靠脚本生成内容时转出来几乎是空的。\
+             用 url_to_markdown；LaTeX 公式转成 Word 原生公式（OMML）或 MathML 用 latex_to_word_math；{}\
+             版本和支持的格式看 typemark_info。导入 PDF 只拿得到文字；网页靠脚本生成内容时转出来几乎是空的。\
              输出文件默认写在输入文件旁边，已存在的文件要带 force 才覆盖。命令行用法：{} --help",
-            executable()
+            executable(),
+            if cfg!(feature = "mermaid") { "Mermaid 图渲染成 SVG 用 mermaid_to_svg；" } else { "" }
         ),
     })
 }
@@ -129,7 +130,7 @@ fn tools() -> Vec<Value> {
         },
         "required": ["input", "output", "format", "bytes", "warnings"]
     });
-    vec![
+    let mut tools = vec![
         json!({
             "name": "convert_document",
             "description": "Convert documents without opening a window: Markdown (.md) to PDF, HTML or Word (.docx); HTML, Word or PDF to Markdown. \
@@ -202,30 +203,6 @@ fn tools() -> Vec<Value> {
             "annotations": { "readOnlyHint": true, "openWorldHint": false }
         }),
         json!({
-            "name": "mermaid_to_svg",
-            "description": "Render a Mermaid diagram (flowchart, sequence, gantt, mindmap and 21 more kinds) into an SVG, without a browser or node. \
-                Returns the SVG text inline, or writes it to `output`.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "source": { "type": "string", "description": "Mermaid diagram source, one line per statement, e.g. flowchart TD / A[Start] --> B[End]." },
-                    "output": { "type": "string", "description": "Path of the .svg file to write. Omit: the SVG text comes back in `svg`." },
-                    "force": { "type": "boolean", "description": "Overwrite the output file if it already exists." }
-                },
-                "required": ["source"]
-            },
-            "outputSchema": {
-                "type": "object",
-                "properties": {
-                    "svg": { "type": "string", "description": "The SVG text (only when `output` was omitted)." },
-                    "output": { "type": "string", "description": "Path the SVG was written to (only when `output` was given)." },
-                    "bytes": { "type": "number", "description": "Size of the SVG text." }
-                },
-                "required": ["bytes"]
-            },
-            "annotations": { "readOnlyHint": false, "destructiveHint": true, "idempotentHint": true, "openWorldHint": false }
-        }),
-        json!({
             "name": "typemark_info",
             "description": "Version, executable path and supported conversions of the installed typemark, plus the MCP registration snippet and the skill directory.",
             "inputSchema": { "type": "object", "properties": {} },
@@ -270,12 +247,46 @@ fn tools() -> Vec<Value> {
             },
             "annotations": { "readOnlyHint": true, "openWorldHint": false }
         }),
-    ]
+    ];
+    if cfg!(feature = "mermaid") {
+        tools.push(json!({
+            "name": "mermaid_to_svg",
+            "description": "Render a Mermaid diagram (flowchart, sequence, gantt, mindmap and 21 more kinds) into an SVG, without a browser or node. \
+                Returns the SVG text inline, or writes it to `output`.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "source": { "type": "string", "description": "Mermaid diagram source, one line per statement, e.g. flowchart TD / A[Start] --> B[End]." },
+                    "output": { "type": "string", "description": "Path of the .svg file to write. Omit: the SVG text comes back in `svg`." },
+                    "force": { "type": "boolean", "description": "Overwrite the output file if it already exists." }
+                },
+                "required": ["source"]
+            },
+            "outputSchema": {
+                "type": "object",
+                "properties": {
+                    "svg": { "type": "string", "description": "The SVG text (only when `output` was omitted)." },
+                    "output": { "type": "string", "description": "Path the SVG was written to (only when `output` was given)." },
+                    "bytes": { "type": "number", "description": "Size of the SVG text." }
+                },
+                "required": ["bytes"]
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": true, "idempotentHint": true, "openWorldHint": false }
+        }));
+    }
+    tools
 }
 
 /// mermaid 源码 → SVG 文本（mermaid-rs-renderer，无浏览器依赖）。
+#[cfg(feature = "mermaid")]
 fn mermaid_svg(source: &str) -> Result<String, String> {
     mermaid_rs_renderer::render(source).map_err(|err| tr!("mermaid 渲染失败：{}", err))
+}
+
+/// lite 构建没有 mermaid 渲染器：工具不下发，兜底调用一律报 lite 不含。
+#[cfg(not(feature = "mermaid"))]
+fn mermaid_svg(_source: &str) -> Result<String, String> {
+    Err(tr!("lite 构建不含 mermaid 渲染").into())
 }
 
 /// 调一个工具：返回（结构化结果，给人读的文字）。工具执行失败是 `Err((代码, 原因))`，只有"没有这个工具"是协议错误。
@@ -356,7 +367,19 @@ fn call(params: &Value) -> Result<(Value, String), (i64, String)> {
         "typemark_info" => json!({
             "version": version(),
             "executable": executable(),
-            "conversions": ["md → pdf", "md → html", "md → docx", "html → md", "docx → md", "pdf → md", "url (html, pdf) → md", "latex → word math (omml) / mathml", "mermaid → svg"],
+            "conversions": ({
+                let mut items = vec!["md → html", "html → md", "url (html, pdf) → md", "latex → word math (omml) / mathml"];
+                if cfg!(feature = "pdf-io") {
+                    items.extend(["md → pdf", "pdf → md"]);
+                }
+                if cfg!(feature = "office") {
+                    items.extend(["md → docx", "docx → md"]);
+                }
+                if cfg!(feature = "mermaid") {
+                    items.push("mermaid → svg");
+                }
+                items
+            }),
             "mcp_config": mcp_config(),
             "skill": {
                 "name": "typemark",
@@ -444,7 +467,7 @@ mod tests {
         let names: Vec<&str> = reply["result"]["tools"].as_array().unwrap().iter().map(|tool| tool["name"].as_str().unwrap()).collect();
         assert_eq!(
             names,
-            ["convert_document", "url_to_markdown", "latex_to_word_math", "mermaid_to_svg", "typemark_info"]
+            ["convert_document", "url_to_markdown", "latex_to_word_math", "typemark_info", "mermaid_to_svg"]
         );
         // schema 里不留没有任何约束的空对象：客户端没法校验，官方检查器也会警告
         fn bare_schemas(schema: &Value) -> usize {

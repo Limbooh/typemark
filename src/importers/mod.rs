@@ -1,8 +1,11 @@
 //! 导入：把 HTML、Word、PDF 转成 Markdown，在编辑器里接着写。只取内容和结构，版式不带过来。
 
+#[cfg(feature = "office")]
 mod docx;
 mod html;
+#[cfg(feature = "office")]
 pub(crate) mod omml;
+#[cfg(feature = "pdf-io")]
 mod pdf;
 mod webpage;
 pub use webpage::refresh_target;
@@ -32,13 +35,26 @@ pub fn html(bytes: &[u8], opts: &Options) -> Result<Document, String> {
 }
 
 /// Word → Markdown。公式转回 LaTeX，图片解出来存成附件。
+/// lite 构建没有 Word/PDF 导入：桩返回给用户看的原因。
+#[cfg(feature = "office")]
 pub fn docx(bytes: &[u8], opts: &Options) -> Result<Document, String> {
     docx::import(bytes, opts)
 }
 
+#[cfg(not(feature = "office"))]
+pub fn docx(_bytes: &[u8], _opts: &Options) -> Result<Document, String> {
+    Err(tr!("lite 构建不含 Word 导入").to_string())
+}
+
 /// PDF → Markdown，只取得到文字：版式、图片、表格都带不过来。
+#[cfg(feature = "pdf-io")]
 pub fn pdf(bytes: &[u8]) -> Result<Document, String> {
     pdf::import(bytes)
+}
+
+#[cfg(not(feature = "pdf-io"))]
+pub fn pdf(_bytes: &[u8]) -> Result<Document, String> {
+    Err(tr!("lite 构建不含 PDF 导入").to_string())
 }
 
 /// 按网页自己的声明（BOM、`<meta charset>`）把字节解码成文本；没声明就按 UTF-8 读。

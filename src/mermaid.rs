@@ -22,7 +22,7 @@ pub enum MermaidState {
 
 /// 这段代码块是否交给 mermaid 渲染(语言标记 mermaid / mmd)。
 pub fn is_mermaid_lang(lang: &str) -> bool {
-    matches!(lang.trim().to_ascii_lowercase().as_str(), "mermaid" | "mmd")
+    crate::markdown::is_mermaid_lang(lang)
 }
 
 /// 内容键:视图缓存与请求去重用。
@@ -33,18 +33,6 @@ pub fn content_key(source: &str) -> u64 {
         h = h.wrapping_mul(0x100_0000_01b3);
     }
     h
-}
-
-/// 系统字体库(只加载一次,后续复用):mermaid 文字标签排版用,公式里的中文也从这里找正文字体。
-/// 第一次调用要扫一遍系统字体(几百毫秒),只能放在后台线程。
-pub(crate) fn system_fontdb() -> usvg::fontdb::Database {
-    static DB: std::sync::OnceLock<usvg::fontdb::Database> = std::sync::OnceLock::new();
-    DB.get_or_init(|| {
-        let mut db = usvg::fontdb::Database::new();
-        db.load_system_fonts();
-        db
-    })
-    .clone()
 }
 
 /// 渲染缓存文件:内容决定路径,同样的图不重复渲染。
@@ -64,9 +52,17 @@ pub fn cache_dir() -> PathBuf {
 /// 渲染一段 mermaid 源码为 gpui 位图(阻塞,放后台执行器跑)。
 /// 流程:mermaid-rs-renderer 出 SVG → usvg 解析 → resvg 光栅化(不超 max,最多 2x 清晰度)
 /// → BGRA 像素交给 gpui。文字由 resvg 的字体栈排版(CJK 走系统字体)。
+/// lite 构建没有 mermaid 渲染器:返回 Err,界面把 mermaid 块按渲染失败展示。
+#[cfg(feature = "mermaid")]
 pub fn render_to_bitmap(source: &str, max_w: f32, max_h: f32) -> Result<Arc<RenderImage>, String> {
     let svg = mermaid_rs_renderer::render(source).map_err(|e| tr!("mermaid 渲染失败:{}", e))?;
-    rasterize(&svg, max_w, max_h, Some(std::sync::Arc::new(system_fontdb())))
+    rasterize(&svg, max_w, max_h, Some(std::sync::Arc::new(crate::math::system_fontdb())))
+}
+
+/// lite 构建没有 mermaid-rs-renderer,一律返回渲染失败(界面按失败占位显示)。
+#[cfg(not(feature = "mermaid"))]
+pub fn render_to_bitmap(_source: &str, _max_w: f32, _max_h: f32) -> Result<Arc<RenderImage>, String> {
+    Err(tr!("lite 构建不含 mermaid 渲染").to_string())
 }
 
 /// 光栅化一段现成的 SVG。没有文字的图(应用图标)不走系统字体库,不必扫字体。
@@ -80,7 +76,7 @@ fn rasterize(
     svg: &str,
     max_w: f32,
     max_h: f32,
-    fontdb: Option<std::sync::Arc<usvg::fontdb::Database>>,
+    fontdb: Option<std::sync::Arc<fontdb::Database>>,
 ) -> Result<Arc<RenderImage>, String> {
     let mut opts = usvg::Options::default();
     if let Some(fontdb) = fontdb {
@@ -107,7 +103,7 @@ fn rasterize(
     Ok(Arc::new(image))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "mermaid"))]
 mod probes {
     #[test]
     fn probe_render_output() {

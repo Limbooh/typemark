@@ -13,6 +13,7 @@ use typst::World as _;
 use typst::text::Font;
 use typst_layout::PagedDocument;
 
+use fontdb;
 use super::{MathSite, Options, tdoc};
 use crate::math::{DocWorld, MATH_FONT};
 use crate::tr;
@@ -138,14 +139,14 @@ fn load_fonts(preferred: &str) -> Fonts {
             .or_else(|| SYMBOL_FAMILIES.iter().position(|name| name.eq_ignore_ascii_case(family)).map(|at| (2, at)))
     };
     let mut wanted: Vec<(usize, usize, PathBuf, u32)> = Vec::new();
-    for face in crate::mermaid::system_fontdb().faces() {
+    for face in crate::math::system_fontdb().faces() {
         let Some((group, rank)) = face.families.iter().find_map(|(family, _)| priority(family)) else {
             continue;
         };
-        if !matches!(face.weight.0, 400 | 700) || face.style == usvg::fontdb::Style::Oblique {
+        if !matches!(face.weight.0, 400 | 700) || face.style == fontdb::Style::Oblique {
             continue;
         }
-        if let usvg::fontdb::Source::File(path) = &face.source {
+        if let fontdb::Source::File(path) = &face.source {
             wanted.push((group, rank, path.clone(), face.index));
         }
     }

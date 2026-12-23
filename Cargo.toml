@@ -14,9 +14,10 @@ gpui = "0.3.0"
 gpui_platform = { version = "0.3.0", features = ["wayland", "x11"] }
 # 与 gpui 共用同一个 image 版本：自己把图片解码到显示尺寸，位图类型才能直接交给 gpui
 image = { version = "0.25.1", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
-# mermaid 图内置渲染:纯 Rust 实现(23 种图),不依赖浏览器/node
-mermaid-rs-renderer = "0.3"
-# mermaid SVG 光栅化成位图(gpui 的 svg 元素是单色模板渲染,不能显示彩色图表)
+# mermaid 图内置渲染:纯 Rust 实现(23 种图),不依赖浏览器/node。lite 构建不含 mermaid
+mermaid-rs-renderer = { version = "0.3", optional = true }
+# mermaid SVG 光栅化成位图(gpui 的 svg 元素是单色模板渲染,不能显示彩色图表)。
+# resvg/usvg 不门控:文档里的 .svg 图片、About 图标、公式字体库都走它们
 resvg = { version = "0.47", default-features = false, features = ["text", "system-fonts"] }
 usvg = { version = "0.47", default-features = false, features = ["text", "system-fonts"] }
 # 只用 malloc_trim：后台解码的瞬时大块内存用完即还给系统,进程 RSS 不停留在峰值
@@ -36,6 +37,8 @@ typst = "0.15.1"
 mitex = "0.2.4"
 # 读字体里的字形轮廓(算公式的实际高度),与 typst 用同一个版本
 ttf-parser = "0.25.1"
+# 系统字体库(公式的中文回退、mermaid 文字标签共用同一实例;版本与 usvg 内部的 fontdb 一致)
+fontdb = { version = "0.23", default-features = false, features = ["fs"] }
 # typst::compile 产出的分页文档类型在这个 crate 里(版本随 typst)
 typst-layout = "0.15.1"
 # LaTeX → MathML:公式复制成线性文本、导出 Word / HTML 时的文字侧中间表示
@@ -44,16 +47,16 @@ latex2mathml = "0.2.3"
 roxmltree = "0.21"
 
 # ---- 导入导出（HTML / PDF / Word）----
-# PDF 导出：把 Markdown 转成 Typst 文档后排版，公式沿用 mitex 那一套
-typst-pdf = "0.15.1"
+# PDF 导出：把 Markdown 转成 Typst 文档后排版，公式沿用 mitex 那一套。lite 构建不含
+typst-pdf = { version = "0.15.1", optional = true }
 # HTML 导入：HTML → Markdown
 htmd = "0.8"
-# PDF 导入：只提取文字
-pdf-extract = "0.12"
+# PDF 导入：只提取文字。lite 构建不含
+pdf-extract = { version = "0.12", optional = true }
 # Word 的 .docx 就是一个 ZIP：自写读写，不引入 docx-rs（省体积，也方便直接写原生公式的 XML）。
-# 这两个包依赖树里本来就有
-miniz_oxide = "0.8"
-crc32fast = "1"
+# 这两个包依赖树里本来就有。lite 构建不含 Word 导入导出，也就不需要它们
+miniz_oxide = { version = "0.8", optional = true }
+crc32fast = { version = "1", optional = true }
 # 导入 HTML 时按 <meta charset> 解码（中文网页常见 GBK）
 encoding_rs = "0.8"
 
@@ -81,7 +84,17 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globali
 # 基准探针：打开 gpui 内置的帧剖析器（击键→上屏、绘制耗时的直方图，hdrhistogram 7 与 gpui 共用），
 # benchmarks/latency_bench.py 用它读 p50/p95。只在基准构建 `cargo build --release --features bench-profiler`
 # 时生效；默认构建不编译任何探针代码，hdrhistogram 也不进依赖，二进制零增量。
+# 双构建：full = 完整功能（默认）；lite = 砍掉 Word/PDF 导入导出与 mermaid 图（保留公式、
+# HTML 导入导出、图片），面向只要轻量阅读器的用户——2026-12-23 用户拍板保留公式，
+# 放弃 25MB 目标（typst 公式引擎约 30MB 是体积大头，砍它公式就没了）。
+# 发布包装两份包，见 packaging/ 与发布流程文档。
 [features]
+default = ["full"]
+full = ["office", "pdf-io", "mermaid"]
+lite = []
+office = ["dep:miniz_oxide", "dep:crc32fast"]
+pdf-io = ["dep:typst-pdf", "dep:pdf-extract"]
+mermaid = ["dep:mermaid-rs-renderer"]
 bench-profiler = ["gpui/profiler", "dep:hdrhistogram"]
 
 # blade（gpui 的渲染后端）会把 codespan-reporting 的 termcolor 特性 workspace 级统一打开，
