@@ -2106,6 +2106,9 @@ fn render_block(ix: usize, blocks_slice: &[Block], block: &Block, theme: &Theme,
             }
             Block::Math(_) => render_math_block(ix, block, theme, &ctx, opts),
             Block::Quote(blocks) => render_quote(blocks, theme, &ctx, opts).into_any_element(),
+            Block::Callout { kind, title, body } => {
+                render_callout(kind, title, body, theme, &ctx, opts).into_any_element()
+            }
             Block::List { ordered, start, tight, items } => {
                 render_list(*ordered, *start, *tight, items, theme, &ctx, opts).into_any_element()
             }
@@ -2329,6 +2332,120 @@ fn render_quote(blocks: &[Block], theme: &Theme, ctx: &RenderCtx, opts: &RenderO
         .border_color(theme.quote_border)
         .pl(px(m.em(1.0)))
         .children(render_blocks(blocks, theme, ctx, ctx.quote_depth + 1, ctx.tight_parent, opts))
+}
+
+/// Callout 种类的默认标题（`> [!NOTE]` 没写自定义标题时显示它）。
+fn callout_default_title(kind: &str) -> String {
+    let text = match kind {
+        "abstract" => tr!("摘要"),
+        "info" => tr!("信息"),
+        "todo" => tr!("待办"),
+        "tip" => tr!("建议"),
+        "success" => tr!("成功"),
+        "question" => tr!("问题"),
+        "warning" => tr!("警告"),
+        "failure" => tr!("失败"),
+        "danger" => tr!("危险"),
+        "bug" => tr!("缺陷"),
+        "example" => tr!("示例"),
+        "quote" => tr!("引用"),
+        _ => tr!("提示"),
+    };
+    text.to_string()
+}
+
+/// Callout 种类的图标（24×24 线条 SVG，绘制时染成该种类的主色）。
+fn callout_icon(kind: &str) -> &'static [u8] {
+    match kind {
+        "abstract" => include_bytes!("icons/callout/list-clipboard.svg"),
+        "info" => include_bytes!("icons/callout/info.svg"),
+        "todo" => include_bytes!("icons/callout/square-check.svg"),
+        "tip" => include_bytes!("icons/callout/flame.svg"),
+        "success" => include_bytes!("icons/callout/circle-check.svg"),
+        "question" => include_bytes!("icons/callout/circle-help.svg"),
+        "warning" => include_bytes!("icons/callout/triangle-alert.svg"),
+        "failure" => include_bytes!("icons/callout/circle-x.svg"),
+        "danger" => include_bytes!("icons/callout/zap.svg"),
+        "bug" => include_bytes!("icons/callout/bug.svg"),
+        "example" => include_bytes!("icons/callout/list.svg"),
+        "quote" => include_bytes!("icons/callout/quote.svg"),
+        _ => include_bytes!("icons/callout/pencil.svg"),
+    }
+}
+
+/// Callout（`> [!NOTE]`）：圆角面板、左侧主色粗边、低透明度底色，标题行是图标 + 加粗标题，
+/// 正文按普通块排。标题是文档自己的行内内容（带源码区间，可选中、可被查找命中）；
+/// 没写标题时显示种类默认名。高度与高度表同一套算法（见 markdown.rs 的 est_block_height）。
+fn render_callout(
+    kind: &str,
+    title: &[Inline],
+    body: &[Block],
+    theme: &Theme,
+    ctx: &RenderCtx,
+    opts: &RenderOptions,
+) -> gpui::Div {
+    let m = opts.metrics;
+    let colors = theme.callout(kind);
+    let font = font(theme.body_font.clone());
+    let title_el: AnyElement = if title.is_empty() {
+        text_el(callout_default_title(kind), font, colors.fg, theme)
+    } else {
+        selectable_block(
+            ("md-callout-title", ctx.top_ix),
+            ctx.top_ix,
+            None,
+            ctx.top_ix,
+            title,
+            theme,
+            colors.fg,
+            m.callout_title_font(),
+            m.callout_title_line() / m.callout_title_font(),
+            opts,
+        )
+    };
+    let title_row = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(m.em(0.5)))
+        .px(px(m.callout_pad_x()))
+        .pt(px(m.callout_title_pad_y()))
+        .pb(px(if body.is_empty() { m.callout_title_pad_y() } else { 0.0 }))
+        .text_size(px(m.callout_title_font()))
+        .line_height(px(m.callout_title_line()))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(colors.fg)
+        .child(
+            gpui::svg()
+                .data(callout_icon(kind))
+                .size(px(m.em(1.125)))
+                .flex_none()
+                .text_color(colors.fg),
+        )
+        .child(div().min_w_0().child(title_el));
+    let panel = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .rounded(px(6.))
+        .overflow_hidden()
+        .bg(colors.bg)
+        .border_1()
+        .border_color(colors.border)
+        .border_l(px(3.))
+        .child(title_row);
+    let panel = if body.is_empty() {
+        panel
+    } else {
+        panel.child(
+            div()
+                .px(px(m.callout_pad_x()))
+                .pb(px(m.callout_body_pad_bottom()))
+                .pt(px(m.callout_body_pad_top()))
+                .children(render_blocks(body, theme, ctx, ctx.quote_depth, false, opts)),
+        )
+    };
+    with_spacing(panel, ctx, block_margins(ctx, &m, m.gap()))
 }
 
 fn render_rule(theme: &Theme, ctx: &RenderCtx, opts: &RenderOptions) -> gpui::Div {
@@ -3075,6 +3192,7 @@ pub fn live_spec(block: &Block, theme: &Theme, m: &Metrics) -> LiveSpec {
             ..text
         },
         Block::Quote(_) => LiveSpec { inset: m.quote_pad(), color: theme.quote_fg, ..text },
+        Block::Callout { .. } => LiveSpec { inset: m.callout_pad(), ..text },
         Block::List { .. } => LiveSpec { inset: m.list_indent(), ..text },
         Block::Code { .. } | Block::RawHtml(_) => mono_box,
         Block::Table { .. } => LiveSpec { font_size: m.table_font(), line_h: 1.5, ..text },

@@ -92,6 +92,11 @@ pub enum Block {
     Paragraph(Vec<Inline>),
     Code { lang: Option<String>, lines: Vec<String> },
     Quote(Vec<Block>),
+    /// Callout（`> [!NOTE]`）：Obsidian / GitHub 式提示块，从首段首行带标记的引用块改写而来。
+    /// `kind` 是归一化的小写种类名（配色与图标按它取）；`title` 是同一行标题的行内内容，
+    /// 没写标题时渲染层给种类默认名；`body` 是其余内容。`-`/`+` 折叠标记只识别不折叠
+    /// （GitHub 式常开），不认识的种类保持普通引用。
+    Callout { kind: &'static str, title: Vec<Inline>, body: Vec<Block> },
     /// `tight`: 项之间没有空行(紧凑列表)。项间距按它区分。
     List { ordered: bool, start: u64, tight: bool, items: Vec<Vec<Block>> },
     /// `cells` 装箱：四个 Vec 平铺会把 `Block` 撑到 96 字节，文档里每个块都跟着变大。
@@ -314,6 +319,8 @@ pub fn parse_document(source: &str) -> Document {
     math_brackets_in_place(&mut document, source);
     currency_guard_in_place(&mut document, source);
     split_display_math(&mut document, &mut ranges);
+    // 最后认 callout:先跑完上面的改写,标记行与正文里的公式、`<br>` 都已是最终形态
+    rewrite_callouts_in_place(&mut document, source);
     debug_assert_eq!(document.len(), ranges.len(), "块数与区间数在改写后必须一致");
     // 逐块 push 时容量翻倍增长，尾部多余的部分裁掉
     let (mut document, mut ranges) = (document, ranges);
@@ -467,7 +474,165 @@ fn split_display_math_in_place(blocks: &mut Vec<Block>) {
     }
 }
 
-/// 行内 HTML `<br>`、`<br/>`、`<br />`、`</br>`（大小写不限）改成硬换行，`<b>`/`<i>`/`<sub>` 等
+// ──────────────────── Callout（> [!NOTE]）────────────────────
+
+/// Callout 种类对照：写进标记的识别名 → 归一化的小写种类名。
+/// Obsidian 的 12 种与常见别名都认；GitHub 只有前五种，其余按不认识处理。
+pub fn callout_kind(raw: &str) -> Option<&'static str> {
+    let name = match raw.trim().to_ascii_lowercase().as_str() {
+        "note" => "note",
+        "abstract" | "summary" | "tldr" => "abstract",
+        "info" => "info",
+        "todo" => "todo",
+        "tip" | "hint" | "important" => "tip",
+        "success" | "check" | "done" => "success",
+        "question" | "help" | "faq" => "question",
+        "warning" | "caution" | "attention" => "warning",
+        "failure" | "fail" | "missing" => "failure",
+        "danger" | "error" => "danger",
+        "bug" => "bug",
+        "example" => "example",
+        "quote" | "cite" => "quote",
+        _ => return None,
+    };
+    Some(name)
+}
+
+/// Callout 标题行首的标记：`[!种类]`、`[!种类]-`、`[!种类]+`，后面是同一行的标题。
+/// 返回（归一化种类，标题文本在 `line` 里的起点，`-` 折叠标记）。
+/// 折叠标记紧跟 `]`；`]` 之后必须到行尾或跟着空白，`[!foo]bar` 不算标记。
+fn callout_marker(line: &str) -> Option<(&'static str, usize, bool)> {
+    let rest = line.strip_prefix("[!")?;
+    let end = rest.find(']')?;
+    let kind = callout_kind(&rest[..end])?;
+    let tail_whitespace = |tail: &str| tail.is_empty() || tail.starts_with([' ', '\t']);
+    let after = &rest[end + 1..];
+    let (after, folded) = match after.strip_prefix('-') {
+        Some(tail) if tail_whitespace(tail) => (tail, true),
+        _ => match after.strip_prefix('+') {
+            Some(tail) if tail_whitespace(tail) => (tail, false),
+            _ => (after, false),
+        },
+    };
+    if !tail_whitespace(after) {
+        return None;
+    }
+    // 2 是 "[!" 前缀;`after` 是 rest 的后缀,`rest.len() - after.len()` 是到它为止
+    // 消费掉的字节(含折叠标记);标题从其后的空白之后取
+    let consumed = rest.len() - after.len();
+    let title_at = 2 + consumed + (after.len() - after.trim_start().len());
+    Some((kind, title_at, folded))
+}
+
+/// 把行内内容在首个换行处拆成两段（标题 / 正文开头）。pulldown 把软换行折成空格并进
+/// 相邻文本节点,合并后的显示文字里没有换行符:从节点的源码区间里找 `'\n'`,再按
+/// "反斜杠转义源码占两字节、显示一字符"对齐回显示位置。区间跟着拆开,Live Preview 的源码定位不错位。
+fn split_first_line(inlines: Vec<Inline>, source: &str) -> (Vec<Inline>, Vec<Inline>) {
+    for (ix, inline) in inlines.iter().enumerate() {
+        let Inline::Text(text) = inline else { continue };
+        let Some((display_at, src_at)) = text_line_break(text, source) else { continue };
+        let mut title: Vec<Inline> = inlines[..ix].to_vec();
+        let mut rest: Vec<Inline> = Vec::new();
+        let head_full = &text.s[..display_at];
+        let head = head_full.trim_end();
+        if !head.is_empty() {
+            let lead = head_full.len() - head_full.trim_start().len();
+            let trail = head_full.len() - head.len();
+            let src = text.src.clone().map(|r| r.start + lead..r.start + display_at - trail);
+            title.push(Inline::Text(Text::new(head.to_string(), src)));
+        }
+        let after = &text.s[display_at + 1..];
+        let tail = after.trim_start();
+        if !tail.is_empty() {
+            let skip = after.len() - tail.len();
+            let src = text.src.clone().map(|r| r.start + src_at + 1 + skip..r.end);
+            rest.push(Inline::Text(Text::new(tail.to_string(), src)));
+        }
+        rest.extend(inlines[ix + 1..].iter().cloned());
+        return (title, rest);
+    }
+    (inlines, Vec::new())
+}
+
+/// 一个文本节点里第一个换行的位置:(显示字节偏移, 相对源码区间的字节偏移)。
+/// 显示文字里直接有换行的(硬换行并进来的 `'\n'`)按源码区间核对;软换行折成的空格
+/// 只能从源码里找。没有源码区间的手工节点按显示内容算。
+fn text_line_break(text: &Text, source: &str) -> Option<(usize, usize)> {
+    let Some(range) = text.src.clone() else {
+        return text.s.find('\n').map(|at| (at, at));
+    };
+    let bytes = source.get(range.start..range.end)?.as_bytes();
+    let (mut display, mut at) = (0usize, 0usize);
+    while at < bytes.len() {
+        if bytes[at] == b'\n' {
+            return Some((display, at));
+        }
+        // `\*` 这类转义:源码两字节,显示一字符
+        let step = if bytes[at] == b'\\' && bytes.get(at + 1).is_some_and(|b| (*b as char).is_ascii_punctuation()) { 2 } else { 1 };
+        at += step;
+        display += step;
+    }
+    None
+}
+
+/// 把 `> [!NOTE]` 这类引用块改写成 Callout 块：首段的首个文本节点以标记开头才改，
+/// 标记后的内容是标题，这段剩下的行与其后的块都归正文。嵌套与列表 / 脚注里同样识别；
+/// 区间不变（Callout 占的还是整个引用块的区间）。
+fn rewrite_callouts_in_place(blocks: &mut Vec<Block>, source: &str) {
+    for block in blocks {
+        match block {
+            Block::Quote(inner) => {
+                rewrite_callouts_in_place(inner, source);
+                if let Some(callout) = callout_from_quote(inner, source) {
+                    *block = callout;
+                }
+            }
+            Block::List { items, .. } => items.iter_mut().for_each(|item| rewrite_callouts_in_place(item, source)),
+            Block::FootnoteDefinition { blocks: inner, .. } => rewrite_callouts_in_place(inner, source),
+            _ => {}
+        }
+    }
+}
+
+fn callout_from_quote(inner: &mut Vec<Block>, source: &str) -> Option<Block> {
+    // 先确认首段首行真的是标记,确定要改写才动手;拿空之后发现改不了,引用块就毁了
+    let Some(Block::Paragraph(inlines)) = inner.first_mut() else { return None };
+    let Some(Inline::Text(text)) = inlines.first() else { return None };
+    callout_marker(&text.s)?;
+    // 先按首个换行把首行拆出来(软换行折成的空格并进了合并节点,从节点的源码区间里找)
+    let first = std::mem::take(inlines);
+    let (head_line, next_line) = split_first_line(first, source);
+    // 首行首个文本节点是标记;标记之后到行尾是标题,首行其余行内(加粗等)也归标题
+    let Some(Inline::Text(marker_node)) = head_line.first() else { return None };
+    let (kind, title_at, _) = callout_marker(&marker_node.s)?;
+    let raw_title = &marker_node.s[title_at.min(marker_node.s.len())..];
+    let trimmed = raw_title.trim();
+    let mut title = Vec::new();
+    if !trimmed.is_empty() {
+        let lead = raw_title.len() - raw_title.trim_start().len();
+        let trail = raw_title.len() - trimmed.len() - lead;
+        let src = marker_node.src.clone().map(|r| r.start + title_at + lead..r.end - trail);
+        title.push(Inline::Text(Text::new(trimmed.to_string(), src)));
+    }
+    title.extend(head_line.into_iter().skip(1));
+    let rest = inner.split_off(1);
+    let mut body = Vec::with_capacity(rest.len() + 1);
+    if next_line.iter().any(|inline| !is_blank_inline(inline)) {
+        body.push(Block::Paragraph(next_line));
+    }
+    body.extend(rest);
+    Some(Block::Callout { kind, title, body })
+}
+
+/// 全是空白的行内（软换行的空格之类）：决定正文的第一段是否要建。
+fn is_blank_inline(inline: &Inline) -> bool {
+    match inline {
+        Inline::Text(t) => t.s.trim().is_empty(),
+        _ => false,
+    }
+}
+
+
 /// 与导出同一套口径（`export::inline_tag`）。Typora 同样在单元格里把 `<br>` 排成换行；
 /// pulldown-cmark 只在行尾反斜杠处给硬换行，不认这些标签。
 fn hard_breaks_in_place(blocks: &mut [Block]) {
@@ -1511,6 +1676,26 @@ fn est_block_height(block: &Block, m: &Metrics, width: f32, ctx: EstCtx, sizer: 
             let (mt, mb) = est_margins(ctx, m, m.gap());
             mt + est_blocks_height(inner, m, width - m.quote_pad(), true, sizer) + mb
         }
+        Block::Callout { title, body, .. } => {
+            let (mt, mb) = est_margins(ctx, m, m.gap());
+            // 面板:上下边框各 1px,标题行 + 正文;正文宽度和渲染层一样减去左右内边距与边框
+            let title_w = width - m.callout_pad() - 2.0 * m.callout_pad_x();
+            let title_lines = if title.is_empty() {
+                1.0
+            } else {
+                count(title, m.callout_title_font(), title_w).max(1.0)
+            };
+            let title_h = title_lines * m.callout_title_line()
+                + m.callout_title_pad_y()
+                + if body.is_empty() { m.callout_title_pad_y() } else { m.callout_body_pad_top() };
+            let body_h =
+                est_blocks_height(body, m, width - m.callout_pad() - 2.0 * m.callout_pad_x(), true, sizer);
+            mt + 2.0 * BORDER
+                + title_h
+                + body_h
+                + if body.is_empty() { 0.0 } else { m.callout_body_pad_bottom() }
+                + mb
+        }
         Block::List { ordered, start, tight, items } => {
             let digits = crate::markdown::marker_digits(*ordered, *start, items.len());
             let space_above = if *tight { m.list_item_gap() } else { m.gap() };
@@ -1863,6 +2048,20 @@ pub fn document_to_plain_text(blocks: &[Block]) -> String {
                 }
                 out.push('\n');
             }
+            Block::Callout { title, body, .. } => {
+                let title_text = flatten_inlines(title);
+                if !title_text.is_empty() {
+                    out.push_str("> ");
+                    out.push_str(&title_text);
+                    out.push('\n');
+                }
+                for line in document_to_plain_text(body).lines() {
+                    out.push_str("> ");
+                    out.push_str(line);
+                    out.push('\n');
+                }
+                out.push('\n');
+            }
             Block::List { items, .. } => {
                 for item in items {
                     let text = document_to_plain_text(item);
@@ -1996,6 +2195,85 @@ mod tests {
         };
         assert_eq!(inner.len(), 2, "外层引用 = 段落 + 嵌套引用");
         assert!(matches!(inner[1], Block::Quote(_)), "引用内层还是引用");
+    }
+
+    #[test]
+    fn callout_marker_forms_are_recognised() {
+        assert_eq!(callout_marker("[!NOTE]"), Some(("note", 7, false)));
+        assert_eq!(callout_marker("[!note] 标题"), Some(("note", 8, false)));
+        assert_eq!(callout_marker("[!WARNING]-"), Some(("warning", 11, true)));
+        assert_eq!(callout_marker("[!tip]+ 提示"), Some(("tip", 8, false)));
+        // 别名归到同一种
+        assert_eq!(callout_marker("[!caution]"), Some(("warning", 10, false)));
+        assert_eq!(callout_marker("[!FAQ]"), Some(("question", 6, false)));
+        // 不认识的种类、后头不跟空白的、没有 ] 的都不是标记
+        assert_eq!(callout_marker("[!自定义] 文字"), None);
+        assert_eq!(callout_marker("[!note]标题"), None);
+        assert_eq!(callout_marker("[note] 文字"), None);
+        assert_eq!(callout_marker("普通文字"), None);
+    }
+
+    #[test]
+    fn blockquote_with_marker_becomes_a_callout() {
+        let src = "> [!NOTE] 看这里\n> 正文一行\n> 又一行\n";
+        let blocks = parse(src);
+        let [Block::Callout { kind, title, body }, ..] = &blocks[..] else {
+            panic!("expected callout, got {blocks:?}");
+        };
+        assert_eq!(*kind, "note");
+        assert_eq!(flatten_inlines(title), "看这里");
+        assert_eq!(body.len(), 1, "标题后的行都是正文,连成一段");
+        let Block::Paragraph(inlines) = &body[0] else { panic!("expected paragraph") };
+        assert_eq!(flatten_inlines(inlines), "正文一行 又一行");
+        // 区间不变:Callout 占的还是整个引用块
+        let doc = parse_document(src);
+        assert_eq!(doc.ranges, vec![0..src.len()]);
+    }
+
+    #[test]
+    fn callout_without_title_and_fold_marker() {
+        let blocks = parse("> [!WARNING]-\n> 内容\n");
+        let [Block::Callout { kind, title, body }, ..] = &blocks[..] else {
+            panic!("expected callout, got {blocks:?}");
+        };
+        assert_eq!(*kind, "warning");
+        assert!(title.is_empty(), "没有自定义标题,渲染层给默认名：{title:?}");
+        assert_eq!(body.len(), 1);
+    }
+
+    #[test]
+    fn callout_title_ends_before_soft_break() {
+        // 标题行下面紧跟着的正文(软换行连着)不算标题
+        let src = "> [!TIP] 标题\n> 正文第一行\n>\n> 正文第二段\n";
+        let blocks = parse(src);
+        let [Block::Callout { title, body, .. }, ..] = &blocks[..] else {
+            panic!("expected callout, got {blocks:?}");
+        };
+        assert_eq!(flatten_inlines(title), "标题");
+        assert_eq!(body.len(), 2, "软换行连着的行归正文,空行分段");
+        let Block::Paragraph(inlines) = &body[0] else { panic!("expected paragraph, got {:?}", body[0]) };
+        assert_eq!(flatten_inlines(inlines), "正文第一行");
+    }
+
+    #[test]
+    fn callout_inside_list_and_nested_quotes() {
+        let blocks = parse("- 项\n\n  > [!TIP] 列表里的\n");
+        let Block::List { items, .. } = &blocks[0] else { panic!("expected list") };
+        let Block::Callout { kind, .. } = &items[0][1] else { panic!("expected callout in list item") };
+        assert_eq!(*kind, "tip");
+
+        let nested = parse("> [!NOTE] 外层\n> > [!WARNING] 内层\n");
+        let [Block::Callout { body, .. }, ..] = &nested[..] else { panic!("expected callout") };
+        assert!(matches!(body[0], Block::Callout { kind: "warning", .. }), "嵌套引用同样改写");
+    }
+
+    #[test]
+    fn quotes_without_a_marker_stay_quotes() {
+        let blocks = parse("> [!自定义] 不认识的种类\n> 内容\n\n> 普通引用\n\n> [!note]\n");
+        assert_eq!(blocks.len(), 3);
+        assert!(matches!(blocks[0], Block::Quote(_)), "不认识的种类保持普通引用");
+        assert!(matches!(blocks[1], Block::Quote(_)));
+        assert!(matches!(blocks[2], Block::Callout { kind: "note", .. }), "无标题的标记照样是 callout");
     }
 
     #[test]
@@ -2565,6 +2843,35 @@ let blocks = parse(&source);
         assert!((loose_h - tight_h - (m.gap() - m.list_item_gap())).abs() < 1e-3, "{tight_h} {loose_h}");
     }
 
+    #[test]
+    fn callout_height_is_the_panel_plus_title_plus_body() {
+        let m = Metrics::new(1.0);
+        let blocks = parse("> [!NOTE] 标题\n> 正文\n");
+        let [Block::Callout { title, body, .. }, ..] = &blocks[..] else { panic!("expected callout") };
+        let table = HeightTable::estimate(&blocks, &m, 800.0);
+        // 顶层首块:上边距 0,下边距 gap。面板 = 上下边框 2px + 标题行(1 行 × 1.5em + 上留白 0.5em)
+        //   + 正文上留白 0.75em + 正文(1 行) + 正文下留白 0.75em + gap(下)
+        let title_w = 800.0 - m.callout_pad() - 2.0 * m.callout_pad_x();
+        let body_w = title_w;
+        let sizer = Sizer::estimated();
+        let title_h = (sizer.lines)(title, m.callout_title_font(), title_w).max(1.0) * m.callout_title_line();
+        let Block::Paragraph(body_inlines) = &body[0] else { panic!("expected paragraph") };
+        let body_h = (sizer.lines)(body_inlines, m.em(1.0), body_w).max(1.0) * m.line();
+        let want = 2.0 * BORDER
+            + title_h
+            + m.callout_title_pad_y()
+            + m.callout_body_pad_top()
+            + body_h
+            + m.callout_body_pad_bottom()
+            + m.gap();
+        assert!((table.total - want).abs() < 1e-3, "{} vs {want}", table.total);
+        // 空正文:标题行上下各 0.5em,没有正文和它的留白
+        let bare = parse("> [!NOTE]\n");
+        let bare_h = HeightTable::estimate(&bare, &m, 800.0).total;
+        let want_bare = 2.0 * BORDER + m.callout_title_line() + m.callout_title_pad_y() * 2.0 + m.gap();
+        assert!((bare_h - want_bare).abs() < 1e-3, "{bare_h} vs {want_bare}");
+    }
+
     fn flatten_blocks(blocks: &[Block]) -> String {
         let mut out = String::new();
         fn walk(blocks: &[Block], out: &mut String) {
@@ -2575,6 +2882,10 @@ let blocks = parse(&source);
                     }
                     Block::Code { lines, .. } => out.push_str(&lines.join("\n")),
                     Block::Quote(inner) => walk(inner, out),
+                    Block::Callout { title, body, .. } => {
+                        out.push_str(&flatten_inlines(title));
+                        walk(body, out)
+                    }
                     Block::FootnoteDefinition { blocks: inner, .. } => walk(inner, out),
                     Block::Math(text) => out.push_str(&text.s),
                     Block::List { items, .. } => items.iter().for_each(|i| walk(i, out)),

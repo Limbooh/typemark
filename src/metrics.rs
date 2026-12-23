@@ -138,6 +138,41 @@ impl Metrics {
         4.0 + self.em(1.0)
     }
 
+    /// Callout 面板左右边框（3 + 1 px）加内边距占用的横向宽度。
+    pub fn callout_pad(&self) -> f32 {
+        4.0 + 2.0 * self.callout_pad_x()
+    }
+
+    /// Callout 标题行 / 正文两侧的内边距。
+    pub fn callout_pad_x(&self) -> f32 {
+        self.em(0.875)
+    }
+
+    /// Callout 标题行高。
+    pub fn callout_title_line(&self) -> f32 {
+        self.em(1.5)
+    }
+
+    /// Callout 标题字号（比正文大半档，加粗）。
+    pub fn callout_title_font(&self) -> f32 {
+        self.em(1.0)
+    }
+
+    /// Callout 标题行上下的留白。
+    pub fn callout_title_pad_y(&self) -> f32 {
+        self.em(0.5)
+    }
+
+    /// 标题与正文之间的留白（有正文时标题下缘收窄，间距从这里补）。
+    pub fn callout_body_pad_top(&self) -> f32 {
+        self.em(0.75)
+    }
+
+    /// Callout 正文下的留白。
+    pub fn callout_body_pad_bottom(&self) -> f32 {
+        self.em(0.75)
+    }
+
     pub fn heading_size(&self, level: u8) -> f32 {
         self.em(heading_spec(level).size)
     }

@@ -78,6 +78,7 @@ pub fn collect_urls(blocks: &[Block], out: &mut Vec<String>) {
         match block {
             Block::Heading { inlines, .. } | Block::Paragraph(inlines) => walk_inlines(inlines, out),
             Block::Quote(blocks) => collect_urls(blocks, out),
+            Block::Callout { body, .. } => collect_urls(body, out),
             Block::List { items, .. } => {
                 for item in items {
                     collect_urls(item, out);

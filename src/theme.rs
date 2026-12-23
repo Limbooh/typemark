@@ -80,6 +80,57 @@ pub struct Theme {
 const LIGHT_CODE: [u32; 4] = [0xCF222E, 0x0A3069, 0x6E7781, 0x0550AE];
 const DARK_CODE: [u32; 4] = [0xFF7B72, 0xA5D6FF, 0x8B949E, 0x79C0FF];
 
+/// Callout 各种类的主色（RGB 十六进制）：面板底色、边框、图标与标题都从它调出。
+/// 色相对照 Obsidian 的 callout 配色，深浅按两套主题的可读性各自取值。
+const CALLOUT_LIGHT: &[(&str, u32)] = &[
+    ("note", 0x0969DA),
+    ("abstract", 0x0E8A83),
+    ("info", 0x0969DA),
+    ("todo", 0x0969DA),
+    ("tip", 0x00A186),
+    ("success", 0x1A7F37),
+    ("question", 0x9A6700),
+    ("warning", 0xBC4C00),
+    ("failure", 0xCF222E),
+    ("danger", 0xD1242F),
+    ("bug", 0xCF222E),
+    ("example", 0x8250DF),
+    ("quote", 0x57606A),
+];
+
+const CALLOUT_DARK: &[(&str, u32)] = &[
+    ("note", 0x4493F8),
+    ("abstract", 0x2FB8B0),
+    ("info", 0x4493F8),
+    ("todo", 0x4493F8),
+    ("tip", 0x31C4A8),
+    ("success", 0x3FB950),
+    ("question", 0xD29922),
+    ("warning", 0xDB6D28),
+    ("failure", 0xF85149),
+    ("danger", 0xF85149),
+    ("bug", 0xF85149),
+    ("example", 0xA371F7),
+    ("quote", 0x8B949E),
+];
+
+/// Callout 的配色：都从该种类的主色调出来（底色与边框是主色的低透明度版）。
+#[derive(Clone, Copy)]
+pub struct CalloutColors {
+    /// 图标与标题的主色。
+    pub fg: Hsla,
+    /// 面板底色。
+    pub bg: Hsla,
+    /// 面板边框。
+    pub border: Hsla,
+}
+
+/// Callout 种类在界面上的默认标题与图标（渲染层用）；种类名与 `markdown::callout_kind` 对得上。
+pub fn callout_accent(name: ThemeName, kind: &str) -> Hsla {
+    let table = if name == ThemeName::Light { CALLOUT_LIGHT } else { CALLOUT_DARK };
+    rgb(table.iter().find(|(id, _)| *id == kind).or_else(|| table.first()).copied().unwrap_or(("note", 0x0969DA)).1)
+}
+
 /// 代码高亮的配色（关键字、字符串、注释、数字），RGB 十六进制。导出 HTML / PDF 时照它写颜色。
 pub fn code_colors(name: ThemeName) -> [u32; 4] {
     match name {
@@ -93,6 +144,14 @@ fn rgb(value: u32) -> Hsla {
 }
 
 impl Theme {
+    /// Callout 的整套配色：按种类查主色，底色与边框按深浅主题取不同透明度。
+    pub fn callout(&self, kind: &str) -> CalloutColors {
+        let fg = callout_accent(self.name, kind);
+        let (bg_alpha, border_alpha) =
+            if self.name == ThemeName::Light { (0.07, 0.40) } else { (0.12, 0.45) };
+        CalloutColors { fg, bg: fg.alpha(bg_alpha), border: fg.alpha(border_alpha) }
+    }
+
     pub fn new(
         name: ThemeName,
         body_font: SharedString,
