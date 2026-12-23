@@ -329,6 +329,292 @@ pub fn parse_document(source: &str) -> Document {
     Document { blocks: document, ranges, meta_end }
 }
 
+/// 文档里有没有全篇作用域的定义（脚注定义、引用式链接定义）。有就整篇解析：切片解析
+/// 拿不到全篇定义，别块里的 `[^1]` / `[foo][bar]` 会解不出来。粗扫即可——误报只是退回
+/// 全量解析（回到现状），漏报才会渲染错。先查 `]:` 这个快速子串，绝大多数文档扫一次
+/// 子串就返回。
+pub fn has_global_definitions(source: &str) -> bool {
+    if !source.contains("]:") {
+        return false;
+    }
+    source.lines().any(|line| {
+        let indent = line.len() - line.trim_start_matches([' ', '\t']).len();
+        if indent > 3 {
+            return false;
+        }
+        let t = &line[indent..];
+        if t.starts_with("[^") {
+            return t.contains("]:");
+        }
+        // 引用式链接定义：行首 `[label]: url`（label 里不能有内嵌 `[`——粗扫不较真）
+        if t.starts_with('[')
+            && let Some(p) = t.find("]:")
+            && !t[1..p].contains('[')
+        {
+            let rest = &t[p + 2..];
+            return rest.starts_with(' ') || rest.starts_with('\t') || rest.starts_with('(');
+        }
+        false
+    })
+}
+
+/// 有没有独立成行的围栏定界符(``` / ~~~,≤3 空格缩进,3 个以上同字符)。
+fn has_fence_line(text: &str) -> bool {
+    text.lines().any(|line| {
+        let indent = line.len() - line.trim_start_matches(' ').len();
+        if indent > 3 {
+            return false;
+        }
+        let t = &line[indent..];
+        let Some(c) = t.chars().next() else { return false };
+        (c == '`' || c == '~') && t.chars().take_while(|&ch| ch == c).count() >= 3
+    })
+}
+
+/// 一段文本的结尾是不是停在未闭合的围栏代码块里；是的话返回那个围栏（字符, 最短闭合长度）。
+/// 围栏 = ≤3 空格缩进的 ``` / ~~~ 行；闭合 = 同字符、长度不小于开头、行内没有别的字符。
+fn fence_open_at_end(text: &str) -> Option<(char, usize)> {
+    let mut open: Option<(char, usize)> = None;
+    for line in text.lines() {
+        let indent = line.len() - line.trim_start_matches(' ').len();
+        if indent > 3 {
+            continue;
+        }
+        let t = &line[indent..];
+        let Some(c) = t.chars().next() else { continue };
+        if c != '`' && c != '~' {
+            continue;
+        }
+        let n = t.chars().take_while(|&ch| ch == c).count();
+        if n < 3 {
+            continue;
+        }
+        match open {
+            None => open = Some((c, n)),
+            Some((oc, on)) if oc == c && n >= on && t[n..].trim().is_empty() => open = None,
+            _ => {}
+        }
+    }
+    open
+}
+
+/// 除文档已有的 frontmatter 对（`old_meta_end` 之前的那两个）之外，还有没有独立成行的
+/// `---`？有就可能被 pulldown 认成 metadata，切片解析对不上。
+fn extra_metadata_delimiters(source: &str, meta_end: usize) -> bool {
+    let mut seen = 0usize;
+    let mut past_front = meta_end == 0;
+    let mut at = 0usize;
+    for line in source.lines() {
+        at += line.len() + 1;
+        if line.trim_end() == "---" {
+            seen += 1;
+        }
+        if !past_front && at >= meta_end {
+            // 前 seen 个属于 frontmatter 对,从这行起重新数
+            past_front = true;
+            seen = 0;
+        }
+    }
+    if past_front && seen == 0 && meta_end > 0 {
+        // 上面从 meta_end 起重新数过了;走到这里说明 frontmatter 对之外没有 --- 行
+        return false;
+    }
+    if meta_end == 0 {
+        seen >= 2
+    } else {
+        seen >= 1
+    }
+}
+
+/// 块级增量解析：编辑后只重解析被编辑块及其相邻块的切片，拼回整篇；拿不准（frontmatter
+/// 动了、全篇作用域定义、围栏吞到窗口外、切片没对上账）就返回 `None`，调用方退回
+/// [`parse_document`] 全量。
+///
+/// `source` 是编辑后的全文；`edit_start / removed_len / inserted_len` 描述这次编辑
+/// （编辑前 `[edit_start, edit_start + removed_len)` 被替换成 `inserted_len` 个字节）；
+/// `old_blocks / old_ranges / old_meta_end` 是编辑前全文解析的结果（调用方本来就为
+/// 高度表克隆了一份，这里借用，不再多拷）。
+pub fn parse_incremental(
+    source: &str,
+    edit_start: usize,
+    removed_len: usize,
+    inserted: &str,
+    old_blocks: &[Block],
+    old_ranges: &[Range<usize>],
+    old_meta_end: usize,
+) -> Option<Document> {
+    // frontmatter 动了：meta 区结构特殊，退全量
+    if edit_start < old_meta_end {
+        return None;
+    }
+    // 全篇作用域定义在：切片解析拿不到全篇定义，退全量
+    if has_global_definitions(source) {
+        return None;
+    }
+    // 成对的 "---" 行 pulldown 会认成 YAML metadata（实测不限于文档开头，meta_end 会
+    // 指到天上去），切片解析对不上，退全量。单个 "---"（水平分隔线）没事
+    if extra_metadata_delimiters(source, old_meta_end) {
+        return None;
+    }
+    let old_count = old_ranges.len();
+    if old_count == 0 {
+        return None;
+    }
+    // 受影响窗口：起点 = 编辑点所在的块（编辑点落在块间空隙时取前一块——删空行会把
+    // 相邻两块合并，窗口必须同时盖住两边）；终点 = 被删区域终点所在块
+    let head = old_ranges.partition_point(|r| r.start <= edit_start).checked_sub(1)?;
+    let removed_end = edit_start.saturating_add(removed_len);
+    // 区间左闭右开:end == removed_end 的块其字节整个落在被删区域内,必须在窗口里
+    let mut tail_start = old_ranges.partition_point(|r| r.end <= removed_end).min(old_count);
+    if tail_start <= head {
+        tail_start = head + 1;
+    }
+    if tail_start > old_count {
+        tail_start = old_count;
+    }
+    let delta = inserted.len() as isize - removed_len as isize;
+    // 窗口两侧各多盖一块:编辑区擦着块边界时(删掉块间空行、在块首插入),相邻块会
+    // 跟着融合或拆开,只盖被编辑块本身不够。多解析一块的代价可以忽略
+    let head = head.saturating_sub(1);
+    let mut tail_start = (tail_start + 1).min(old_count);
+    let window_start = old_ranges[head].start;
+    let mut window_end =
+        (old_ranges[tail_start - 1].end as isize + delta).max(window_start as isize) as usize;
+    if window_end > source.len() {
+        return None;
+    }
+    // 编辑动了围栏定界符(``` / ~~~ 行):围栏是"吞到闭合"的有状态结构,动一个定界符会
+    // 翻转其后所有围栏的开/闭角色,窗口外的旧块全不可信,退全量。删掉的原文拿不到,
+    // 用"窗口里有没有 Code 块被删除区域擦到首尾定界符"做保守代理;打字打在围栏内容
+    // 中间不触发,代码块多的文档不受影响
+    if tail_start < old_count {
+        let removed_touches_fence = old_ranges[head..tail_start]
+            .iter()
+            .zip(&old_blocks[head..tail_start])
+            .any(|(r, b)| {
+                matches!(b, Block::Code { .. })
+                    && ((r.start >= edit_start && r.start < removed_end)
+                        || removed_end > r.end.saturating_sub(4))
+            });
+        if has_fence_line(inserted) || removed_touches_fence {
+            return None;
+        }
+    }
+    // 切片结尾停在未闭合围栏里：窗口外的内容会被吞进代码块。按同一个围栏的规格往后找
+    // 闭合行；找不到就等于吞到全文，退全量
+    if let Some((fence_char, fence_len)) = fence_open_at_end(&source[window_start..window_end]) {
+        let mut close = None;
+        let mut at = window_end;
+        for line in source[window_end..].lines() {
+            at += line.len() + 1;
+            let indent = line.len() - line.trim_start_matches(' ').len();
+            if indent > 3 {
+                continue;
+            }
+            let t = &line[indent..];
+            let n = t.chars().take_while(|&ch| ch == fence_char).count();
+            if n >= fence_len && t[n..].trim().is_empty() {
+                close = Some(at);
+                break;
+            }
+        }
+        let close = close?;
+        window_end = close;
+        if window_end > source.len() {
+            return None;
+        }
+        tail_start = old_ranges.partition_point(|r| r.start < window_end);
+    }
+    // 切片解析：窗口起点必然在旧块边界上，围栏也不会开着进窗口（旧解析在此处是块起点），
+    // 所以切片的解析结果与它在全文中的解析结果一致——除非有全篇定义（上面已守卫）
+    let slice = &source[window_start..window_end];
+    let mut piece = parse_document(slice);
+    // 对账：首块必须从切片起点开始；切片总得解析出块来；改写后块数与区间数一致
+    if piece.ranges.first().is_none_or(|r| r.start != 0) {
+                return None;
+    }
+    if piece.blocks.is_empty() {
+                return None;
+    }
+    // 拼回：前段原样 + 窗口新块 + 尾段克隆后平移；行内 src 窗口块挪到全文坐标、尾块平移 delta。
+    // 尾块克隆是每次编辑的主要代价（O(编辑点之后) 的深拷贝），但只是搬运既有数据，比全文重解析便宜
+    let mut tail = old_blocks[tail_start..].to_vec();
+    shift_block_src_ranges(&mut piece.blocks, window_start as isize);
+    shift_block_src_ranges(&mut tail, delta);
+    let mut blocks = Vec::with_capacity(head + piece.blocks.len() + tail.len());
+    blocks.extend_from_slice(&old_blocks[..head]);
+    blocks.append(&mut piece.blocks);
+    blocks.append(&mut tail);
+    let mut ranges = Vec::with_capacity(head + piece.ranges.len() + (old_count - tail_start));
+    ranges.extend_from_slice(&old_ranges[..head]);
+    for r in piece.ranges {
+        ranges.push(window_start + r.start..window_start + r.end);
+    }
+    for r in &old_ranges[tail_start..] {
+        let start = (r.start as isize + delta) as usize;
+        ranges.push(start..(r.end as isize + delta) as usize);
+    }
+    Some(Document { blocks, ranges, meta_end: old_meta_end })
+}
+
+/// 把一块内容里所有源码区间（行内节点的 `Text.src`、表格单元格区间）整体平移 `by`。
+/// 增量拼接后窗口块带的是切片本地坐标、尾块带的是旧全文坐标，都要挪到新全文坐标系里。
+fn shift_block_src_ranges(blocks: &mut [Block], by: isize) {
+    if by == 0 {
+        return;
+    }
+    let shift_text = |t: &mut Text| {
+        if let Some(r) = t.src.as_mut() {
+            r.start = (r.start as isize + by) as usize;
+            r.end = (r.end as isize + by) as usize;
+        }
+    };
+    fn shift_inlines(inlines: &mut [Inline], shift_text: &impl Fn(&mut Text)) {
+        for inline in inlines.iter_mut() {
+            match inline {
+                Inline::Text(t) | Inline::Code(t) | Inline::Math(t) => shift_text(t),
+                Inline::Strong(children) | Inline::Emphasis(children) | Inline::Strikethrough(children) => {
+                    shift_inlines(children, shift_text)
+                }
+                Inline::Link { children, .. } => shift_inlines(children, shift_text),
+                Inline::Image { alt, .. } => shift_text(alt),
+                Inline::FootnoteRef(_) => {}
+            }
+        }
+    }
+    fn shift_blocks(blocks: &mut [Block], by: isize, shift_text: &impl Fn(&mut Text)) {
+        for block in blocks.iter_mut() {
+            match block {
+                Block::Heading { inlines, .. } | Block::Paragraph(inlines) => {
+                    shift_inlines(inlines, shift_text)
+                }
+                Block::Quote(inner) => shift_blocks(inner, by, shift_text),
+                Block::Callout { title, body, .. } => {
+                    shift_inlines(title, shift_text);
+                    shift_blocks(body, by, shift_text);
+                }
+                Block::List { items, .. } => {
+                    items.iter_mut().for_each(|item| shift_blocks(item, by, shift_text))
+                }
+                Block::Table { header, rows, cells } => {
+                    header.iter_mut().for_each(|cell| shift_inlines(cell, shift_text));
+                    rows.iter_mut()
+                        .for_each(|row| row.iter_mut().for_each(|cell| shift_inlines(cell, shift_text)));
+                    let cells: &mut TableCells = cells;
+                    for r in cells.header.iter_mut().chain(cells.rows.iter_mut().flatten()) {
+                        r.start = (r.start as isize + by) as usize;
+                        r.end = (r.end as isize + by) as usize;
+                    }
+                }
+                Block::FootnoteDefinition { blocks: inner, .. } => shift_blocks(inner, by, shift_text),
+                Block::Math(t) => shift_text(t),
+                Block::Code { .. } | Block::Rule | Block::RawHtml(_) => {}
+            }
+        }
+    }
+    shift_blocks(blocks, by, &shift_text);
+}
+
 /// 把段落按其中的 `$$…$$` 拆开：pulldown-cmark 把 `$$…$$` 一律给成行内事件，夹在文字中间的
 /// 多行公式不拆开就没法按块级公式排版。返回（块, 该块在源码里的区间）；段落里没有公式时
 /// 就是原段落本身。
@@ -2178,6 +2464,120 @@ mod span_tests {
 mod tests {
     use super::*;
 
+    /// 块级增量解析审计：批量随机的插入/删除编辑，凡增量路径肯接的（返回 Some），
+    /// 结果必须与全文解析完全一致（blocks 与 ranges 都相等）。
+    #[test]
+    fn incremental_matches_full_parse() {
+        let corpus = [
+            "段落一。\n\n段落二有 `代码` 和 **加粗**。\n\n段落三。",
+            "# 标题\n\n- 列表项一\n- 列表项二\n  - 嵌套项\n\n另一段。",
+            "1. 有序列表\n2. 第二项\n\n> 引用一行\n> 再一行\n\n---\n\n结尾段。",
+            "```rust\nfn main() {\n    let x = 1;\n}\n```\n\n围栏后面的段落。",
+            "| 列一 | 列二 |\n|---|---|\n| a | b |\n| c | d |\n\n表格后的段落。",
+            "组标题\n======\n\n子标题\n------\n\nSetext 之后还有一段普通文字。",
+            "---\ntitle: 示例\n---\n\nfrontmatter 之后的正文段落。\n\n再来一段。",
+            "行内公式 $a+b$ 与 $5-$10 货币，块级公式：\n\n$$\nE = mc^2\n$$\n\n公式后的段落。",
+            "- 项一\n\n- 项二\n\n空行隔开的松列表，删掉空行要合并，补回来要拆开。",
+            "> [!NOTE]\n> 提示内容\n\n普通段落。\n\n```\n围栏里放一个空行\n\n围栏还在继续\n```\n\n尾段。",
+            "段落，末尾有两个空格的硬换行  \n下一行内容。\n\n<span>原样 HTML</span> 混在段落里。",
+            "- 外层\n  - 内层\n    1. 再嵌套\n       继续行\n\n外层之后的段落。",
+        ];
+        let inserts = [
+            "x", "中", "\n", "# ", "- ", "1. ", "```", "\n```rust\n```\n", "\n> ", "\n\n\n",
+            "|a|b|\n|-|-|\n", "$$y$$", "\\(z\\)", "$5-", "**粗**", "\n======", "  \n", "\n---\n",
+        ];
+        let removes = [0usize, 1, 2, 3, 6, 12];
+        let mut state = 0x20261223u64;
+        let mut rand = move || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((state >> 33) as usize) % (1 << 30)
+        };
+        let (mut checked, mut incremental) = (0usize, 0usize);
+        for before in corpus {
+            let old = parse_document(before);
+            // 采样编辑点:均摊 24 个,推进到字符边界
+            let step = before.len().max(1) / 24 + 1;
+            let mut start = 0;
+            let positions: Vec<usize> = std::iter::from_fn(|| {
+                if start > before.len() {
+                    return None;
+                }
+                let p = start;
+                start += step;
+                let mut p = p;
+                while p < before.len() && !before.is_char_boundary(p) {
+                    p += 1;
+                }
+                Some(p)
+            })
+            .collect();
+            for &start in &positions {
+                for &rem in &removes {
+                    if start + rem > before.len() || !before.is_char_boundary(start + rem) {
+                        continue;
+                    }
+                    let ins = inserts[rand() % inserts.len()];
+                    let after = format!(
+                        "{}{}{}",
+                        &before[..start],
+                        ins,
+                        &before[start + rem..]
+                    );
+                    let full = parse_document(&after);
+                    if let Some(inc) = parse_incremental(
+                        &after,
+                        start,
+                        rem,
+                        ins,
+                        &old.blocks,
+                        &old.ranges,
+                        old.meta_end,
+                    ) {
+                        assert_eq!(inc.blocks, full.blocks, "blocks 不一致（位置 {} 删 {} 插 {:?}）", start, rem, ins);
+                        assert_eq!(inc.ranges, full.ranges, "ranges 不一致（位置 {} 删 {} 插 {:?}）", start, rem, ins);
+                        assert_eq!(inc.meta_end, full.meta_end);
+                        incremental += 1;
+                    }
+                    checked += 1;
+                }
+            }
+        }
+        // 守卫会让脚注/引用定义、frontmatter 一类编辑退全量,但整体命中率不该太低
+        assert!(incremental * 5 > checked * 3, "增量命中率太低: {incremental}/{checked}");
+    }
+
+    #[test]
+    fn incremental_guards_fall_back() {
+        // 全篇定义在:脚注 / 引用式链接定义 → 退全量
+        assert!(has_global_definitions("正文[^1]引用。\n\n[^1]: 脚注定义"));
+        assert!(has_global_definitions("见 [文档][doc]\n\n[doc]: https://example.com"));
+        assert!(!has_global_definitions("普通 [链接](https://example.com) 不算"));
+        assert!(!has_global_definitions("纯文本没有任何定义"));
+        // frontmatter 动了 → None
+        let before = parse_document("---\ntitle: t\n---\n\n正文。");
+        assert!(parse_incremental("---\ntitle: x\n---\n\n正文。", 4, 1, "x", &before.blocks, &before.ranges, before.meta_end).is_none());
+        // 未闭合围栏吞到全文(没有闭合行) → None
+        let before = parse_document("前一段。\n\n另一段。");
+        assert!(parse_incremental("```开前一段。\n\n另一段。", 0, 0, "```开", &before.blocks, &before.ranges, before.meta_end).is_none());
+        // 插入围栏行会翻转后面所有围栏的开/闭角色(奇偶性),末尾围栏变成未闭合 → 窗口
+        // 扩到全文都找不到闭合,退全量——结果仍然正确,只是这一次击键慢
+        let before = parse_document("前一段。\n\n```\ncode\n```\n\n尾段。");
+        let after = "```开前一段。\n\n```\ncode\n```\n\n尾段。";
+        let full = parse_document(after);
+        assert!(parse_incremental(after, 0, 0, "```开", &before.blocks, &before.ranges, before.meta_end).is_none());
+        // 后面还有一对围栏也一样:动了定界符就保守退全量(结果由全量保证正确)
+        let before = parse_document("第一段\n\n```\n甲\n```\n\n```\n乙\n```\n\n尾段。");
+        let after = "第```\n一段\n\n```\n甲\n```\n\n```\n乙\n```\n\n尾段。";
+        assert!(parse_incremental(after, 3, 0, "```\n", &before.blocks, &before.ranges, before.meta_end).is_none());
+        // 围栏内容里正常打字(不碰定界符) → 走增量,结果与全量一致
+        let before = parse_document("前一段。\n\n```\ncode\n```\n\n尾段。");
+        let after = "前一段。\n\n```\nmore code\n```\n\n尾段。";
+        let full = parse_document(after);
+        let inc = parse_incremental(after, 20, 0, "more ", &before.blocks, &before.ranges, before.meta_end)
+            .expect("围栏内容里打字就该走增量");
+        assert_eq!(inc.blocks, full.blocks);
+        assert_eq!(inc.ranges, full.ranges);
+    }
 
     /// 回归:文字夹着转义数学(`\(z\)` 在一串中文中间)曾把显示串按源码偏移切开而 panic
     /// (偏移没算转义序列的 2↔1 字节差)。修复后顺带把尾段文本接回节点。
