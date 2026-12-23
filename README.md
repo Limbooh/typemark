@@ -13,11 +13,11 @@ About 74 MB of resident memory and a 0.23 s startup. Linux and Windows.*
 
 **[English](README.en.md)**
 
-### 下载 v0.1.9
+### 下载 v0.1.10
 
-**[Linux 安装程序（.run）](https://gitee.com/limbooh/typemark/releases/download/v0.1.9/typemark-v0.1.9-linux-x64-setup.run)**
-· [Linux 免安装（.tar.gz）](https://gitee.com/limbooh/typemark/releases/download/v0.1.9/typemark-v0.1.9-linux-x64.tar.gz)
-· **[Windows 安装程序（.exe）](https://gitee.com/limbooh/typemark/releases/download/v0.1.9/typemark-v0.1.9-windows-x64-setup.exe)**
+**[Linux 安装程序（.run）](https://gitee.com/limbooh/typemark/releases/download/v0.1.10/typemark-v0.1.10-linux-x64-setup.run)**
+· [Linux 免安装（.tar.gz）](https://gitee.com/limbooh/typemark/releases/download/v0.1.10/typemark-v0.1.10-linux-x64.tar.gz)
+· **[Windows 安装程序（.exe）](https://gitee.com/limbooh/typemark/releases/download/v0.1.10/typemark-v0.1.10-windows-x64-setup.exe)**
 · [全部版本](https://gitee.com/limbooh/typemark/releases)
 · **[Windows 安装程序（.exe）](https://gitee.com/limbooh/typemark/releases/download/v0.1.8/typemark-v0.1.8-windows-x64-setup.exe)**
 · [全部版本](https://gitee.com/limbooh/typemark/releases)
@@ -323,9 +323,9 @@ Typora 闭源、付费；typemark 是 MIT 协议的开源软件，免费使用�
 从 [Releases](https://gitee.com/limbooh/typemark/releases) 下载 `typemark-v<版本>-linux-x64-setup.run`：
 
 ```bash
-chmod +x typemark-v0.1.9-linux-x64-setup.run
-./typemark-v0.1.9-linux-x64-setup.run          # 装到 ~/.local，不需要 root
-sudo ./typemark-v0.1.9-linux-x64-setup.run     # 或装到 /usr/local，所有用户可用
+chmod +x typemark-v0.1.10-linux-x64-setup.run
+./typemark-v0.1.10-linux-x64-setup.run          # 装到 ~/.local，不需要 root
+sudo ./typemark-v0.1.10-linux-x64-setup.run     # 或装到 /usr/local，所有用户可用
 ```
 
 安装程序会做这些事：把 `typemark` 放进 PATH（`~/.local/bin` 或 `/usr/local/bin`）；安装桌面入口

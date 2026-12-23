@@ -12,11 +12,11 @@ About 74 MB of resident memory and a 0.23 s startup. For Linux and Windows.*
 
 **[简体中文](README.md)**
 
-### Download v0.1.9
+### Download v0.1.10
 
-**[Linux installer (.run)](https://gitee.com/limbooh/typemark/releases/download/v0.1.9/typemark-v0.1.9-linux-x64-setup.run)**
-· [Linux portable (.tar.gz)](https://gitee.com/limbooh/typemark/releases/download/v0.1.9/typemark-v0.1.9-linux-x64.tar.gz)
-· **[Windows installer (.exe)](https://gitee.com/limbooh/typemark/releases/download/v0.1.9/typemark-v0.1.9-windows-x64-setup.exe)**
+**[Linux installer (.run)](https://gitee.com/limbooh/typemark/releases/download/v0.1.10/typemark-v0.1.10-linux-x64-setup.run)**
+· [Linux portable (.tar.gz)](https://gitee.com/limbooh/typemark/releases/download/v0.1.10/typemark-v0.1.10-linux-x64.tar.gz)
+· **[Windows installer (.exe)](https://gitee.com/limbooh/typemark/releases/download/v0.1.10/typemark-v0.1.10-windows-x64-setup.exe)**
 · [All releases](https://gitee.com/limbooh/typemark/releases)
 
 </div>
