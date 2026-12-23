@@ -1,0 +1,30 @@
+# Maintainer: limbooh <limbooh@noreply.gitee.com>
+# contributer: limbooh <limbooh@noreply.gitee.com>
+# 发布一个新版本时更新 pkgver 与 sha256sums（typemark-v<pkgver>-linux-x64.tar.gz 的哈希
+# 在 Gitee Release 的说明里，或 sha256sum 下载包）。
+# 运行时依赖里 libvulkan 是 wgpu 渲染后端 dlopen 的；纯软件渲染装 mesa（含 lavapipe）。
+# AUR 上传要用 AUR 账号的 ssh key（git@gitee.com 无关），这里只维护 PKGBUILD 本身。
+
+pkgname=typemark
+pkgver=0.1.10
+pkgrel=1
+pkgdesc="GPU-rendered Markdown reader and Live Preview editor (Rust + GPUI, no browser engine)"
+arch=('x86_64')
+url="https://gitee.com/limbooh/typemark"
+license=('MIT')
+depends=('glibc>=2.30' 'libxau' 'libxcb' 'libxdmcp' 'libxkbcommon' 'libxkbcommon-x11')
+optdepends=('vulkan-icd-driver: GPU rendering backend (wgpu loads libvulkan at runtime)'
+            'noto-fonts-cjk: CJK text in documents, formulas and diagrams')
+source=("typemark-v${pkgver}-linux-x64.tar.gz::https://gitee.com/limbooh/typemark/releases/download/v${pkgver}/typemark-v${pkgver}-linux-x64.tar.gz")
+sha256sums=('e29a8bf22d225b458b06b5fa4a8fa2b515ea143b6cd51e01631c2fa5c2d66ae9')
+
+package() {
+    install -Dm755 "${srcdir}/typemark" "${pkgdir}/usr/bin/typemark"
+    install -Dm644 "${srcdir}/LICENSE" "${pkgdir}/usr/share/licenses/typemark/LICENSE"
+    install -Dm644 "${srcdir}/docs/typemark.svg" "${pkgdir}/usr/share/icons/hicolor/scalable/apps/typemark.svg"
+    for s in 16 22 24 32 48 64 128 256; do
+        rsvg-convert -w "$s" -h "$s" "${srcdir}/docs/typemark.svg" \
+            -o "${pkgdir}/usr/share/icons/hicolor/${s}x${s}/apps/typemark.png"
+    done
+    install -Dm644 "${srcdir}/docs/typemark.desktop" "${pkgdir}/usr/share/applications/typemark.desktop"
+}
