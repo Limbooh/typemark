@@ -787,50 +787,103 @@ formula masking) and TizuMark (983 LaTeX completions):
 
 ### 0.1.10 — Editor catch-up
 
-Benchmarked against Rustdown (find & replace, table handles) and Obsidian (callouts):
+Benchmarked against Rustdown (find & replace, table handles), Obsidian (callouts), inkling (status
+bar) and NoteLume (paste cleanup):
 
-- [ ] Find & replace: regex, whole words, case sensitivity, replace all (search only today);
+- [ ] Find & replace: regex, whole words, case sensitivity, replace all, search history (search only today);
 - [ ] Commands and drag handles for inserting/deleting table rows and columns;
 - [ ] Callouts (`> [!NOTE]` — supported by Obsidian / GitHub / Velotype / SamMD);
-- [ ] Paste HTML → Markdown (the converter exists; first verify gpui's clipboard can
-  deliver the HTML flavor; benchmarked against NoteLume's paste cleanup);
-- [ ] Crash recovery: autosaved drafts + reopening the last file (benchmarked against
-  inkling's three-round kill tests).
+- [ ] Paste HTML → Markdown (the converter exists; first verify gpui's clipboard can deliver the
+  HTML flavor; benchmarked against NoteLume's paste cleanup);
+- [ ] Crash recovery: autosaved drafts + reopening the last file (benchmarked against inkling's
+  three-round kill tests);
+- [ ] Encoding and line-ending indicators in the status bar.
+
+### 0.1.11 — Distribution and AI integration
+
+Benchmarked against Rustdown (update checks), NoteLume (packaging) and SoloMD (MCP):
+
+- [ ] Linux AppImage / deb / AUR packages (only `.run` and `.tar.gz` today);
+- [ ] Update checks: read the Gitee release list and compare versions, off by default or ask once
+  (`ureq` is already a dependency);
+- [ ] Differentiated MCP tools: LaTeX → Word equations, Mermaid → SVG (both are existing in-process
+  capabilities);
+- [ ] More real-world samples for web-page → Markdown: blog posts with comment sections and a
+  WeChat article that passes the captcha.
 
 ### 0.2.0 — Large-document performance
 
-typemark currently re-parses the whole document on every keystroke (only the height table
-is incremental); Rustdown parses just the active block per keystroke, and Rymo's block-level
-incremental parser measures p50 4.1 ms on a 10 MB document. This release turns "smooth on
-large documents" from a slogan into numbers:
+typemark currently re-parses the whole document on every keystroke (only the height table is
+incremental); Rustdown parses just the active block per keystroke, and Rymo's block-level
+incremental parser measures p50 4.1 ms on a 10 MB document. This release turns "smooth on large
+documents" from a slogan into numbers:
 
-- [ ] Keystroke-to-frame latency benchmark: input p50 / p95 on 1 MB / 5 MB documents,
-  into benchmarks/ and the README (benchmarked against Quiet.md's PERFORMANCE.md);
-- [ ] Block-level incremental parsing: re-parse only the edited block and its neighbours
-  (the document tree already carries each block's source range; the hard parts are
-  continuation lines of lists/quotes, footnotes and reference-style definitions;
-  design first, then code);
-- [ ] Line-by-line Live Preview: lists and quotes switch only the cursor's line
-  (benchmarked against Rymo/NoteFlow/Obsidian);
-- [ ] lite / full builds: lite drops Office/PDF import-export and Mermaid, installer
-  target under 25 MB (Quiet.md, also GPUI, ships 14–18 MB installers — proof it's doable).
+- [ ] Keystroke-to-frame latency benchmark: input p50 / p95 on 1 MB / 5 MB documents, into
+  benchmarks/ and the README (benchmarked against Quiet.md's PERFORMANCE.md);
+- [ ] Block-level incremental parsing: re-parse only the edited block and its neighbours (the
+  document tree already carries each block's source range; the hard parts are continuation lines
+  of lists/quotes, footnotes and reference-style definitions; design first, then code);
+- [ ] Line-by-line Live Preview: lists and quotes switch only the cursor's line (benchmarked
+  against Rymo/NoteFlow/Obsidian);
+- [ ] lite / full builds: lite drops Office/PDF import-export and Mermaid, installer target under
+  25 MB (Quiet.md, also GPUI, ships 14–18 MB installers — proof it's doable);
+- [ ] Very-large-document memory (+10 MB per MB past 1 MB) revisited together with incremental parsing.
 
-### 0.2.x — Workspace
+### 0.2.1 — Input and modes
 
-Benchmarked against Rustdown / Quiet.md multi-tab and vault features (the biggest functional
-gap typemark has; one step at a time):
+Benchmarked against TizuMark (983 LaTeX completions), inkling, SamMD and MarkFlowy:
 
-- [ ] Recent files → folder sidebar → tabs, in three steps;
-- [ ] `[[note]]` wiki-link navigation and backlinks (the `![[image]]` embed groundwork exists);
-- [ ] Version history: snapshots on save, one-click restore (Quiet.md keeps 20 by default).
+- [ ] LaTeX command completion (the 979-formula audit test is the vocabulary) and emoji completion;
+- [ ] Focus mode and presentation mode;
+- [ ] Command palette;
+- [ ] Shortcut power features: keymap export / import, recording bindings without modifiers and
+  multi-key sequences.
 
-### Idea pool (unscheduled)
+### 0.2.2 — CJK writing
 
-Update checks (Gitee Releases, off by default), AppImage / deb / AUR packages, LaTeX and
-emoji completions (the 979-formula audit test makes a ready vocabulary), focus and
-presentation modes, CJK typography cleanup and writing lint (Rymo has a kernel for it),
-differentiated MCP tools (LaTeX → Word equations, Mermaid → SVG — all existing in-process
-capabilities).
+Benchmarked against Rymo: CJK typography cleanup (spacing, punctuation) and writing lint
+(long sentences, repetition, crutches).
+
+### 0.2.3 — Workspace ①: files
+
+The workspace is the biggest functional gap found in the research; per its recommendation it is
+split into three steps (`Viewer` is a single entity — take it gradually):
+
+- [ ] Recent-files list;
+- [ ] Auto-reload when a file changes externally;
+- [ ] Confirm unsaved changes before opening / dropping another document.
+
+### 0.2.4 — Workspace ②: vault
+
+- [ ] Folder sidebar (expandable tree, folders act as notes);
+- [ ] Vault-wide search (titles + content, jump to the matching line);
+- [ ] `[[wiki-link]]` navigation and backlinks (the `![[image]]` embed groundwork exists).
+
+### 0.2.5 — Workspace ③: multi-open
+
+- [ ] Tabs (TizuMark's tear-off tabs are a reference);
+- [ ] Version history: snapshots on save, one-click restore.
+
+### 0.2.6 — Appearance
+
+- [ ] Custom themes: colors and fonts defined in a config file;
+- [ ] Follow-system theme: automatic light / dark switching;
+- [ ] Syntax highlighting for more languages.
+
+### 0.3.0+ — Polish and interoperability (candidate pool, ordered by feedback)
+
+Open the current document in an external editor; inline images and inline Mermaid; downloading
+remote images and multi-frame GIFs; attachments enhancements (`${filename}` variables,
+content-hash dedup, orphan cleanup); macOS port and cross-platform shortcuts; formula polish
+(UnicodeMath linear copy, stretchy arrows, `cases`/`aligned` linear text, Word-import LaTeX
+cleanup, matrix-style Word export for aligned, mitex upgrade audit); memory polish when
+complained about (list chunking, inline arena, mimalloc).
+
+### Not pursuing
+
+Built-in AI (typemark's role is being *called by* AI); whiteboard, graph view, built-in Git,
+plugin systems; hosted image beds; eight UI languages; code signing and notarization (costs
+money — wait until there are users).
 
 ## Known limitations
 
