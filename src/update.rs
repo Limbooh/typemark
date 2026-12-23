@@ -2,7 +2,7 @@
 //! 请求只发 gitee.com 的公开 API，限时 5 秒；自动检查失败静默，手动检查把原因告诉用户。
 //! 默认关闭，开关在设置页"外观 → 通用"。
 
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::tr;
 

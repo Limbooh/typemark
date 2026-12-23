@@ -326,8 +326,8 @@ fn call(params: &Value) -> Result<(Value, String), (i64, String)> {
             let display = flag(&arguments, "display")?;
             // 带定界符进来也能用:去掉 $/$$ 再转
             let latex = latex.trim().trim_start_matches('$').trim_end_matches('$').trim();
-            let omml = crate::export::omml(latex, display).ok_or_else(|| failed(tr!("这条公式转不成 Word 公式：{}", latex).into()))?;
-            let mathml = crate::export::mathml(latex, display).ok_or_else(|| failed(tr!("这条公式转不成 MathML：{}", latex).into()))?;
+            let omml = crate::export::omml(latex, display).ok_or_else(|| failed(tr!("这条公式转不成 Word 公式：{}", latex)))?;
+            let mathml = crate::export::mathml(latex, display).ok_or_else(|| failed(tr!("这条公式转不成 MathML：{}", latex)))?;
             json!({
                 "omml": omml,
                 "mathml": mathml,

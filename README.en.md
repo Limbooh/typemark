@@ -124,6 +124,20 @@ To be fair, Typora does far more (tabs, image upload, themes and a plugin ecosys
 on all three platforms; typemark currently targets Linux and Windows only, and the Windows build is
 still experimental.
 
+## What's new in v0.1.11 (in development)
+
+- **Two new MCP tools**: `latex_to_word_math` converts one LaTeX formula into Word's native equation
+  (OMML), MathML and a linear text form; `mermaid_to_svg` renders Mermaid diagrams as SVG (23 kinds,
+  no browser or node). AI assistants can now outsource formulas and diagrams to typemark;
+- **Update check** (off by default): enable under Settings → Appearance → Updates and startup asks
+  gitee.com once for the latest release (5-second limit), notifying only when a new version exists;
+  File → Check for updates runs it any time;
+- **Three new Linux package formats**: `.deb` (dependencies hand-mapped from ldd), AppImage (type2, zstd),
+  and an Arch PKGBUILD in the repository (publishing to AUR needs an AUR account);
+- **Two more real-world samples for web page → Markdown**: ruanyifeng.com (behind Cloudflare) and a
+  cnblogs.com post (server-rendered comment section) — article body and references extract cleanly,
+  comments are dropped correctly.
+
 ## What's new in v0.1.10
 
 - **Find & replace**: Ctrl+H expands a replace row with regex support (`$1` capture references)
@@ -291,9 +305,9 @@ still experimental.
 - **Converts without a window**: `typemark export` / `import` / `clip` convert documents and save web pages as
   Markdown from a terminal, a script or CI — the very code behind Import and Export in the File menu, so the
   results match; exit codes and `--json` keep scripts simple;
-- **Called by AI assistants**: `typemark mcp` is an MCP server (three tools: document conversion, web page →
-  Markdown, version and format information) and `typemark skill install` puts a skill file in place with one
-  command; Claude Code, Codex, Cursor, Gemini CLI, OpenCode, GitHub Copilot, ZCode and 11 other assistants, plus
+- **Called by AI assistants**: `typemark mcp` is an MCP server (five tools: document conversion, web page →
+  Markdown, LaTeX → Word-native equation / MathML, Mermaid diagram → SVG, version and format information) and
+  `typemark skill install` puts a skill file in place with one command; Claude Code, Codex, Cursor, Gemini CLI, OpenCode, GitHub Copilot, ZCode and 11 other assistants, plus
   the shared directory, have ready-made presets — pick the assistant on the "Command line & AI" settings page and
   copy its command or snippet with one click;
 - **Conversion only**: the MCP server never opens a window, and typemark never edits an assistant's configuration
@@ -600,10 +614,11 @@ The assistant first has to know that typemark is available. There are two ways t
   (the Agent Skills convention; assistants that support it pick the file up by themselves) describing the
   commands, examples and limits — the assistant then knows when to use typemark and how. It takes effect after
   the assistant restarts or reloads its skills.
-- **MCP server**: `typemark mcp` runs an MCP server on stdin/stdout with three tools — `convert_document`
-  (document conversion), `url_to_markdown` (web page → Markdown) and `typemark_info` (version, supported
-  conversions, the per-assistant registration presets). Once registered, the three tools stay available in the
-  assistant and it gets the results directly.
+- **MCP server**: `typemark mcp` runs an MCP server on stdin/stdout with five tools — `convert_document`
+  (document conversion), `url_to_markdown` (web page → Markdown), `latex_to_word_math` (LaTeX → Word-native
+  OMML / MathML / linear text), `mermaid_to_svg` (Mermaid diagram → SVG, no browser or node) and
+  `typemark_info` (version, supported conversions, the per-assistant registration presets). Once registered,
+  these tools stay available in the assistant and it gets the results directly.
 
 Where each assistant reads skills and how it registers an MCP server differs, so typemark ships presets —
 Claude Code, Codex, Cursor, Gemini CLI, OpenCode, GitHub Copilot, Windsurf, Kiro, Cline, Roo Code, Goose, Amp,
@@ -850,13 +865,16 @@ bar) and NoteLume (paste cleanup):
 
 Benchmarked against Rustdown (update checks), NoteLume (packaging) and SoloMD (MCP):
 
-- [ ] Linux AppImage / deb / AUR packages (only `.run` and `.tar.gz` today);
-- [ ] Update checks: read the Gitee release list and compare versions, off by default or ask once
-  (`ureq` is already a dependency);
-- [ ] Differentiated MCP tools: LaTeX → Word equations, Mermaid → SVG (both are existing in-process
-  capabilities);
-- [ ] More real-world samples for web-page → Markdown: blog posts with comment sections and a
-  WeChat article that passes the captcha.
+- [x] Linux AppImage / deb packages plus an Arch PKGBUILD in the repository (publishing to AUR needs
+  an AUR account; the repository only maintains the PKGBUILD; appimagetool and the type2 runtime go
+  to `~/toolchains/appimage/`);
+- [x] Update checks: read the Gitee release list and compare versions, off by default (a toggle in
+  the settings; `ureq` is already a dependency);
+- [x] Differentiated MCP tools: LaTeX → Word equations / MathML, Mermaid → SVG (both are existing
+  in-process capabilities);
+- [x] More real-world samples for web-page → Markdown: ruanyifeng.com and a cnblogs.com post
+  (server-rendered comments) extract cleanly; a WeChat article link is still needed — search engines
+  do not surface direct links and Sogou WeChat's path returns 404, so one real link is pending.
 
 ### 0.2.0 — Large-document performance
 

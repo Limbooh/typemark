@@ -109,6 +109,18 @@ Typora 闭源、付费；typemark 是 MIT 协议的开源软件，免费使用�
 话说回来，Typora 的功能面宽得多（多标签、图片上传、主题和插件生态），三个平台都成熟；typemark
 目前只做 Linux 和 Windows，Windows 版还是实验性质。
 
+## v0.1.11 更新了什么（开发中）
+
+- **MCP 两个新工具**：`latex_to_word_math` 把一条 LaTeX 公式转成 Word 原生公式（OMML）、MathML
+  和线性文本三种形态；`mermaid_to_svg` 把 Mermaid 图渲染成 SVG（23 种图，无浏览器无 Node）。
+  AI 助手从此可以让 typemark 代劳公式与作图；
+- **检查更新**（默认关闭）：设置 → 外观 → 更新里打开后，启动时向 gitee.com 查一次最新发行版
+  （限时 5 秒），有新版本才提示；"文件 → 检查更新"随时手动查；
+- **Linux 打包新增三种形态**：`.deb`（依赖按 ldd 手工映射）、AppImage（type2，zstd）、Arch 的
+  PKGBUILD 入仓（AUR 上传要用 AUR 账号）；
+- **网页转 Markdown 又验了两类真实样本**：阮一峰博客（Cloudflare 防护）、博客园文章（服务端渲染
+  的大评论区），正文与参考文献提取完整、评论区正确丢弃。
+
 ## v0.1.10 更新了什么
 
 - **查找替换**：Ctrl+H 展开替换行，支持正则（`$1` 捕获组引用）与全词匹配，"替换当前"逐个走、
@@ -232,8 +244,9 @@ Typora 闭源、付费；typemark 是 MIT 协议的开源软件，免费使用�
 
 - **不开窗口也能转**：`typemark export` / `import` / `clip` 在终端、脚本、CI 里转换文档、把网页存成
   Markdown，用的就是"文件"菜单里导入、导出的那一套代码，结果一致；退出码和 `--json` 方便脚本判断；
-- **AI 助手直接调用**：`typemark mcp` 是一个 MCP 服务器（文档互转、网页存成 Markdown、版本与格式信息
-  三个工具），`typemark skill install` 一条命令装好技能文件；Claude Code、Codex、Cursor、Gemini CLI、
+- **AI 助手直接调用**：`typemark mcp` 是一个 MCP 服务器（文档互转、网页存成 Markdown、LaTeX 转
+  Word 原生公式 / MathML、Mermaid 图转 SVG、版本与格式信息五个工具），`typemark skill install`
+  一条命令装好技能文件；Claude Code、Codex、Cursor、Gemini CLI、
   OpenCode、GitHub Copilot、ZCode 等 17 家助手外加通用目录都有现成预设，设置页"命令行与 AI"里选好助手，
   命令和配置片段一键复制；
 - **只做转换**：MCP 服务器不开窗口，typemark 也不替你改助手的配置文件。
@@ -483,9 +496,10 @@ typemark 装好以后，对助手说一句话就行：
 - **技能文件**（最省事）：`typemark skill install` 把一份 SKILL.md 写进 `~/.agents/skills/typemark/`
   （Agent Skills 的约定，支持这个约定的助手会自己发现），里面写明了命令、例子和限制——助手就知道什么时候
   该用 typemark、怎么用。重启助手或让它重新加载技能后生效。
-- **MCP 服务器**：`typemark mcp` 在标准输入输出上跑一个 MCP 服务器，提供三个工具——`convert_document`
-  （文档互转）、`url_to_markdown`（网页存成 Markdown）、`typemark_info`（版本、支持的格式、各家助手的登记预设）。
-  登记以后这三个工具常驻在助手里，助手调用完直接拿到结果。
+- **MCP 服务器**：`typemark mcp` 在标准输入输出上跑一个 MCP 服务器，提供五个工具——`convert_document`
+  （文档互转）、`url_to_markdown`（网页存成 Markdown）、`latex_to_word_math`（LaTeX → Word 原生公式
+  OMML / MathML / 线性文本）、`mermaid_to_svg`（Mermaid 图 → SVG，无浏览器依赖）、`typemark_info`
+  （版本、支持的格式、各家助手的登记预设）。登记以后这些工具常驻在助手里，助手调用完直接拿到结果。
 
 每家助手读技能的目录、登记 MCP 的写法都不一样，所以 typemark 自带预设——Claude Code、Codex、Cursor、
 Gemini CLI、OpenCode、GitHub Copilot、Windsurf、Kiro、Cline、Roo Code、Goose、Amp、Factory Droid、TRAE、
@@ -691,10 +705,12 @@ GPUI 不内置文本输入控件，typemark 自己实现了光标、选区、增
 
 对标 Rustdown（更新检查）、NoteLume（打包形态）、SoloMD（MCP）：
 
-- [ ] Linux 的 AppImage / deb / AUR 包（现在只有 `.run` 和 `.tar.gz`）；
-- [ ] 更新检查：读 Gitee 发行版列表比版本号，默认关或首次询问（`ureq` 已是依赖）；
-- [ ] MCP 差异化工具：LaTeX → Word 公式、Mermaid → SVG（都是进程内已有的能力）；
-- [ ] 网页转 Markdown 补真实样本：博客 + 评论区、不被验证码拦下的公众号文章。
+- [x] Linux 的 AppImage / deb 包 + Arch 的 PKGBUILD 入仓（AUR 发布要用 AUR 账号，仓库只维护
+  PKGBUILD；AppImage 的 appimagetool 与 type2 runtime 需要自备到 `~/toolchains/appimage/`）；
+- [x] 更新检查：读 Gitee 发行版列表比版本号，默认关（设置页可开；`ureq` 已是依赖）；
+- [x] MCP 差异化工具：LaTeX → Word 公式 / MathML、Mermaid → SVG（都是进程内已有的能力）；
+- [x] 网页转 Markdown 补真实样本：阮一峰博客、博客园文章（服务端渲染评论区）提取干净；
+  公众号文章的直链没拿到——搜索引擎不给直链、搜狗微信路径已 404，等一条真实链接再验。
 
 ### 0.2.0 — 大文档性能
 

@@ -426,11 +426,15 @@ typemark 是一个 Markdown 阅读器 / 编辑器，自带不开窗口的转换�
 
 ## 当 MCP 服务器用
 
-`{exe} mcp` 在标准输入输出上跑一个 MCP 服务器，只有下面三个工具，不会打开图形界面
+`{exe} mcp` 在标准输入输出上跑一个 MCP 服务器，只有下面五个工具，不会打开图形界面
 （用户要在 typemark 里看文件，让他自己开）：
 
 - `convert_document`：同 `convert`。文字格式的结果随 `preview` 一起带回来；`output` 给 `-` 时不写文件。
 - `url_to_markdown`：同 `url`。
+- `latex_to_word_math`：一条 LaTeX 公式（不带 `$` 定界符）转成 Word 原生公式 XML（OMML）、MathML
+  和线性文本三种形态；`display` 为 true 时是独立成块的公式。转不成时结果里带原因。
+- `mermaid_to_svg`：Mermaid 源码渲染成 SVG（23 种图，无浏览器无 Node）。不给 `output` 时 SVG 文本
+  随结果返回，给了就写文件（`force` 才覆盖）。
 - `typemark_info`：版本、可执行文件位置、支持的转换，以及各家 AI 助手登记它的预设。
 
 {mcp_section}"#;
@@ -500,11 +504,15 @@ Without `-o` the file name is taken from the URL and the file is written in the 
 
 ## Using it as an MCP server
 
-`{exe} mcp` runs an MCP server on stdin and stdout with only the three tools below; it never opens the GUI
+`{exe} mcp` runs an MCP server on stdin and stdout with only the five tools below; it never opens the GUI
 (if the user wants to look at a file in typemark, let them open it):
 
 - `convert_document`: same as `convert`. Text results come back in `preview`; nothing is written when `output` is `-`.
 - `url_to_markdown`: same as `url`.
+- `latex_to_word_math`: one LaTeX formula (without `$` delimiters) into Word's native equation XML (OMML),
+  MathML and a linear text form; `display: true` for a block equation. Failures come back with the reason.
+- `mermaid_to_svg`: render Mermaid source into SVG (23 kinds, no browser or node). Without `output` the
+  SVG text comes back with the result; with `output` it is written to the file (`force` overwrites).
 - `typemark_info`: version, executable location, supported conversions, and the presets for registering it in various AI assistants.
 
 {mcp_section}"#;
