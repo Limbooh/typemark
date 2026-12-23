@@ -49,9 +49,14 @@ pub fn docx(source: &str, opts: &Options) -> Result<Vec<u8>, String> {
 }
 
 /// 一条公式（不带 `$`）的 Word 原生写法（`m:oMath`，独立成块的包在 `m:oMathPara` 里）。
-/// "复制为 Word 公式"和导入 Word 的测试用；转不了的公式返回 None。
+/// "复制为 Word 公式"、MCP 的公式工具和导入 Word 的测试用；转不了的公式返回 None。
 pub fn omml(latex: &str, display: bool) -> Option<String> {
     omml::omml(latex, display)
+}
+
+/// 一条公式（不带 `$`）的 MathML。MCP 的公式工具用；转不了返回 None。
+pub fn mathml(latex: &str, display: bool) -> Option<String> {
+    crate::math::mathml(latex, display)
 }
 
 /// Markdown 里的图片地址对应的来源。

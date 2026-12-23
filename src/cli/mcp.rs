@@ -108,7 +108,8 @@ fn initialize(params: &Value) -> Value {
         "serverInfo": { "name": "typemark", "version": version() },
         "instructions": tr!(
             "typemark 在本机做文档转换，不开窗口。Markdown 转 PDF / HTML / Word 用 convert_document；把网页存成 Markdown \
-             用 url_to_markdown；版本和支持的格式看 typemark_info。导入 PDF 只拿得到文字；网页靠脚本生成内容时转出来几乎是空的。\
+             用 url_to_markdown；LaTeX 公式转成 Word 原生公式（OMML）或 MathML 用 latex_to_word_math；Mermaid 图渲染成 \
+             SVG 用 mermaid_to_svg；版本和支持的格式看 typemark_info。导入 PDF 只拿得到文字；网页靠脚本生成内容时转出来几乎是空的。\
              输出文件默认写在输入文件旁边，已存在的文件要带 force 才覆盖。命令行用法：{} --help",
             executable()
         ),
@@ -178,6 +179,53 @@ fn tools() -> Vec<Value> {
             "annotations": { "readOnlyHint": false, "destructiveHint": true, "idempotentHint": true, "openWorldHint": true }
         }),
         json!({
+            "name": "latex_to_word_math",
+            "description": "Convert one LaTeX formula (without $ delimiters) into Word's native formula XML (OMML, ready to embed in a .docx), \
+                MathML, and a readable linear text form. Fails when the formula cannot be converted.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "latex": { "type": "string", "description": "The LaTeX formula, without the surrounding $ or $$ delimiters, e.g. x=\\frac{-b\\pm\\sqrt{b^2-4ac}}{2a}." },
+                    "display": { "type": "boolean", "description": "true = display-style block formula (m:oMathPara); default false = inline." }
+                },
+                "required": ["latex"]
+            },
+            "outputSchema": {
+                "type": "object",
+                "properties": {
+                    "omml": { "type": "string", "description": "Word's native formula XML (m:oMath / m:oMathPara)." },
+                    "mathml": { "type": "string", "description": "MathML markup." },
+                    "linear": { "type": "string", "description": "Human-readable linear text, e.g. (a+b)/2." }
+                },
+                "required": ["omml", "mathml", "linear"]
+            },
+            "annotations": { "readOnlyHint": true, "openWorldHint": false }
+        }),
+        json!({
+            "name": "mermaid_to_svg",
+            "description": "Render a Mermaid diagram (flowchart, sequence, gantt, mindmap and 21 more kinds) into an SVG, without a browser or node. \
+                Returns the SVG text inline, or writes it to `output`.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "source": { "type": "string", "description": "Mermaid diagram source, one line per statement, e.g. flowchart TD / A[Start] --> B[End]." },
+                    "output": { "type": "string", "description": "Path of the .svg file to write. Omit: the SVG text comes back in `svg`." },
+                    "force": { "type": "boolean", "description": "Overwrite the output file if it already exists." }
+                },
+                "required": ["source"]
+            },
+            "outputSchema": {
+                "type": "object",
+                "properties": {
+                    "svg": { "type": "string", "description": "The SVG text (only when `output` was omitted)." },
+                    "output": { "type": "string", "description": "Path the SVG was written to (only when `output` was given)." },
+                    "bytes": { "type": "number", "description": "Size of the SVG text." }
+                },
+                "required": ["bytes"]
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": true, "idempotentHint": true, "openWorldHint": false }
+        }),
+        json!({
             "name": "typemark_info",
             "description": "Version, executable path and supported conversions of the installed typemark, plus the MCP registration snippet and the skill directory.",
             "inputSchema": { "type": "object", "properties": {} },
@@ -225,6 +273,11 @@ fn tools() -> Vec<Value> {
     ]
 }
 
+/// mermaid 源码 → SVG 文本（mermaid-rs-renderer，无浏览器依赖）。
+fn mermaid_svg(source: &str) -> Result<String, String> {
+    mermaid_rs_renderer::render(source).map_err(|err| tr!("mermaid 渲染失败：{}", err))
+}
+
 /// 调一个工具：返回（结构化结果，给人读的文字）。工具执行失败是 `Err((代码, 原因))`，只有"没有这个工具"是协议错误。
 fn call(params: &Value) -> Result<(Value, String), (i64, String)> {
     let name = params.get("name").and_then(Value::as_str).ok_or_else(|| (-32602, tr!("tools/call 缺少 name").to_string()))?;
@@ -268,10 +321,42 @@ fn call(params: &Value) -> Result<(Value, String), (i64, String)> {
                 .map_err(failed)?;
             to_value(clipped)
         }
+        "latex_to_word_math" => {
+            let latex = required(&arguments, "latex")?;
+            let display = flag(&arguments, "display")?;
+            // 带定界符进来也能用:去掉 $/$$ 再转
+            let latex = latex.trim().trim_start_matches('$').trim_end_matches('$').trim();
+            let omml = crate::export::omml(latex, display).ok_or_else(|| failed(tr!("这条公式转不成 Word 公式：{}", latex).into()))?;
+            let mathml = crate::export::mathml(latex, display).ok_or_else(|| failed(tr!("这条公式转不成 MathML：{}", latex).into()))?;
+            json!({
+                "omml": omml,
+                "mathml": mathml,
+                "linear": crate::math::linear(latex),
+            })
+        }
+        "mermaid_to_svg" => {
+            let source = required(&arguments, "source")?;
+            let svg = mermaid_svg(&source).map_err(failed)?;
+            let bytes = svg.len();
+            match text(&arguments, "output")? {
+                Some(path) if path != "-" => {
+                    let path = std::path::PathBuf::from(path);
+                    if path.exists() && !flag(&arguments, "force")? {
+                        return Err(failed(tr!("{} 已经存在，加 force 才覆盖", path.display()).into()));
+                    }
+                    if let Some(dir) = path.parent() {
+                        let _ = std::fs::create_dir_all(dir);
+                    }
+                    std::fs::write(&path, svg.as_bytes()).map_err(|err| failed(tr!("写不进 {}：{}", path.display(), err)))?;
+                    json!({ "output": path.display().to_string(), "bytes": bytes })
+                }
+                _ => json!({ "svg": svg, "bytes": bytes }),
+            }
+        }
         "typemark_info" => json!({
             "version": version(),
             "executable": executable(),
-            "conversions": ["md → pdf", "md → html", "md → docx", "html → md", "docx → md", "pdf → md", "url (html, pdf) → md"],
+            "conversions": ["md → pdf", "md → html", "md → docx", "html → md", "docx → md", "pdf → md", "url (html, pdf) → md", "latex → word math (omml) / mathml", "mermaid → svg"],
             "mcp_config": mcp_config(),
             "skill": {
                 "name": "typemark",
@@ -357,7 +442,10 @@ mod tests {
         assert!(send(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).is_empty());
         let reply = send(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#).remove(0);
         let names: Vec<&str> = reply["result"]["tools"].as_array().unwrap().iter().map(|tool| tool["name"].as_str().unwrap()).collect();
-        assert_eq!(names, ["convert_document", "url_to_markdown", "typemark_info"]);
+        assert_eq!(
+            names,
+            ["convert_document", "url_to_markdown", "latex_to_word_math", "mermaid_to_svg", "typemark_info"]
+        );
         // schema 里不留没有任何约束的空对象：客户端没法校验，官方检查器也会警告
         fn bare_schemas(schema: &Value) -> usize {
             let mut count = usize::from(schema.as_object().is_some_and(|map| map.is_empty()));
@@ -418,6 +506,45 @@ mod tests {
         assert_eq!(back["output"], "-");
         assert!(back["preview"].as_str().unwrap().contains("标题"));
         assert_eq!(stray.exists(), stray_before, "output 为 \"-\" 时不该写文件");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn latex_formula_and_mermaid_tools() {
+        // LaTeX → Word 公式 / MathML / 线性文本
+        let done = call(&json!({ "name": "latex_to_word_math", "arguments": { "latex": "x=\\frac{-b\\pm\\sqrt{b^2-4ac}}{2a}" } })).unwrap().0;
+        assert!(done["omml"].as_str().unwrap().starts_with("<m:oMath>"), "{}", done["omml"]);
+        assert!(done["omml"].as_str().unwrap().contains("m:oMath"), "{}", done["omml"]);
+        assert!(done["mathml"].as_str().unwrap().contains("<math"), "{}", done["mathml"]);
+        assert!(!done["linear"].as_str().unwrap().is_empty());
+        // display = true 包在 m:oMathPara 里
+        let block = call(&json!({ "name": "latex_to_word_math", "arguments": { "latex": "a+b", "display": true } })).unwrap().0;
+        assert!(block["omml"].as_str().unwrap().starts_with("<m:oMathPara>"), "{}", block["omml"]);
+        // 带定界符进来也能用
+        let delimited = call(&json!({ "name": "latex_to_word_math", "arguments": { "latex": "$a+b$" } })).unwrap().0;
+        assert!(delimited["omml"].as_str().unwrap().contains("m:oMath"));
+        // 转不动的公式报原因（工具层 Err；协议层表现为结果里的 isError）
+        let bad = call(&json!({ "name": "latex_to_word_math", "arguments": { "latex": "\\notacommand{x}" } }));
+        assert!(bad.unwrap_err().1.contains("转不成"));
+
+        // Mermaid → SVG:内联返回
+        let source = "flowchart TD\n  A[Start] --> B[End]";
+        let inline = call(&json!({ "name": "mermaid_to_svg", "arguments": { "source": source } })).unwrap().0;
+        let svg = inline["svg"].as_str().unwrap();
+        assert!(svg.starts_with("<?xml") || svg.contains("<svg"), "{svg}");
+        assert_eq!(inline["bytes"].as_u64(), Some(svg.len() as u64));
+        // 写文件;已存在不覆盖,force 才覆盖
+        let dir = std::env::temp_dir().join(format!("typemark-mcp-svg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("diagram.svg");
+        let written = call(&json!({ "name": "mermaid_to_svg", "arguments": { "source": source, "output": out.display().to_string() } })).unwrap().0;
+        assert_eq!(written["output"].as_str().unwrap(), out.display().to_string());
+        assert!(out.is_file());
+        assert!(call(&json!({ "name": "mermaid_to_svg", "arguments": { "source": source, "output": out.display().to_string() } })).is_err());
+        assert!(call(&json!({ "name": "mermaid_to_svg", "arguments": { "source": source, "output": out.display().to_string(), "force": true } })).is_ok());
+        // 渲染不出来的源码是 isError
+        assert!(call(&json!({ "name": "mermaid_to_svg", "arguments": { "source": "not a diagram at all ???" } })).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
