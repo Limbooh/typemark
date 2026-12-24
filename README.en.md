@@ -124,8 +124,17 @@ To be fair, Typora does far more (tabs, image upload, themes and a plugin ecosys
 on all three platforms; typemark currently targets Linux and Windows only, and the Windows build is
 still experimental.
 
-## What's new in v0.1.11 (in development)
+## What's new in v0.2.0
 
+- **Block-level incremental parsing**: editing now re-parses only the edited block and its
+  neighbours instead of the whole document on every keystroke — keystroke→frame on a 5 MB
+  document dropped from 30 ms to 12 ms (0.9 MB: 7 ms → 4 ms), and no longer grows linearly with
+  document size; when in doubt (document-wide footnotes, reference-style links) it falls back to
+  a full parse — correctness first;
+- **Per-line Live Preview**: in lists and quote blocks only the line the caret is on switches to
+  its source form; the other items stay rendered (previously the whole list/quote switched);
+- **lite / full builds**: a new lite package without Word/PDF import-export and Mermaid diagrams
+  (keeping formulas, HTML import-export and images), 50.4 MB binary (full: 54.8 MB);
 - **Two new MCP tools**: `latex_to_word_math` converts one LaTeX formula into Word's native equation
   (OMML), MathML and a linear text form; `mermaid_to_svg` renders Mermaid diagrams as SVG (23 kinds,
   no browser or node). AI assistants can now outsource formulas and diagrams to typemark;
@@ -900,14 +909,19 @@ documents" from a slogan into numbers:
   benchmarks/ and the README (benchmarked against Quiet.md's PERFORMANCE.md) — with incremental
   parsing 0.94 MB document p50 4 ms / p95 9 ms, 5.13 MB document p50 12 ms / p95 15 ms
   (measured 2026-12-24; the full-re-parse baseline was 7/12 and 30/38, see the "Performance" notes);
-- [ ] Block-level incremental parsing: re-parse only the edited block and its neighbours (the
+- [x] Block-level incremental parsing: re-parse only the edited block and its neighbours (the
   document tree already carries each block's source range; the hard parts are continuation lines
-  of lists/quotes, footnotes and reference-style definitions; design first, then code);
-- [ ] Line-by-line Live Preview: lists and quotes switch only the cursor's line (benchmarked
+  of lists/quotes, footnotes and reference-style definitions; design first, then code) —
+  anything uncertain falls back to a full parse, with fuzz tests asserting incremental results
+  equal full-parse results;
+- [x] Line-by-line Live Preview: lists and quotes switch only the cursor's line (benchmarked
   against Rymo/NoteFlow/Obsidian);
-- [ ] lite / full builds: lite drops Office/PDF import-export and Mermaid, installer target under
-  25 MB (Quiet.md, also GPUI, ships 14–18 MB installers — proof it's doable);
-- [ ] Very-large-document memory (+10 MB per MB past 1 MB) revisited together with incremental parsing.
+- [x] lite / full builds: lite drops Office/PDF import-export and Mermaid (formulas kept — typst
+  is ~30 MB of the binary; the user chose to keep formulas, so the 25 MB target was dropped;
+  lite 50.4 MB / full 54.8 MB);
+- [x] Very-large-document memory re-checked: ~83 MB steady-state PSS at 0.94 MB, ~137 MB at
+  5.13 MB (about +13 MB per MB; measured 2026-12-24). Further reduction means the ADR-080
+  alternatives, deferred;
 
 ### 0.2.1 — Input and modes
 
