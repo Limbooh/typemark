@@ -46,25 +46,14 @@ def cua_ok():
 
 
 def place_window(pid):
-    """窗口搬回屏内并置顶。两个坑都踩过:
-    (1) 应用记忆的窗口位置可能在已断开的显示器上——整窗悬在屏幕外时合成器不发帧
-        回调,gpui 不上屏,击键→上屏直方图拿不到样本(轮次作废重跑也救不回来);
-    (2) 遮挡同理。摆位固定对基准也是好事:每次测的可见内容一致。摆不动就报错退出,
-        静默继续只会测出一份全是 0 样本的假数据。"""
+    """把被测窗口置顶。两个坑都踩过:
+    (1) 应用记忆的窗口位置可能悬在屏幕外(断开过外接显示器)或被遮挡——合成器对
+        不上屏的窗口不发帧回调,gpui 不绘制,击键→上屏直方图拿不到样本;
+    (2) KWin 没有让外部客户端改他窗几何的协议,set_window_frame 用不了。
+    位置靠 kwinrulesrc 里的「typemark 基准临时摆位」规则(placement=Centered,
+    窗口落到主屏内);这里只负责置顶。"""
     if not cua_ok():
-        raise SystemExit("cua-driver daemon 起不来,无法把窗口摆回屏内")
-    win = json.loads(subprocess.run([CUA, "call", "get_window_state",
-                                     json.dumps({"pid": pid, "include_accessibility_tree": False})],
-                                    capture_output=True, text=True, timeout=60).stdout)
-    wid = int(win["window_id"])
-    bounds = win.get("window_bounds") or {}
-    r = subprocess.run([CUA, "call", "set_window_frame",
-                        json.dumps({"pid": pid, "window_id": wid, "x": 100, "y": 100,
-                                    "width": bounds.get("width", 1180),
-                                    "height": bounds.get("height", 808)})],
-                       capture_output=True, text=True, timeout=60)
-    if r.returncode != 0:
-        raise SystemExit("set_window_frame 失败: %s" % (r.stderr or r.stdout).strip()[:200])
+        raise SystemExit("cua-driver daemon 起不来,无法把窗口置顶")
     subprocess.run([CUA, "call", "bring_to_front", json.dumps({"pid": pid})],
                    capture_output=True, text=True, timeout=60)
 
