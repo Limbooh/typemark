@@ -2077,7 +2077,11 @@ fn render_block(ix: usize, blocks_slice: &[Block], block: &Block, theme: &Theme,
     // 编辑模式下光标所在的顶层块按源码形态显示(排版不变,文字换成源码原文);
     // 表格不走这条:它照常渲染,只把光标所在的格换成行内原文(见 render_table)
     let live = !ctx.in_container && opts.live_block == Some(ix) && !matches!(block, Block::Table { .. });
-    let el: gpui::AnyElement = if live {
+    // 列表/引用是"多行多块"的容器:整块切源码会把没在编辑的条目也变成源码(逐行 Live
+    // Preview 的痛点),只把光标所在行换成源码,前后仍按阅读态渲染。其余块整块切。
+    let el: gpui::AnyElement = if live && matches!(block, Block::List { .. } | Block::Quote(_)) {
+        render_live_lines(ix, block, theme, &ctx, opts).into_any_element()
+    } else if live {
         render_live_block(block, theme, opts).into_any_element()
     } else {
         match block {
@@ -3560,10 +3564,72 @@ fn underline_range(styles: Vec<(Range<usize>, SegStyle)>, target: &Range<usize>)
 }
 
 /// 激活块:文字是源码原文,排版沿用该块渲染时的样子,光标画在文字之上。
+/// 列表/引用块的"逐行"活形态:光标所在行按源码显示,前后仍按阅读态渲染。
+/// 前后切片直接 parse_document 后走 render_blocks 递归(切片从块边界出发,结构自洽);
+/// 切片逐帧重解析的成本 = 活块的源码量,只发生在编辑中的那一个块上。
+/// 刻意不改高度表:活块高度与表格估算的偏差,滚动条映射早已按近似值处理(与整块活形态一致)。
+fn render_live_lines(
+    ix: usize,
+    block: &Block,
+    theme: &Theme,
+    ctx: &RenderCtx,
+    opts: &RenderOptions,
+) -> gpui::Div {
+    let Some(r) = opts.ranges.get(ix) else { return render_live_block(block, theme, opts) };
+    let cursor_line = line_range(&opts.source, opts.cursor);
+    let source = &opts.source;
+    // 光标行不在块内(停在块尾空行):沿用整块源码形态
+    if cursor_line.end <= r.start || cursor_line.start >= r.end {
+        return render_live_block(block, theme, opts);
+    }
+    let head = crate::markdown::parse_document(source.get(r.start..cursor_line.start).unwrap_or(""));
+    let tail = crate::markdown::parse_document(source.get(cursor_line.end..r.end).unwrap_or(""));
+    // 光标行:与整块活形态同一套正文构建(样式、光标、源码坐标映射都在 live_doc 里)
+    let line_el = live_doc(ix, block, cursor_line.clone(), theme, opts).into_any_element();
+    let head_els = if head.blocks.is_empty() {
+        Vec::new()
+    } else {
+        render_blocks(&head.blocks, theme, &ctx.child(0, 0, false), 0, false, opts)
+    };
+    let tail_els = if tail.blocks.is_empty() {
+        Vec::new()
+    } else {
+        render_blocks(&tail.blocks, theme, &ctx.child(0, 0, false), 0, false, opts)
+    };
+    let mut container = div().flex_col().children(head_els).child(line_el).children(tail_els);
+    if matches!(block, Block::Quote(_)) {
+        // 与阅读态引用的左线连续:中段行补同款左线与缩进
+        container = container.border_l(px(4.)).border_color(theme.quote_border).pl(px(opts.metrics.em(1.0)));
+    }
+    container
+}
+
 fn render_live_block(block: &Block, theme: &Theme, opts: &RenderOptions) -> gpui::Div {
-    let m = opts.metrics;
     let Some(ix) = opts.live_block else { return div() };
     let range = live_range(block, &opts.ranges, ix, opts.cursor, &opts.source);
+    let el = live_doc(ix, block, range, theme, opts);
+    let m = opts.metrics;
+    match block {
+        Block::Heading { level, .. } if heading_spec(*level).border => {
+            el.pb(px(m.heading_pad_bottom(*level))).border_b_1().border_color(theme.border)
+        }
+        Block::Quote(_) => {
+            el.border_l(px(4.)).border_color(theme.quote_border).pl(px(m.em(1.0)))
+        }
+        _ => el,
+    }
+}
+
+/// 活块/活行的正文元素:StyledText + 光标 + 源码坐标映射(点击、IME、拖选都靠 map)。
+/// 不含块级装饰(引用左线、标题下边线),调用方按需加。
+fn live_doc(
+    ix: usize,
+    block: &Block,
+    range: Range<usize>,
+    theme: &Theme,
+    opts: &RenderOptions,
+) -> gpui::Div {
+    let m = opts.metrics;
     let content = live_content(
         block,
         range.clone(),
@@ -3599,7 +3665,7 @@ fn render_live_block(block: &Block, theme: &Theme, opts: &RenderOptions) -> gpui
         math: MathOverlay::default(),
     };
 
-    let mut el = if spec.mono_box {
+    let el = if spec.mono_box {
         // 与渲染态的代码框同一个样子:逐行不折行,超宽横向滚动
         let scroll_state = opts.code_scrolls.borrow_mut().entry(ix).or_insert_with(HScrollState::new).clone();
         let scroll = scroll_state.handle.clone();
@@ -3648,15 +3714,6 @@ fn render_live_block(block: &Block, theme: &Theme, opts: &RenderOptions) -> gpui
         div().flex().flex_col().ml(px(spec.inset)).text_size(px(spec.font_size)).line_height(relative(spec.line_h))
             .child(doc)
     };
-    match block {
-        Block::Heading { level, .. } if heading_spec(*level).border => {
-            el = el.pb(px(m.heading_pad_bottom(*level))).border_b_1().border_color(theme.border);
-        }
-        Block::Quote(_) => {
-            el = el.border_l(px(4.)).border_color(theme.quote_border).pl(px(m.em(1.0)));
-        }
-        _ => {}
-    }
     el
 }
 
@@ -3710,7 +3767,6 @@ fn live_cell(
 /// 单一样式的"源码原文"文本元素:显示文本逐字节等于源码,`base` 是它在全文里的起点。
 /// 阅读态由 `reader` 接管指针(代码行的拖选),并高亮 `inline_selection`(显示文本字节区间);
 /// 编辑态登记几何信息(点击定位、选区高亮)。代码行、HTML 块用它。
-#[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_arguments)]
 fn source_text(
     id: impl Into<ElementId>,
