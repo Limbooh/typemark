@@ -28,7 +28,7 @@ use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 
 use crate::editor::line_range;
 use crate::image::{is_svg, ImageKey, ImageKind, ImageState, ImageStore};
-use crate::markdown::{self, Block, Inline, TableCells};
+use crate::markdown::{self, Block, BlockRanges, Blocks, Inline, TableCells};
 use std::sync::Arc;
 
 use crate::math::{self, MathFont, MathRequest, MathSlot, MathState};
@@ -1416,7 +1416,7 @@ fn selectable_block(
         &opts.search,
         &map,
         &flattened.text,
-        opts.ranges.get(top_ix).cloned().unwrap_or(0..0),
+        opts.ranges.get(top_ix).unwrap_or(0..0),
     );
     let runs = build_runs_marked(&flattened.text, &flattened.runs, theme, base_color, &selections, &matches, &current);
     let styled = StyledText::new(flattened.text.clone()).with_runs(runs);
@@ -1495,7 +1495,7 @@ fn selectable_block(
                         &flattened,
                         &last_click,
                         &selection,
-                        &toc,
+                        &crate::markdown::toc_read(&toc),
                         &list_state,
                         &toc_list_state,
                         &active_block_ix,
@@ -1805,8 +1805,9 @@ pub struct RenderOptions {
     /// 编辑器选区(全文源码字节范围)。渲染态的块按"显示文本 ↔ 源码"的对应把它高亮出来。
     pub edit_selection: Option<Range<usize>>,
     /// 全文源码与各顶层块的源码区间:激活块按它切出自己的源码来显示。
-    pub source: std::sync::Arc<str>,
-    pub ranges: std::sync::Arc<Vec<Range<usize>>>,
+    /// 共享只读的句柄,克隆不拷贝全文。
+    pub source: crate::editor::SharedText,
+    pub ranges: Arc<crate::markdown::RangeTable>,
     /// 最近一帧光标的屏幕矩形(IME 候选窗定位用)。
     /// 输入法组字中的预编辑区间(全文坐标):显示时加下划线。
     pub marked: Option<Range<usize>>,
@@ -1816,7 +1817,7 @@ pub struct RenderOptions {
     /// 本帧已绘制文本的几何登记表(鼠标位置 → 源码字节)。
     pub geoms: Geoms,
     /// 目录大纲（标题文本 → 块索引）：文档内锚点链接 `#标题` 的跳转目标表。
-    pub toc: std::sync::Arc<Vec<crate::markdown::TocEntry>>,
+    pub toc: crate::markdown::TocHandle,
     /// 虚拟化列表状态：锚点跳转时执行滚动。
     pub list_state: gpui::ListState,
     /// 目录列表状态：锚点跳转后把目标行滚进目录视野。
@@ -1874,13 +1875,13 @@ impl RenderOptions {
             caret_wrap_start: false,
             caret_on: true,
             edit_selection: None,
-            source: std::sync::Arc::from(""),
-            ranges: std::sync::Arc::new(Vec::new()),
+            source: crate::editor::SharedText::from(""),
+            ranges: Arc::new(crate::markdown::RangeTable::default()),
             marked: None,
             caret_rect: Rc::new(Cell::new(None)),
             reveal_caret: Rc::new(Cell::new(false)),
             geoms: Rc::new(RefCell::new(Vec::new())),
-            toc: std::sync::Arc::new(Vec::new()),
+            toc: Default::default(),
             list_state: gpui::ListState::new(0, gpui::ListAlignment::Top, px(600.)),
             toc_list_state: gpui::ListState::new(0, gpui::ListAlignment::Top, px(600.)),
             active_block_ix: Rc::new(Cell::new(None)),
@@ -1902,13 +1903,9 @@ impl RenderOptions {
     }
 }
 
-/// 渲染单个顶层块（虚拟化列表的条目渲染入口）。
-pub fn render_block_item(
-    item_ix: usize,
-    blocks: &[Block],
-    theme: &Theme,
-    opts: &RenderOptions,
-) -> AnyElement {
+/// 渲染单个顶层块（虚拟化列表的条目渲染入口）。`blocks` 是按需解析的文档：取到哪块才
+/// 解析哪块，没取到的块不占内存。
+pub fn render_block_item(item_ix: usize, blocks: &Blocks, theme: &Theme, opts: &RenderOptions) -> AnyElement {
     let Some(block) = blocks.get(item_ix) else {
         return div().into_any_element();
     };
@@ -1917,7 +1914,7 @@ pub fn render_block_item(
     } else {
         RenderCtx::top(item_ix)
     };
-    render_block(item_ix, blocks, block, theme, ctx, opts)
+    render_block(item_ix, blocks, &block, theme, ctx, opts)
 }
 
 /// 渲染整棵文档树为一个纵向 flex 列（测试/自检用）。
@@ -1927,8 +1924,25 @@ pub fn render_document(blocks: &[Block], theme: &Theme) -> gpui::Div {
         blocks
             .iter()
             .enumerate()
-            .map(|(ix, block)| render_block(ix, blocks, block, theme, RenderCtx::top(ix), &opts)),
+            .map(|(ix, block)| render_block(ix, &blocks, block, theme, RenderCtx::top(ix), &opts)),
     )
+}
+
+/// 顶层块的来源：按需解析的文档，或者一份现成的切片。渲染只按下标要块。
+trait TopBlocks {
+    fn block(&self, ix: usize) -> Option<std::sync::Arc<Block>>;
+}
+
+impl TopBlocks for Blocks {
+    fn block(&self, ix: usize) -> Option<std::sync::Arc<Block>> {
+        self.get(ix)
+    }
+}
+
+impl TopBlocks for &[Block] {
+    fn block(&self, ix: usize) -> Option<std::sync::Arc<Block>> {
+        self.get(ix).cloned().map(std::sync::Arc::new)
+    }
 }
 
 /// 渲染容器(引用/列表项)内的块:`quote_depth` 是引用嵌套深度,`tight_parent` 是父列表是否紧凑。
@@ -1946,7 +1960,7 @@ fn render_blocks(
         .map(|(ix, block)| {
             render_block(
                 ctx.nested_id(),
-                std::slice::from_ref(block),
+                &std::slice::from_ref(block),
                 block,
                 theme,
                 ctx.child(ix, quote_depth, tight_parent),
@@ -2073,7 +2087,7 @@ fn image_placeholder(text: &str, theme: &Theme, opts: &RenderOptions) -> gpui::D
         .child(text_el(text.to_string(), font(theme.body_font.clone()), theme.muted, theme))
 }
 
-fn render_block(ix: usize, blocks_slice: &[Block], block: &Block, theme: &Theme, ctx: RenderCtx, opts: &RenderOptions) -> AnyElement {
+fn render_block(ix: usize, top: &dyn TopBlocks, block: &Block, theme: &Theme, ctx: RenderCtx, opts: &RenderOptions) -> AnyElement {
     // 编辑模式下光标所在的顶层块按源码形态显示(排版不变,文字换成源码原文);
     // 表格不走这条:它照常渲染,只把光标所在的格换成行内原文(见 render_table)
     let live = !ctx.in_container && opts.live_block == Some(ix) && !matches!(block, Block::Table { .. });
@@ -2101,10 +2115,10 @@ fn render_block(ix: usize, blocks_slice: &[Block], block: &Block, theme: &Theme,
             }
             Block::FootnoteDefinition { .. } => {
                 // 连续的脚注定义合并成一个汇总区；只有第一条渲染，后续块跳过
-                if ix > 0 && matches!(blocks_slice.get(ix - 1), Some(Block::FootnoteDefinition { .. })) {
+                if ix > 0 && matches!(top.block(ix - 1).as_deref(), Some(Block::FootnoteDefinition { .. })) {
                     div().into_any_element()
                 } else {
-                    render_footnote_section(ix, blocks_slice, theme, &ctx, opts).into_any_element()
+                    render_footnote_section(ix, top, theme, &ctx, opts).into_any_element()
                 }
             }
             Block::Math(_) => render_math_block(ix, block, theme, &ctx, opts),
@@ -2279,19 +2293,21 @@ fn render_paragraph(ix: usize, inlines: &[Inline], theme: &Theme, ctx: &RenderCt
 }
 
 /// 脚注汇总区：小标题 + 分隔线 + 全部脚注（编号 + 内容），淡色小字。
-/// `blocks[ix..]` 里连续的 FootnoteDefinition 合成一节；调用方对后续条目跳过渲染。
+/// 从 `ix` 起连续的 FootnoteDefinition 合成一节；调用方对后续条目跳过渲染。
 fn render_footnote_section(
     ix: usize,
-    blocks: &[Block],
+    top: &dyn TopBlocks,
     theme: &Theme,
     ctx: &RenderCtx,
     opts: &RenderOptions,
 ) -> gpui::Div {
     let m = opts.metrics;
-    let items: Vec<&Block> = blocks[ix..]
-        .iter()
-        .take_while(|b| matches!(b, Block::FootnoteDefinition { .. }))
-        .collect();
+    let mut items: Vec<std::sync::Arc<Block>> = Vec::new();
+    while let Some(next) = top.block(ix + items.len())
+        && matches!(*next, Block::FootnoteDefinition { .. })
+    {
+        items.push(next);
+    }
     let header = div()
         .flex()
         .flex_row()
@@ -2306,7 +2322,7 @@ fn render_footnote_section(
         .child(div().flex_1().h(px(1.)).bg(theme.border));
     let mut children = vec![header];
     for (n, b) in items.iter().enumerate() {
-        let Block::FootnoteDefinition { blocks: body, .. } = b else { continue };
+        let Block::FootnoteDefinition { blocks: body, .. } = b.as_ref() else { continue };
         let inner = render_blocks(body, theme, &ctx.child(ix, 0, false), 0, false, opts);
         children.push(
             div()
@@ -2787,51 +2803,64 @@ pub fn toc_font(level: u8) -> f32 {
 /// 超过这个条数不再逐条整形量目录宽度(改用字符宽度估算),保证超大文档打开不卡。
 const TOC_SHAPE_LIMIT: usize = 8000;
 
-/// 目录内容宽度:条目单行不折行,列表按最宽的一条撑开,超出侧边栏的部分横向滚动。
-/// 高亮行是半粗体,宽度按它量。
-pub fn toc_content_width(
+/// 目录宽度该不该逐条整形:条目不超过 [`TOC_SHAPE_LIMIT`] 时整形,多了按估算。
+pub fn toc_shapable(count: usize) -> bool {
+    count <= TOC_SHAPE_LIMIT
+}
+
+/// 目录每一项的内容宽度(缩进 + 文字宽度),与条目一一对应。条目单行不折行,高亮行是
+/// 半粗体,宽度按它量。
+pub fn toc_entry_widths(
     toc: &[crate::markdown::TocEntry],
     theme: &Theme,
     text_system: Option<std::rc::Rc<gpui::WindowTextSystem>>,
-) -> f32 {
+) -> Vec<f32> {
     let shape = text_system.filter(|_| toc.len() <= TOC_SHAPE_LIMIT);
-    let widest = toc
-        .iter()
-        .map(|entry| {
-            let font_px = toc_font(entry.level);
-            let text_w = match &shape {
-                Some(text_system) => {
-                    let runs = plain_runs(
-                        &entry.text,
-                        Font { weight: FontWeight::SEMIBOLD, ..font(theme.body_font.clone()) },
-                        theme.text,
-                        theme,
-                    );
-                    // 逐 run 单独整形、宽度相加:整行一起整形时只有开头的字体是主字体,
-                    // emoji 段要靠"缺字回退"到达,半粗体会让回退逐个加载全系统的字体
-                    let mut start = 0;
-                    runs
-                        .iter()
-                        .filter(|run| run.len > 0)
-                        .map(|run| {
-                            let piece = &entry.text[start..start + run.len];
-                            start += run.len;
-                            f32::from(
-                                text_system
-                                    .shape_line(piece.to_string().into(), px(font_px), std::slice::from_ref(run), None)
-                                    .width,
-                            )
-                        })
-                        .sum::<f32>()
-                }
-                // 估算值偏大一点没关系,只是可滚动范围略长
-                None => crate::markdown::est_text_em(&entry.text) * font_px * 1.08,
-            };
-            toc_indent(entry.level) + text_w
-        })
-        .fold(0.0, f32::max);
+    toc.iter().map(|entry| toc_entry_width(entry, theme, shape.as_ref())).collect()
+}
+
+/// 一条目录的内容宽度。`text_system` 为 `None` 时按字符宽度估算(估算值偏大一点没关系,
+/// 只是可滚动范围略长)。
+pub fn toc_entry_width(
+    entry: &crate::markdown::TocEntry,
+    theme: &Theme,
+    text_system: Option<&std::rc::Rc<gpui::WindowTextSystem>>,
+) -> f32 {
+    let font_px = toc_font(entry.level);
+    let text_w = match text_system {
+        Some(text_system) => {
+            let runs = plain_runs(
+                &entry.text,
+                Font { weight: FontWeight::SEMIBOLD, ..font(theme.body_font.clone()) },
+                theme.text,
+                theme,
+            );
+            // 逐 run 单独整形、宽度相加:整行一起整形时只有开头的字体是主字体,
+            // emoji 段要靠"缺字回退"到达,半粗体会让回退逐个加载全系统的字体
+            let mut start = 0;
+            runs
+                .iter()
+                .filter(|run| run.len > 0)
+                .map(|run| {
+                    let piece = &entry.text[start..start + run.len];
+                    start += run.len;
+                    f32::from(
+                        text_system
+                            .shape_line(piece.to_string().into(), px(font_px), std::slice::from_ref(run), None)
+                            .width,
+                    )
+                })
+                .sum::<f32>()
+        }
+        None => crate::markdown::est_text_em(&entry.text) * font_px * 1.08,
+    };
+    toc_indent(entry.level) + text_w
+}
+
+/// 由逐项内容宽度得出目录内容宽度:列表按最宽的一条撑开,超出侧边栏的部分横向滚动。
+pub fn toc_width_of(widths: &[f32]) -> f32 {
     // 行右侧内边距 + 列表左右内边距
-    widest + 8.0 + 16.0
+    widths.iter().fold(0.0_f32, |widest, w| widest.max(*w)) + 8.0 + 16.0
 }
 
 /// 横向滚动条的拖拽状态:按下点的 x 与按下时的滚动进度。
@@ -3228,7 +3257,7 @@ pub fn live_text_top(block: &Block, m: &Metrics, first: bool) -> f32 {
 /// 显示时去掉这些尾巴;但光标停在那些空行上时,要延伸到光标所在的行。
 /// 围栏代码块(``` … ```)只返回内容行:围栏行不进源码形态,点进块前后每一行
 /// 代码的屏幕位置完全不变(否则多出的围栏行会把内容顶下去,拖选/点击全部错位)。
-pub fn live_range(block: &Block, ranges: &[Range<usize>], ix: usize, cursor: usize, source: &str) -> Range<usize> {
+pub fn live_range(block: &Block, ranges: &(impl BlockRanges + ?Sized), ix: usize, cursor: usize, source: &str) -> Range<usize> {
     let Some(r) = ranges.get(ix) else {
         return cursor..cursor;
     };
@@ -3606,7 +3635,7 @@ fn render_live_lines(
 
 fn render_live_block(block: &Block, theme: &Theme, opts: &RenderOptions) -> gpui::Div {
     let Some(ix) = opts.live_block else { return div() };
-    let range = live_range(block, &opts.ranges, ix, opts.cursor, &opts.source);
+    let range = live_range(block, opts.ranges.as_ref(), ix, opts.cursor, &opts.source);
     let el = live_doc(ix, block, range, theme, opts);
     let m = opts.metrics;
     match block {
@@ -4316,43 +4345,43 @@ mod tests {
         let src = "abc\n\n# H";
         let h = src.find('#').unwrap();
         let ranges = vec![0..(h - 1), h..src.len()];
-        assert_eq!(live_range(&para, &ranges, 0, 3, src), 0..3, "光标在块内:不显示行尾换行");
-        assert_eq!(live_range(&para, &ranges, 0, 4, src), 0..4, "光标停在块尾换行后:显示到光标所在行");
-        assert_eq!(live_range(&para, &ranges, 1, h, src), h..src.len());
-        assert_eq!(live_range(&para, &ranges, 1, src.len(), src), h..src.len());
+        assert_eq!(live_range(&para, &ranges[..], 0, 3, src), 0..3, "光标在块内:不显示行尾换行");
+        assert_eq!(live_range(&para, &ranges[..], 0, 4, src), 0..4, "光标停在块尾换行后:显示到光标所在行");
+        assert_eq!(live_range(&para, &ranges[..], 1, h, src), h..src.len());
+        assert_eq!(live_range(&para, &ranges[..], 1, src.len(), src), h..src.len());
         // 光标到了后面的块里:范围一路延伸到下一块,块尾的空行全显示。拖选手势冻结的
         // 活动块因此不能拿新光标来算,要沿用按下时的光标
-        assert_eq!(live_range(&para, &ranges, 0, h, src), 0..h, "光标在下一块里");
+        assert_eq!(live_range(&para, &ranges[..], 0, h, src), 0..h, "光标在下一块里");
         // 松列表的区间带上后面的空行:光标在列表里时不显示空行
         let src = "- a\n\n后文\n";
         let p = src.find("后").unwrap();
         let ranges = vec![0..p, p..src.len()];
-        assert_eq!(live_range(&para, &ranges, 0, 3, src), 0..3);
+        assert_eq!(live_range(&para, &ranges[..], 0, 3, src), 0..3);
         // 文档开头的空行:光标在那里时从那一行开始显示
         let src = "\n\n# H";
         let ranges = vec![src.find('#').unwrap()..src.len()];
-        assert_eq!(live_range(&para, &ranges, 0, 0, src), 0..src.len());
+        assert_eq!(live_range(&para, &ranges[..], 0, 0, src), 0..src.len());
         // 空块:空范围(渲染时用一个空格占位)
         let ranges = vec![0..0];
-        assert_eq!(live_range(&para, &ranges, 0, 0, ""), 0..0);
+        assert_eq!(live_range(&para, &ranges[..], 0, 0, ""), 0..0);
         // 围栏代码块:只显示内容行,围栏行不进源码形态(点进块前后版式零位移)
         let src = "```python\nimport sgl\n\nlet x = 1;\n```\n后文";
         let start = src.find("import").unwrap();
         let close = src[start..].find("\n```").unwrap() + start + 1; // 结尾围栏行首
         let ranges = vec![0..close + 4, close + 4..src.len()];
-        assert_eq!(live_range(&code, &ranges, 0, start, src), start..close, "围栏行不显示");
+        assert_eq!(live_range(&code, &ranges[..], 0, start, src), start..close, "围栏行不显示");
         // 空代码块(两条围栏紧挨):内容区间为空
         let src = "```python\n```\n";
         let ranges = vec![0..14, 14..15];
-        assert_eq!(live_range(&code, &ranges, 0, 10, src), 10..10);
+        assert_eq!(live_range(&code, &ranges[..], 0, 10, src), 10..10);
         // 未闭合的代码块(EOF 截断):内容到去尾换行为止
         let src = "```python\ncode";
         let ranges = vec![0..14];
-        assert_eq!(live_range(&code, &ranges, 0, 10, src), 10..14);
+        assert_eq!(live_range(&code, &ranges[..], 0, 10, src), 10..14);
         // 缩进式代码块(无围栏):去尾空行后的全区间
         let src = "    a\n    b\n";
         let ranges = vec![0..12];
-        assert_eq!(live_range(&code, &ranges, 0, 4, src), 0..11);
+        assert_eq!(live_range(&code, &ranges[..], 0, 4, src), 0..11);
     }
 
     #[test]
@@ -4493,7 +4522,7 @@ mod tests {
         // 光标在代码块内容里:源码形态显示的就是内容行
         let src = "```rust\n// 注释\nlet x = \"hi\" + 1;\n```\n";
         let doc = crate::markdown::parse_document(src);
-        let range = live_range(&doc.blocks[0], &doc.ranges, 0, 12, src);
+        let range = live_range(&doc.blocks[0], &doc.ranges[..], 0, 12, src);
         let content = live_content(&doc.blocks[0], range, src, LiveMarks::default(), &t, &m);
         assert_eq!(content.text, "// 注释\nlet x = \"hi\" + 1;\n");
         assert_eq!(run_color_at(&content, "// 注释"), t.code_comment);
@@ -4504,7 +4533,7 @@ mod tests {
         // 认不出的语言、没有语言标注:整块是代码的基础色
         for src in ["```\nlet x = 1;\n```\n", "```brainfuck\nlet x = 1;\n```\n"] {
             let doc = crate::markdown::parse_document(src);
-            let range = live_range(&doc.blocks[0], &doc.ranges, 0, 12, src);
+            let range = live_range(&doc.blocks[0], &doc.ranges[..], 0, 12, src);
             let content = live_content(&doc.blocks[0], range, src, LiveMarks::default(), &t, &m);
             assert!(content.runs.iter().all(|run| run.color == t.code_fg), "{src:?}");
         }
@@ -4524,7 +4553,7 @@ mod tests {
         ] {
             let doc = crate::markdown::parse_document(src);
             for (ix, block) in doc.blocks.iter().enumerate() {
-                let range = live_range(block, &doc.ranges, ix, doc.ranges[ix].start, src);
+                let range = live_range(block, &doc.ranges[..], ix, doc.ranges[ix].start, src);
                 let content = live_content(block, range, src, LiveMarks::default(), &t, &m);
                 assert_eq!(
                     content.runs.iter().map(|r| r.len).sum::<usize>(),
@@ -4534,7 +4563,7 @@ mod tests {
                 // 带选区(整块)也必须恰好铺满
                 let content = live_content(
                     block,
-                    live_range(block, &doc.ranges, ix, src.len(), src),
+                    live_range(block, &doc.ranges[..], ix, src.len(), src),
                     src,
                     LiveMarks { selection: Some(0..src.len()), marked: Some(src.len()..src.len()), search: Vec::new() },
                     &t,

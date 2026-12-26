@@ -5,10 +5,12 @@
 //! - 嵌套结构（列表嵌列表、引用套段落）用显式栈帧构建，不递归解析器；
 //! - 任务列表用行内文本 `☑ `/`☐ ` 前缀表达，渲染层据此隐藏项目符号。
 
+use std::cell::RefCell;
 use std::ops::Range;
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use pulldown_cmark::{
-    CodeBlockKind, Event, Options, Parser, Tag, TagEnd,
+    CodeBlockKind, Event, MetadataBlockKind, Options, Parser, Tag, TagEnd,
 };
 
 use crate::tr;
@@ -124,10 +126,60 @@ pub struct TableCells {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Document {
     pub blocks: Vec<Block>,
-    /// 各顶层块的源码字节区间（含块尾换行），与 `blocks` 下标一一对应。
+    /// 各顶层块的源码字节区间（含块尾换行），与 `blocks` 下标一一对应。区间从块本身起算，
+    /// 不含行首的缩进空白。
     pub ranges: Vec<Range<usize>>,
+    /// 下标 i 的块是不是第 i-1 块所在段的后半截：段落里的 `$$…$$` 会把一段拆成几块，碎块的
+    /// 区间是段落内部的碎片，单独解析对不上，要连着前一块整段解析。其余块都是 false。
+    pub continues: Vec<bool>,
     /// YAML frontmatter 之后的位置；没有 frontmatter 时为 0。
     pub meta_end: usize,
+}
+
+/// 旧文档的块索引：增量解析按它定位受影响的窗口。整篇解析结果（扁平数组）和按块惰性解析的
+/// 文档（分块区间表）各实现一份。
+pub trait BlockIndex {
+    fn len(&self) -> usize;
+    /// 第 `ix` 块的源码区间。
+    fn range(&self, ix: usize) -> Range<usize>;
+    /// 第 `ix` 块是不是前一块所在段的后半截。
+    fn continues(&self, ix: usize) -> bool;
+    /// 起点不超过 `byte` 的块数。
+    fn starts_until(&self, byte: usize) -> usize;
+    /// 终点不超过 `byte` 的块数。
+    fn ends_until(&self, byte: usize) -> usize;
+    /// 各块起点整体挪动 `shift` 之后，起点小于 `byte` 的块数。
+    fn starts_shifted_until(&self, shift: isize, byte: usize) -> usize;
+    /// 第 `ix` 块的起点挪动 `shift` 之后的位置。
+    fn shifted_start(&self, ix: usize, shift: isize) -> usize {
+        (self.range(ix).start as isize).wrapping_add(shift) as usize
+    }
+}
+
+impl BlockIndex for Document {
+    fn len(&self) -> usize {
+        self.ranges.len()
+    }
+
+    fn range(&self, ix: usize) -> Range<usize> {
+        self.ranges[ix].clone()
+    }
+
+    fn continues(&self, ix: usize) -> bool {
+        self.continues[ix]
+    }
+
+    fn starts_until(&self, byte: usize) -> usize {
+        self.ranges.partition_point(|r| r.start <= byte)
+    }
+
+    fn ends_until(&self, byte: usize) -> usize {
+        self.ranges.partition_point(|r| r.end <= byte)
+    }
+
+    fn starts_shifted_until(&self, shift: isize, byte: usize) -> usize {
+        self.ranges.partition_point(|r| (r.start as isize).wrapping_add(shift) < byte as isize)
+    }
 }
 
 /// 解析 Markdown 时打开的扩展：删除线、表格、任务列表、YAML frontmatter、脚注、公式。
@@ -165,6 +217,23 @@ pub fn parse(source: &str) -> Vec<Block> {
 /// 解析 markdown 源文本：文档树、顶层块区间、行内节点的源码区间在同一次事件流里产出，
 /// 三者不可能对不上。解析器宽松处理未闭合结构，绝不 panic。
 pub fn parse_document(source: &str) -> Document {
+    parse_events(source, events(source))
+}
+
+/// 解析不在文档开头的一段：没有 frontmatter 可认，按普通 Markdown 解析。
+fn parse_body(source: &str) -> Document {
+    parse_events(
+        source,
+        Events {
+        front: std::collections::VecDeque::new(),
+            inner: Parser::new_ext(source, body_options()).into_offset_iter(),
+            offset: 0,
+        },
+    )
+}
+
+/// 把事件流折成文档树。frontmatter 由事件流给成 MetadataBlock 事件（不产生块），这里只记它的终点。
+fn parse_events(source: &str, events: Events) -> Document {
     let mut document: Vec<Block> = Vec::new();
     let mut ranges: Vec<Range<usize>> = Vec::new();
     let mut stack: Vec<Frame> = Vec::new();
@@ -175,7 +244,7 @@ pub fn parse_document(source: &str) -> Document {
     let mut start = 0usize;
     let mut footnote_depth = 0usize;
 
-    for (event, span) in Parser::new_ext(source, parser_options()).into_offset_iter() {
+    for (event, span) in events {
         match &event {
             Event::Start(tag) if !matches!(tag, Tag::MetadataBlock(_)) => {
                 if matches!(tag, pulldown_cmark::Tag::FootnoteDefinition(_)) {
@@ -324,7 +393,8 @@ pub fn parse_document(source: &str) -> Document {
     hard_breaks_in_place(&mut document);
     math_brackets_in_place(&mut document, source);
     currency_guard_in_place(&mut document, source);
-    split_display_math(&mut document, &mut ranges);
+    let mut continues = vec![false; document.len()];
+    split_display_math(&mut document, &mut ranges, &mut continues);
     // 最后认 callout:先跑完上面的改写,标记行与正文里的公式、`<br>` 都已是最终形态
     rewrite_callouts_in_place(&mut document, source);
     debug_assert_eq!(document.len(), ranges.len(), "块数与区间数在改写后必须一致");
@@ -332,36 +402,175 @@ pub fn parse_document(source: &str) -> Document {
     let (mut document, mut ranges) = (document, ranges);
     document.shrink_to_fit();
     ranges.shrink_to_fit();
-    Document { blocks: document, ranges, meta_end }
+    Document { blocks: document, ranges, continues, meta_end }
+}
+
+/// 文档开头的 YAML frontmatter 到哪里结束（含结尾换行）；没有 frontmatter 时为 0。
+///
+/// pulldown 自己的 metadata 识别不限于文档开头：空行之后的 `---` 行后面只要再有一条
+/// `---` / `...` 行，中间的内容就整段被吞成 metadata——正文里拿 `---` 做分隔线、引用块里
+/// 画横线都会丢字。所以正文解析时关掉它（见 [`events`]），开头的 frontmatter 在这里按
+/// pulldown 的规矩单独认：顶格 `---` 开头，头一行内容不能空、也不能就是结尾，到顶格的
+/// `---` / `...` 行为止。
+pub fn frontmatter_end(source: &str) -> usize {
+    let mut lines = source.split_inclusive('\n');
+    let mut at = 0;
+    // 开头允许空行
+    loop {
+        let Some(line) = lines.next() else { return 0 };
+        if !is_blank_line(line) {
+            if !is_delim_line(line, b'-', true) {
+                return 0;
+            }
+            break;
+        }
+        at += line.len();
+    }
+    at += source[at..].find('\n').map_or(source.len() - at, |i| i + 1);
+    let mut first = true;
+    for line in lines {
+        let end = at + line.len();
+        if is_delim_line(line, b'-', false) || is_delim_line(line, b'.', false) {
+            // 头一行就是结尾：不算 frontmatter
+            return if first { 0 } else { end };
+        }
+        if first && is_blank_line(line) {
+            return 0;
+        }
+        first = false;
+        at = end;
+    }
+    0
+}
+
+/// 一行（带行尾换行）是不是空行：只含空格、制表符。
+fn is_blank_line(line: &str) -> bool {
+    line.trim_end_matches(['\n', '\r']).bytes().all(|b| matches!(b, b' ' | b'\t' | 0x0b | 0x0c))
+}
+
+/// 一行是不是 frontmatter 的定界线：`delim` 连着三个。开头那条后面只许跟空白，结尾那条
+/// 后面只许跟空格。
+fn is_delim_line(line: &str, delim: u8, opening: bool) -> bool {
+    let bytes = line.as_bytes();
+    bytes.len() >= 3
+        && bytes[..3] == [delim; 3]
+        && bytes[3..]
+            .iter()
+            .all(|&b| if opening { b.is_ascii_whitespace() } else { matches!(b, b' ' | b'\r' | b'\n') })
+}
+
+/// 屏幕与导出共用的解析事件流（带源码区间）：先交出文档开头的 YAML frontmatter（开始、
+/// 内容文字、结束三个事件），再从它的终点起解析正文。正文按普通 Markdown 解析。
+pub fn events(source: &str) -> Events<'_> {
+    let meta_end = frontmatter_end(source);
+    Events {
+        front: frontmatter_events(source, meta_end),
+        inner: Parser::new_ext(&source[meta_end..], body_options()).into_offset_iter(),
+        offset: meta_end,
+    }
+}
+
+/// 解析事件用的扩展：与 [`parser_options`] 相同，只是不认 metadata（frontmatter 由
+/// [`frontmatter_end`] 单独认，只认文档开头那一段）。
+fn body_options() -> Options {
+    let mut options = parser_options();
+    options.remove(Options::ENABLE_YAML_STYLE_METADATA_BLOCKS);
+    options
+}
+
+/// 文档开头 frontmatter 的三个事件：MetadataBlock 的开始、内容文字、结束。
+fn frontmatter_events(source: &str, meta_end: usize) -> std::collections::VecDeque<(Event<'_>, Range<usize>)> {
+    use pulldown_cmark::CowStr;
+    let mut front = std::collections::VecDeque::new();
+    if meta_end == 0 {
+        return front;
+    }
+    // 内容是两条定界线之间的各行；开头那条 `---` 前面可能还有空行
+    let open = source[..meta_end].find("---").unwrap_or(0);
+    let head = open + source[open..meta_end].find('\n').map_or(meta_end - open, |at| at + 1);
+    let tail = source[..meta_end].trim_end_matches('\n').rfind('\n').map_or(head, |at| at + 1).max(head);
+    let content = &source[head..tail];
+    // 换行符统一成 `\n`，与解析器给出的正文一致
+    let content = if content.contains("\r\n") {
+        CowStr::Boxed(content.replace("\r\n", "\n").into_boxed_str())
+    } else {
+        CowStr::Borrowed(content)
+    };
+    front.push_back((Event::Start(Tag::MetadataBlock(MetadataBlockKind::YamlStyle)), open..meta_end));
+    front.push_back((Event::Text(content), head..tail));
+    front.push_back((Event::End(TagEnd::MetadataBlock(MetadataBlockKind::YamlStyle)), open..meta_end));
+    front
+}
+
+/// [`events`] 的迭代器：先交出 frontmatter 的事件，再交出正文的事件；源码区间都是全文坐标。
+pub struct Events<'a> {
+    front: std::collections::VecDeque<(Event<'a>, Range<usize>)>,
+    inner: pulldown_cmark::OffsetIter<'a>,
+    offset: usize,
+}
+
+impl<'a> Iterator for Events<'a> {
+    type Item = (Event<'a>, Range<usize>);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if let Some(item) = self.front.pop_front() {
+            return Some(item);
+        }
+        let (event, span) = self.inner.next()?;
+        Some((event, span.start + self.offset..span.end + self.offset))
+    }
 }
 
 /// 文档里有没有全篇作用域的定义（脚注定义、引用式链接定义）。有就整篇解析：切片解析
 /// 拿不到全篇定义，别块里的 `[^1]` / `[foo][bar]` 会解不出来。粗扫即可——误报只是退回
-/// 全量解析（回到现状），漏报才会渲染错。先查 `]:` 这个快速子串，绝大多数文档扫一次
+/// 整篇解析（内存回到从前），漏报才会渲染错。先查 `]:` 这个快速子串，绝大多数文档扫一次
 /// 子串就返回。
 pub fn has_global_definitions(source: &str) -> bool {
-    if !source.contains("]:") {
+    source.contains("]:") && source.lines().any(is_definition_line)
+}
+
+/// 这一行是不是脚注定义 / 引用式链接定义的开头。定义从块的第一行起算，块可以在引用、
+/// 列表项里，所以先剥掉缩进和容器前缀再比。
+fn is_definition_line(line: &str) -> bool {
+    let indent = line.len() - line.trim_start_matches([' ', '\t']).len();
+    let mut t = line.trim_start_matches([' ', '\t']);
+    // 顶格缩进超过 3 格是代码块；容器里的缩进跟着容器走，不限
+    if indent > 3 && strip_container_prefix(t).is_none() {
         return false;
     }
-    source.lines().any(|line| {
-        let indent = line.len() - line.trim_start_matches([' ', '\t']).len();
-        if indent > 3 {
-            return false;
+    while let Some(rest) = strip_container_prefix(t) {
+        t = rest;
+    }
+    if t.starts_with("[^") {
+        return t.contains("]:");
+    }
+    // 引用式链接定义：`[label]: url`（label 里不能有内嵌 `[`——粗扫不较真）
+    if !t.starts_with('[') {
+        return false;
+    }
+    let Some(p) = t.find("]:") else { return false };
+    if t[1..p].contains('[') {
+        return false;
+    }
+    let rest = &t[p + 2..];
+    rest.starts_with(' ') || rest.starts_with('\t') || rest.starts_with('(')
+}
+
+/// 剥掉一层容器前缀（引用的 `>`、列表标记）及其后的空白；没有返回 None。
+fn strip_container_prefix<'a>(t: &'a str) -> Option<&'a str> {
+    if let Some(rest) = t.strip_prefix('>') {
+        return Some(rest.trim_start_matches([' ', '\t']));
+    }
+    let bytes = t.as_bytes();
+    let marker = match bytes.first()? {
+        b'-' | b'*' | b'+' => 1,
+        c if c.is_ascii_digit() => {
+            let digits = t.bytes().take_while(u8::is_ascii_digit).count();
+            if matches!(bytes.get(digits), Some(b'.') | Some(b')')) { digits + 1 } else { return None }
         }
-        let t = &line[indent..];
-        if t.starts_with("[^") {
-            return t.contains("]:");
-        }
-        // 引用式链接定义：行首 `[label]: url`（label 里不能有内嵌 `[`——粗扫不较真）
-        if t.starts_with('[')
-            && let Some(p) = t.find("]:")
-            && !t[1..p].contains('[')
-        {
-            let rest = &t[p + 2..];
-            return rest.starts_with(' ') || rest.starts_with('\t') || rest.starts_with('(');
-        }
-        false
-    })
+        _ => return None,
+    };
+    bytes.get(marker).is_some_and(|b| b.is_ascii_whitespace()).then(|| t[marker..].trim_start_matches([' ', '\t']))
 }
 
 /// 有没有独立成行的围栏定界符(``` / ~~~,≤3 空格缩进,3 个以上同字符)。
@@ -377,101 +586,123 @@ fn has_fence_line(text: &str) -> bool {
     })
 }
 
-/// 一段文本的结尾是不是停在未闭合的围栏代码块里；是的话返回那个围栏（字符, 最短闭合长度）。
-/// 围栏 = ≤3 空格缩进的 ``` / ~~~ 行；闭合 = 同字符、长度不小于开头、行内没有别的字符。
-fn fence_open_at_end(text: &str) -> Option<(char, usize)> {
-    let mut open: Option<(char, usize)> = None;
-    for line in text.lines() {
-        let indent = line.len() - line.trim_start_matches(' ').len();
-        if indent > 3 {
-            continue;
-        }
-        let t = &line[indent..];
-        let Some(c) = t.chars().next() else { continue };
-        if c != '`' && c != '~' {
-            continue;
-        }
-        let n = t.chars().take_while(|&ch| ch == c).count();
-        if n < 3 {
-            continue;
-        }
-        match open {
-            None => open = Some((c, n)),
-            Some((oc, on)) if oc == c && n >= on && t[n..].trim().is_empty() => open = None,
-            _ => {}
-        }
+/// 一行开头的围栏定界符（字符, 长度）：≤3 空格缩进、3 个以上同字符；反引号围栏的信息串里
+/// 不能再有反引号。不是围栏行返回 `None`。
+fn fence_of(line: &str) -> Option<(char, usize)> {
+    let indent = line.len() - line.trim_start_matches(' ').len();
+    if indent > 3 {
+        return None;
     }
-    open
+    let t = &line[indent..];
+    let c = t.chars().next()?;
+    if c != '`' && c != '~' {
+        return None;
+    }
+    let n = t.chars().take_while(|&ch| ch == c).count();
+    (n >= 3 && !(c == '`' && t[n..].contains('`'))).then_some((c, n))
 }
 
-/// 除文档已有的 frontmatter 对（`old_meta_end` 之前的那两个）之外，还有没有独立成行的
-/// `---`？有就可能被 pulldown 认成 metadata，切片解析对不上。
-fn extra_metadata_delimiters(source: &str, meta_end: usize) -> bool {
-    let mut seen = 0usize;
-    let mut past_front = meta_end == 0;
-    let mut at = 0usize;
-    for line in source.lines() {
-        at += line.len() + 1;
-        if line.trim_end() == "---" {
-            seen += 1;
-        }
-        if !past_front && at >= meta_end {
-            // 前 seen 个属于 frontmatter 对,从这行起重新数
-            past_front = true;
-            seen = 0;
-        }
+/// 解析结果 `piece`（切在 `window` 上）的最后一块是不是没闭合的围栏代码块——伸到切片末尾、
+/// 最后一行不是它的闭合围栏。是的话返回那个围栏（字符, 最短闭合长度）。
+/// 按解析结果判断,不按文本逐行数围栏:HTML 注释、缩进代码里长得像围栏的行不是围栏。
+fn code_open_at_end(piece: &Document, window: &str) -> Option<(char, usize)> {
+    let (Some(Block::Code { .. }), Some(last)) = (piece.blocks.last(), piece.ranges.last()) else {
+        return None;
+    };
+    if last.end != window.len() || last.is_empty() {
+        return None;
     }
-    if past_front && seen == 0 && meta_end > 0 {
-        // 上面从 meta_end 起重新数过了;走到这里说明 frontmatter 对之外没有 --- 行
-        return false;
+    // 区间不含行首空白，缩进代码块少了缩进就成了围栏行：从行首起看
+    let block = &window[line_start(window, last.start)..last.end];
+    let mut lines = block.lines();
+    let fence @ (fence_char, fence_len) = fence_of(lines.next()?)?;
+    // 闭合围栏在开头那一行之后：只有开头那一行的块（后面是空行或到头了）是没闭合的
+    let closed = lines.next_back().is_some_and(|last_line| {
+        fence_of(last_line).is_some_and(|(c, n)| c == fence_char && n >= fence_len)
+            && last_line.trim_start_matches(' ').trim_start_matches(fence_char).trim().is_empty()
+    });
+    (!closed).then_some(fence)
+}
+
+/// 一次编辑后重解析出来的"受影响窗口"：旧文档下标 `[head, tail_start)` 的块换成了
+/// `blocks`（源码区间已是编辑后全文的坐标）。窗口之后的块内容没变，只是整体平移了
+/// `delta` 字节。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Window {
+    pub head: usize,
+    pub tail_start: usize,
+    pub blocks: Vec<Block>,
+    /// 与 `blocks` 一一对应的源码区间。
+    pub ranges: Vec<Range<usize>>,
+    /// 与 `blocks` 一一对应的拆段标记（同 [`Document::continues`]）。
+    pub continues: Vec<bool>,
+    /// 这次编辑让全文长度变了多少（插入为正、删除为负）：窗口之后的块区间按它平移。
+    pub delta: isize,
+}
+
+/// 全篇作用域的信息，增量解析按它决定走窗口还是退全量。打开文档时扫一遍全文得到，
+/// 编辑后只看这次编辑碰到的行：定义只会被认成"多出来"而不是"没了"——删掉定义要等
+/// 下一次全量解析才发现，在那之前多走几次全量，结果不会错。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DocFlags {
+    /// 文档里有脚注定义或引用式链接定义：切片解析拿不到全篇定义，只能整篇解析。
+    pub global_definitions: bool,
+}
+
+impl DocFlags {
+    pub fn scan(source: &str) -> Self {
+        Self { global_definitions: has_global_definitions(source) }
     }
-    if meta_end == 0 {
-        seen >= 2
-    } else {
-        seen >= 1
+
+    /// 这次编辑之后更新：`source` 是编辑后的全文，`[edit_start, edit_end)` 是新插进来的文字。
+    pub fn after_edit(&mut self, source: &str, edit_start: usize, edit_end: usize) {
+        if self.global_definitions {
+            return;
+        }
+        // 定义只能从行首开始：把编辑碰到的首尾两行整行拿出来查一遍就够了
+        let start = source[..edit_start.min(source.len())].rfind('\n').map_or(0, |at| at + 1);
+        let end = source[edit_end.min(source.len())..].find('\n').map_or(source.len(), |at| edit_end + at + 1);
+        self.global_definitions = has_global_definitions(&source[start..end]);
     }
 }
 
-/// 块级增量解析：编辑后只重解析被编辑块及其相邻块的切片，拼回整篇；拿不准（frontmatter
-/// 动了、全篇作用域定义、围栏吞到窗口外、切片没对上账）就返回 `None`，调用方退回
-/// [`parse_document`] 全量。
+/// 块级增量解析的核心：编辑后只重解析"被编辑块及其相邻块"的切片，结果是一个 [`Window`]；
+/// 拿不准（frontmatter 动了、全篇作用域定义、围栏吞到窗口外、切片没对上账）就返回
+/// `None`，调用方退回全量。
 ///
-/// `source` 是编辑后的全文；`edit_start / removed_len / inserted_len` 描述这次编辑
-/// （编辑前 `[edit_start, edit_start + removed_len)` 被替换成 `inserted_len` 个字节）；
-/// `old_blocks / old_ranges / old_meta_end` 是编辑前全文解析的结果（调用方本来就为
-/// 高度表克隆了一份，这里借用，不再多拷）。
-pub fn parse_incremental(
+/// `source` 是编辑后的全文；`edit_start / removed_len / inserted` 描述这次编辑（编辑前
+/// `[edit_start, edit_start + removed_len)` 被替换成 `inserted`）；`old / old_meta_end`
+/// 是编辑前的块索引与 frontmatter 位置；`flags` 是编辑前缓存的 [`DocFlags`]（调用方
+/// 维护，省得每次编辑都把全文扫一遍）；`is_code` 回答旧文档第几块是不是围栏代码块
+/// （块按需解析的文档不把整篇块传进来）。
+pub fn parse_window(
     source: &str,
     edit_start: usize,
     removed_len: usize,
     inserted: &str,
-    old_blocks: &[Block],
-    old_ranges: &[Range<usize>],
+    old: &impl BlockIndex,
     old_meta_end: usize,
-) -> Option<Document> {
+    flags: DocFlags,
+    is_code: impl Fn(usize) -> bool,
+) -> Option<Window> {
     // frontmatter 动了：meta 区结构特殊，退全量
     if edit_start < old_meta_end {
         return None;
     }
     // 全篇作用域定义在：切片解析拿不到全篇定义，退全量
-    if has_global_definitions(source) {
+    if flags.global_definitions {
         return None;
     }
-    // 成对的 "---" 行 pulldown 会认成 YAML metadata（实测不限于文档开头，meta_end 会
-    // 指到天上去），切片解析对不上，退全量。单个 "---"（水平分隔线）没事
-    if extra_metadata_delimiters(source, old_meta_end) {
-        return None;
-    }
-    let old_count = old_ranges.len();
+    let old_count = old.len();
     if old_count == 0 {
         return None;
     }
     // 受影响窗口：起点 = 编辑点所在的块（编辑点落在块间空隙时取前一块——删空行会把
     // 相邻两块合并，窗口必须同时盖住两边）；终点 = 被删区域终点所在块
-    let head = old_ranges.partition_point(|r| r.start <= edit_start).checked_sub(1)?;
+    let head = old.starts_until(edit_start).checked_sub(1)?;
     let removed_end = edit_start.saturating_add(removed_len);
     // 区间左闭右开:end == removed_end 的块其字节整个落在被删区域内,必须在窗口里
-    let mut tail_start = old_ranges.partition_point(|r| r.end <= removed_end).min(old_count);
+    let mut tail_start = old.ends_until(removed_end).min(old_count);
     if tail_start <= head {
         tail_start = head + 1;
     }
@@ -481,87 +712,189 @@ pub fn parse_incremental(
     let delta = inserted.len() as isize - removed_len as isize;
     // 窗口两侧各多盖一块:编辑区擦着块边界时(删掉块间空行、在块首插入),相邻块会
     // 跟着融合或拆开,只盖被编辑块本身不够。多解析一块的代价可以忽略
-    let head = head.saturating_sub(1);
+    let mut head = head.saturating_sub(1);
     let mut tail_start = (tail_start + 1).min(old_count);
-    let window_start = old_ranges[head].start;
-    let mut window_end =
-        (old_ranges[tail_start - 1].end as isize + delta).max(window_start as isize) as usize;
-    if window_end > source.len() {
+    // 被拆开的段落整段进窗口：碎块单独解析对不上
+    while head > 0 && old.continues(head) {
+        head -= 1;
+    }
+    while tail_start < old_count && old.continues(tail_start) {
+        tail_start += 1;
+    }
+    // 切片两端都取行首：块的区间不含行首空白，缩进代码块少了它就成了段落。终点取窗口后
+    // 第一块的起点——它没被编辑碰到，只是整体平移了 delta；后面没有块就到全文末尾
+    let window_start = line_start(source, old.range(head).start);
+    let mut window_end = if tail_start < old_count {
+        line_start(source, old.shifted_start(tail_start, delta))
+    } else {
+        source.len()
+    };
+    if !(window_start..=source.len()).contains(&window_end) {
         return None;
     }
     // 编辑动了围栏定界符(``` / ~~~ 行):围栏是"吞到闭合"的有状态结构,动一个定界符会
     // 翻转其后所有围栏的开/闭角色,窗口外的旧块全不可信,退全量。删掉的原文拿不到,
     // 用"窗口里有没有 Code 块被删除区域擦到首尾定界符"做保守代理;打字打在围栏内容
-    // 中间不触发,代码块多的文档不受影响
+    // 中间不触发,代码块多的文档不受影响。删除区域整个在代码块前面(窗口多盖的前一块
+    // 是代码块)不算擦到
     if tail_start < old_count {
-        let removed_touches_fence = old_ranges[head..tail_start]
-            .iter()
-            .zip(&old_blocks[head..tail_start])
-            .any(|(r, b)| {
-                matches!(b, Block::Code { .. })
-                    && ((r.start >= edit_start && r.start < removed_end)
-                        // 删除区域得落在块内:整个在代码块前面(窗口多盖的前一块是代码块)不算擦到
-                        || (removed_end > r.end.saturating_sub(4) && edit_start < r.end))
-            });
+        let removed_touches_fence = (head..tail_start).any(|ix| {
+            let r = old.range(ix);
+            is_code(ix)
+                && ((r.start >= edit_start && r.start < removed_end)
+                    || (removed_end > r.end.saturating_sub(4) && edit_start < r.end))
+        });
         if has_fence_line(inserted) || removed_touches_fence {
             return None;
         }
     }
-    // 切片结尾停在未闭合围栏里：窗口外的内容会被吞进代码块。按同一个围栏的规格往后找
-    // 闭合行；找不到就等于吞到全文，退全量
-    if let Some((fence_char, fence_len)) = fence_open_at_end(&source[window_start..window_end]) {
-        let mut close = None;
-        let mut at = window_end;
-        for line in source[window_end..].lines() {
-            at += line.len() + 1;
-            let indent = line.len() - line.trim_start_matches(' ').len();
-            if indent > 3 {
-                continue;
-            }
-            let t = &line[indent..];
-            let n = t.chars().take_while(|&ch| ch == fence_char).count();
-            if n >= fence_len && t[n..].trim().is_empty() {
-                close = Some(at);
-                break;
-            }
-        }
-        let close = close?;
-        window_end = close;
-        if window_end > source.len() {
-            return None;
-        }
-        tail_start = old_ranges.partition_point(|r| r.start < window_end);
-    }
     // 切片解析：窗口起点必然在旧块边界上，围栏也不会开着进窗口（旧解析在此处是块起点），
     // 所以切片的解析结果与它在全文中的解析结果一致——除非有全篇定义（上面已守卫）
-    let slice = &source[window_start..window_end];
-    let mut piece = parse_document(slice);
-    // 对账：首块必须从切片起点开始；切片总得解析出块来；改写后块数与区间数一致
-    if piece.ranges.first().is_none_or(|r| r.start != 0) {
-                return None;
+    let mut piece;
+    loop {
+        piece = parse_slice(&source[window_start..window_end], window_start);
+        // 对账：首块必须从窗口头一块的旧位置开始；切片总得解析出块来
+        let lead = old.range(head).start - window_start;
+        if piece.ranges.first().is_none_or(|r| r.start != lead) || piece.blocks.is_empty() {
+            return None;
+        }
+        // 窗口已经伸到文末：围栏没闭合也是全文的真相
+        if tail_start == old_count {
+            break;
+        }
+        // 切片最后一块是 HTML 块且一直伸到切片末尾：它可能还没结束（没闭合的注释、<script>），
+        // 全文里会吞掉窗口外的内容，退全量
+        if matches!(piece.blocks.last(), Some(Block::RawHtml(_))) && piece.ranges.last().is_some_and(|r| r.end == window_end - window_start) {
+            return None;
+        }
+        // 切片最后一块是没闭合的围栏代码块:窗口外的内容会被吞进代码块,后面围栏的开/闭角色
+        // 也会跟着翻转。按同一个围栏的规格往后找闭合行,窗口伸到那里再解析一遍(下一轮接着
+        // 查);找不到就等于吞到全文,退全量。窗口每变一次长都要重查——伸进来一块就可能让
+        // 末尾又停进围栏里
+        if let Some((fence_char, fence_len)) = code_open_at_end(&piece, &source[window_start..window_end]) {
+            let mut close = None;
+            let mut at = window_end;
+            for line in source[window_end..].lines() {
+                at += line.len() + 1;
+                let indent = line.len() - line.trim_start_matches(' ').len();
+                if indent > 3 {
+                    continue;
+                }
+                let t = &line[indent..];
+                let n = t.chars().take_while(|&ch| ch == fence_char).count();
+                if n >= fence_len && t[n..].trim().is_empty() {
+                    close = Some(at);
+                    break;
+                }
+            }
+            // 闭合行所在的旧块整个进窗口（它可能在围栏后面还有内容），窗口终点照旧取其后
+            // 第一块的行首
+            let close = close?;
+            tail_start = old.starts_shifted_until(delta, close);
+            while tail_start < old_count && old.continues(tail_start) {
+                tail_start += 1;
+            }
+            window_end = if tail_start < old_count {
+                line_start(source, old.shifted_start(tail_start, delta))
+            } else {
+                source.len()
+            };
+            continue;
+        }
+        // 窗口最后一块"开着"（段落、列表、引用这类能接续行的块），后面又没有空行隔开：窗口外
+        // 下一块的头一行可能被它接走（懒续行、松散列表项、Setext 标题的文字行）。把下一块
+        // 连同它的拆段碎块收进来重解析，直到碰上闭合的块或空行为止。
+        // 隔了空行的只有列表还接得走下一块（换了记号宽度，带缩进的内容行、同记号新列表项
+        // 都可能并进来），脚注定义只接得走带缩进的续行；段落、引用、公式隔了空行就断
+        let Some(last) = piece.blocks.last() else {
+            break;
+        };
+        let open = matches!(
+            last,
+            Block::Paragraph(_) | Block::Math(_) | Block::List { .. } | Block::Quote(_) | Block::Callout { .. } | Block::FootnoteDefinition { .. }
+        );
+        if !open {
+            break;
+        }
+        let end = window_start + piece.ranges.last()?.end;
+        let gap = &source[end..window_end];
+        // 区间含行尾换行：区间终点之后的那一行就是下一块前的空行；不含时先跳过本行剩下的部分
+        let line_rest = if end > window_start && source.as_bytes()[end - 1] == b'\n' { 0 } else { gap.find('\n').map_or(gap.len(), |i| i + 1) };
+        let blank = gap[line_rest..].lines().next().is_some_and(|line| line.trim().is_empty());
+        let takes_next = match last {
+            Block::List { .. } => true,
+            Block::FootnoteDefinition { .. } => source[window_end..].starts_with([' ', '\t']),
+            _ => false,
+        };
+        if blank && !takes_next {
+            break;
+        }
+        tail_start += 1;
+        while tail_start < old_count && old.continues(tail_start) {
+            tail_start += 1;
+        }
+        window_end = if tail_start < old_count {
+            line_start(source, old.shifted_start(tail_start, delta))
+        } else {
+            source.len()
+        };
     }
-    if piece.blocks.is_empty() {
-                return None;
+    let shift = window_start as isize;
+    let mut blocks = piece.blocks;
+    shift_block_src_ranges(&mut blocks, shift);
+    let ranges = piece
+        .ranges
+        .iter()
+        .map(|r| (r.start as isize + shift) as usize..(r.end as isize + shift) as usize)
+        .collect();
+    Some(Window { head, tail_start, blocks, ranges, continues: piece.continues, delta })
+}
+
+/// `at` 所在行的行首。
+fn line_start(text: &str, at: usize) -> usize {
+    text[..at.min(text.len())].rfind('\n').map_or(0, |i| i + 1)
+}
+
+/// 解析全文里从 `start` 开始的一段。frontmatter 只可能在文档开头，这段不在开头就不认。
+fn parse_slice(slice: &str, start: usize) -> Document {
+    if start == 0 {
+        parse_document(slice)
+    } else {
+        parse_body(slice)
     }
-    // 拼回：前段原样 + 窗口新块 + 尾段克隆后平移；行内 src 窗口块挪到全文坐标、尾块平移 delta。
-    // 尾块克隆是每次编辑的主要代价（O(编辑点之后) 的深拷贝），但只是搬运既有数据，比全文重解析便宜
-    let mut tail = old_blocks[tail_start..].to_vec();
-    shift_block_src_ranges(&mut piece.blocks, window_start as isize);
+}
+
+/// 块级增量解析：在 [`parse_window`] 之上把窗口拼回整篇文档（前段原样 + 窗口 + 尾段平移）。
+/// 要遍历全部块的场合用它；按块惰性解析的文档只要窗口本身。
+pub fn parse_incremental(source: &str, edit_start: usize, removed_len: usize, inserted: &str, old: &Document) -> Option<Document> {
+    let window = parse_window(
+        source,
+        edit_start,
+        removed_len,
+        inserted,
+        old,
+        old.meta_end,
+        DocFlags::scan(source),
+        &|ix| matches!(old.blocks.get(ix), Some(Block::Code { .. })),
+    )?;
+    let Window { head, tail_start, mut blocks, ranges, continues, delta } = window;
+    // 尾段克隆后平移 delta
+    let mut tail = old.blocks[tail_start..].to_vec();
     shift_block_src_ranges(&mut tail, delta);
-    let mut blocks = Vec::with_capacity(head + piece.blocks.len() + tail.len());
-    blocks.extend_from_slice(&old_blocks[..head]);
-    blocks.append(&mut piece.blocks);
-    blocks.append(&mut tail);
-    let mut ranges = Vec::with_capacity(head + piece.ranges.len() + (old_count - tail_start));
-    ranges.extend_from_slice(&old_ranges[..head]);
-    for r in piece.ranges {
-        ranges.push(window_start + r.start..window_start + r.end);
-    }
-    for r in &old_ranges[tail_start..] {
-        let start = (r.start as isize + delta) as usize;
-        ranges.push(start..(r.end as isize + delta) as usize);
-    }
-    Some(Document { blocks, ranges, meta_end: old_meta_end })
+    let mut all = Vec::with_capacity(head + blocks.len() + tail.len());
+    all.extend_from_slice(&old.blocks[..head]);
+    all.append(&mut blocks);
+    all.append(&mut tail);
+    let shift = |r: &Range<usize>| (r.start as isize + delta) as usize..(r.end as isize + delta) as usize;
+    let mut all_ranges = Vec::with_capacity(all.len());
+    all_ranges.extend_from_slice(&old.ranges[..head]);
+    all_ranges.extend(ranges);
+    all_ranges.extend(old.ranges[tail_start..].iter().map(shift));
+    let mut all_continues = Vec::with_capacity(all.len());
+    all_continues.extend_from_slice(&old.continues[..head]);
+    all_continues.extend(continues);
+    all_continues.extend_from_slice(&old.continues[tail_start..]);
+    Some(Document { blocks: all, ranges: all_ranges, continues: all_continues, meta_end: old.meta_end })
 }
 
 /// 把一块内容里所有源码区间（行内节点的 `Text.src`、表格单元格区间）整体平移 `by`。
@@ -674,8 +1007,9 @@ fn split_paragraph_pieces(inlines: Vec<Inline>, full: Range<usize>) -> Vec<(Bloc
 /// 把段落里的 `$$…$$` 拆成独立的公式块。`ranges` 是与 `blocks` 一一对应的顶层块区间，
 /// 拆开段落时区间也跟着拆（Live Preview 与点击定位都靠它们对上源码）；容器内部没有区间，
 /// 递归进去只拆块。
-fn split_display_math(blocks: &mut Vec<Block>, ranges: &mut Vec<Range<usize>>) {
+fn split_display_math(blocks: &mut Vec<Block>, ranges: &mut Vec<Range<usize>>, continues: &mut Vec<bool>) {
     debug_assert_eq!(blocks.len(), ranges.len());
+    debug_assert_eq!(blocks.len(), continues.len());
     let mut ix = 0;
     while ix < blocks.len() {
         match blocks.get_mut(ix) {
@@ -716,6 +1050,9 @@ fn split_display_math(blocks: &mut Vec<Block>, ranges: &mut Vec<Range<usize>>) {
                 ranges.extend(new_ranges);
                 blocks.extend(tail_blocks);
                 ranges.extend(tail_ranges);
+                let tail_continues = continues.split_off(ix + 1);
+                continues.resize(ix + count, true);
+                continues.extend(tail_continues);
                 ix += count;
                 continue;
             }
@@ -935,6 +1272,27 @@ fn align_display(text: &Text, source: &str, mut reached: impl FnMut(usize, usize
     Some((display, at))
 }
 
+/// `&` 开头的实体写法（`&amp;`、`&#20013;`、`&#x1f600;`）在 `src` 里的记号;不是这种写法返回 `None`。
+fn entity_token(src: &str) -> Option<&str> {
+    let bytes = src.as_bytes();
+    let end = 1 + bytes[1..].iter().take_while(|b| b.is_ascii_alphanumeric() || **b == b'#').count();
+    (end > 1 && bytes.get(end) == Some(&b';')).then(|| &src[..end + 1])
+}
+
+/// 实体解码后显示几个字节。实体表在 pulldown 手里,不另抄一份: 把这一个记号单独交给它解析,
+/// 事件文本多长就显示多长（不认识的写法原样显示）。
+fn entity_display_len(token: &str) -> Option<usize> {
+    let mut len = 0;
+    for event in pulldown_cmark::Parser::new(token) {
+        match event {
+            pulldown_cmark::Event::Text(text) => len += text.len(),
+            pulldown_cmark::Event::Start(_) | pulldown_cmark::Event::End(_) => {}
+            _ => return None,
+        }
+    }
+    Some(len)
+}
+
 /// 把 `> [!NOTE]` 这类引用块改写成 Callout 块：首段的首个文本节点以标记开头才改，
 /// 标记后的内容是标题，这段剩下的行与其后的块都归正文。嵌套与列表 / 脚注里同样识别；
 /// 区间不变（Callout 占的还是整个引用块的区间）。
@@ -1091,27 +1449,6 @@ fn escaped_closer(source: &str, range: Range<usize>, pair: char) -> Option<(usiz
         at += 1;
     }
     None
-}
-
-/// `&` 开头的实体写法（`&amp;`、`&#20013;`、`&#x1f600;`）在 `src` 里的记号;不是这种写法返回 `None`。
-fn entity_token(src: &str) -> Option<&str> {
-    let bytes = src.as_bytes();
-    let end = 1 + bytes[1..].iter().take_while(|b| b.is_ascii_alphanumeric() || **b == b'#').count();
-    (end > 1 && bytes.get(end) == Some(&b';')).then(|| &src[..end + 1])
-}
-
-/// 实体解码后显示几个字节。实体表在 pulldown 手里,不另抄一份: 把这一个记号单独交给它解析,
-/// 事件文本多长就显示多长（不认识的写法原样显示）。
-fn entity_display_len(token: &str) -> Option<usize> {
-    let mut len = 0;
-    for event in pulldown_cmark::Parser::new(token) {
-        match event {
-            pulldown_cmark::Event::Text(text) => len += text.len(),
-            pulldown_cmark::Event::Start(_) | pulldown_cmark::Event::End(_) => {}
-            _ => return None,
-        }
-    }
-    Some(len)
 }
 
 /// 把 `\(...\)` / `\[...\]` 折成行内公式。内容取源码原文，显示文本包上 `$` / `$$`。
@@ -2313,8 +2650,14 @@ pub struct HeightTable {
     pub tail: f32,
 }
 
+/// 顶层块在版面里的高度：首块没有上边距，其余块带前距。
+pub fn top_block_height(block: &Block, m: &Metrics, width: f32, ix: usize, sizer: Sizer) -> f32 {
+    let ctx = EstCtx { first: ix == 0, prev_gap: ix > 0, in_container: false };
+    est_block_height(block, m, width, ctx, sizer)
+}
+
 impl HeightTable {
-    fn from_heights(heights: Vec<f32>, tail: f32) -> Self {
+    fn build_from(heights: Vec<f32>, tail: f32) -> Self {
         let mut prefix = Vec::with_capacity(heights.len() + 1);
         prefix.push(0.0);
         for h in &heights {
@@ -2330,6 +2673,15 @@ impl HeightTable {
         self.total = self.content_total + tail;
     }
 
+    /// 表里的条目数。
+    pub fn len(&self) -> usize {
+        self.heights.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.heights.is_empty()
+    }
+
     /// 按字符宽度估算:不依赖字体,任何大小的文档都瞬时完成。
     pub fn estimate(blocks: &[Block], m: &Metrics, width: f32) -> Self {
         Self::build(blocks, m, width, Sizer::estimated())
@@ -2337,15 +2689,22 @@ impl HeightTable {
 
     /// 按注入的折行计数器与图片尺寸建表。
     pub fn build(blocks: &[Block], m: &Metrics, width: f32, sizer: Sizer) -> Self {
-        let heights = blocks
-            .iter()
-            .enumerate()
-            .map(|(ix, block)| {
-                let ctx = EstCtx { first: ix == 0, prev_gap: ix > 0, in_container: false };
-                est_block_height(block, m, width, ctx, sizer)
-            })
-            .collect();
-        Self::from_heights(heights, 0.0)
+        let heights = blocks.iter().enumerate().map(|(ix, block)| top_block_height(block, m, width, ix, sizer)).collect();
+        Self::build_from(heights, 0.0)
+    }
+
+    /// 由逐块高度建表（`tail` 是文末留白）。
+    pub fn from_heights(heights: Vec<f32>, tail: f32) -> Self {
+        Self::build_from(heights, tail)
+    }
+
+    /// 只改其中几块的高度（公式排完了、图片尺寸读到了），其余照旧；前缀和重算一遍。
+    pub fn with_heights(old: &HeightTable, mut set: impl FnMut(usize, &mut f32)) -> Self {
+        let mut heights = old.heights.clone();
+        for (ix, height) in heights.iter_mut().enumerate() {
+            set(ix, height);
+        }
+        Self::build_from(heights, old.tail)
     }
 
     /// 编辑后增量重建:新旧文档逐块比较,头尾没变的块沿用旧高度,只重算中间变化的一段。
@@ -2377,17 +2736,32 @@ impl HeightTable {
             heights.push(est_block_height(&new_blocks[ix], m, width, ctx, sizer));
         }
         heights.extend_from_slice(&old.heights[n_old - tail..]);
-        Self::from_heights(heights, old.tail)
+        Self::build_from(heights, old.tail)
+    }
+
+    /// 编辑后按窗口更新：旧文档 `[head, tail_start)` 的块换成了 `new_heights` 这些块，
+    /// 其余块的内容没变、高度照旧。
+    pub fn splice(old: &HeightTable, head: usize, tail_start: usize, new_heights: Vec<f32>) -> Self {
+        let mut heights = Vec::with_capacity(old.heights.len() - (tail_start - head) + new_heights.len());
+        heights.extend_from_slice(&old.heights[..head]);
+        heights.extend(new_heights);
+        heights.extend_from_slice(&old.heights[tail_start..]);
+        Self::build_from(heights, old.tail)
     }
 
     /// 每行等高的表(目录列表用)。
     pub fn uniform(count: usize, row_h: f32) -> Self {
-        Self::from_heights(vec![row_h; count], 0.0)
+        Self::build_from(vec![row_h; count], 0.0)
     }
 
     /// 静态坐标里条目 ix 的起始高度。
     pub fn item_top(&self, ix: usize) -> f32 {
         self.prefix.get(ix.min(self.prefix.len().saturating_sub(1))).copied().unwrap_or(0.0)
+    }
+
+    /// 第 `ix` 块的高度（含上下留白）。
+    pub fn item_height(&self, ix: usize) -> f32 {
+        self.heights.get(ix).copied().unwrap_or(0.0)
     }
 
     /// 视口占总高的比例对应的滑块高度。
@@ -2420,6 +2794,18 @@ pub struct TocEntry {
     pub text: String,
 }
 
+/// 目录句柄：渲染闭包、滚动回调各持一份，编辑路径原地改写，读者加读锁。
+/// 锁只防并发读写；持锁时 panic 过（中毒）也照常读——目录是纯数据，最坏是旧了一帧。
+pub type TocHandle = Arc<RwLock<Vec<TocEntry>>>;
+
+pub fn toc_read(toc: &TocHandle) -> RwLockReadGuard<'_, Vec<TocEntry>> {
+    toc.read().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+pub fn toc_write(toc: &TocHandle) -> RwLockWriteGuard<'_, Vec<TocEntry>> {
+    toc.write().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// 收集文档顶层的标题（引用/列表内嵌套标题不进目录）。
 /// block_ix 是该标题在 `Vec<Block>` 里的下标，与滚动容器直接子元素一一对应。
 pub fn collect_headings(blocks: &[Block]) -> Vec<TocEntry> {
@@ -2433,11 +2819,875 @@ pub fn collect_headings(blocks: &[Block]) -> Vec<TocEntry> {
     toc
 }
 
+/// 编辑后按窗口原地更新目录:窗口 `[head, tail_start)` 里的标题换成 `window` 这些块里的标题,
+/// 窗口之后的条目块下标整体平移。返回 (换进来的条目在目录里的下标范围, 被换掉的条数);
+/// 窗口里的标题没变、后面的条目也不用挪时返回 `None`(目录照旧,列表不动)。
+///
+/// 就地改写而不是整表换新:目录可能有几万条,整表克隆、释放都要逐条动字符串,
+/// 每键几毫秒;原地只碰窗口里的那几条。
+pub fn splice_headings_in_place(
+    toc: &mut Vec<TocEntry>,
+    head: usize,
+    tail_start: usize,
+    new_count: usize,
+    window: &[Block],
+) -> Option<(Range<usize>, usize)> {
+    let delta = new_count as isize - (tail_start - head) as isize;
+    let (first, last) = (
+        toc.partition_point(|entry| entry.block_ix < head),
+        toc.partition_point(|entry| entry.block_ix < tail_start),
+    );
+    let mut fresh = collect_headings(window);
+    for entry in &mut fresh {
+        entry.block_ix += head;
+    }
+    if delta == 0 && fresh.len() == last - first && fresh[..] == toc[first..last] {
+        return None;
+    }
+    let fresh_len = fresh.len();
+    toc.splice(first..last, fresh);
+    if delta != 0 {
+        for entry in &mut toc[first + fresh_len..] {
+            entry.block_ix = (entry.block_ix as isize + delta) as usize;
+        }
+    }
+    Some((first..first + fresh_len, last - first))
+}
+
+/// 这一块里有没有公式（块级公式，或文字、表格、容器里的行内公式）。
+pub fn has_math(block: &Block) -> bool {
+    fn in_inlines(inlines: &[Inline]) -> bool {
+        inlines.iter().any(|inline| match inline {
+            Inline::Math(_) => true,
+            Inline::Strong(inner) | Inline::Emphasis(inner) | Inline::Strikethrough(inner) => in_inlines(inner),
+            Inline::Link { children, .. } => in_inlines(children),
+            _ => false,
+        })
+    }
+    fn in_blocks(blocks: &[Block]) -> bool {
+        blocks.iter().any(has_math)
+    }
+    match block {
+        Block::Math(_) => true,
+        Block::Heading { inlines, .. } | Block::Paragraph(inlines) => in_inlines(inlines),
+        Block::Quote(inner) | Block::FootnoteDefinition { blocks: inner, .. } => in_blocks(inner),
+        Block::Callout { title, body, .. } => in_inlines(title) || in_blocks(body),
+        Block::List { items, .. } => items.iter().any(|item| in_blocks(item)),
+        Block::Table { header, rows, .. } => {
+            header.iter().chain(rows.iter().flatten()).any(|cell| in_inlines(cell))
+        }
+        Block::Code { .. } | Block::Rule | Block::RawHtml(_) => false,
+    }
+}
+
+/// 编辑后按窗口更新"带某种特征的块"的下标表（带公式的块）：窗口 `[head, tail_start)` 里的
+/// 块换成了 `window` 这些，窗口之后的下标整体平移。就地改，没变化就一个字节都不动。结果升序。
+pub fn splice_marks(
+    marks: &mut Vec<usize>,
+    head: usize,
+    tail_start: usize,
+    window: &[Block],
+    marked: impl Fn(&Block) -> bool,
+) {
+    let delta = window.len() as isize - (tail_start - head) as isize;
+    let (first, last) = (
+        marks.partition_point(|&ix| ix < head),
+        marks.partition_point(|&ix| ix < tail_start),
+    );
+    let fresh: Vec<usize> = window
+        .iter()
+        .enumerate()
+        .filter(|(_, block)| marked(block))
+        .map(|(k, _)| head + k)
+        .collect();
+    if delta == 0 && fresh.len() == last - first && fresh[..] == marks[first..last] {
+        return;
+    }
+    let fresh_len = fresh.len();
+    marks.splice(first..last, fresh);
+    if delta != 0 {
+        for ix in &mut marks[first + fresh_len..] {
+            *ix = (*ix as isize + delta) as usize;
+        }
+    }
+}
+
+// ──────────────────── 惰性文档:顶层块按需解析 ────────────────────
+
+use crate::editor::SharedText;
+use std::rc::Rc;
+
+/// 分窗扫描时每个窗口的目标大小。窗口一解析完块就丢，打开大文档时的瞬时内存只有一个
+/// 窗口的块。
+const SCAN_WINDOW: usize = 256 * 1024;
+/// 已解析的块最多留这么多块、这么多源码字节；超了把离当前块远的丢掉（用到再解析，
+/// 一块几微秒）。
+const CACHE_BLOCKS: usize = 768;
+const CACHE_BYTES: usize = 4 << 20;
+/// 缓存槽位数（2 的幂）：块下标取模落槽，槽位数不随块数增长。
+const CACHE_SLOTS: usize = 1024;
+
+/// 区间表一片最多装多少个块（2048 × 17 字节 ≈ 35 KB）。
+const TABLE_CHUNK: usize = 2048;
+
+/// 各块源码区间的表，按块分片。
+///
+/// 编辑时只有被碰到的那一片重建（几千个块，不随文档大小变）；它后面的片只改"片首块
+/// 下标 / 片首起点"两个数字，片里的数据原样共享。片内存的是相对片首块起点的偏移。
+#[derive(Clone, Default)]
+pub struct RangeTable {
+    chunks: Arc<[Chunk]>,
+    len: usize,
+}
+
+#[derive(Clone)]
+struct Chunk {
+    /// 片首块的下标。
+    first_ix: usize,
+    /// 片首块在全文里的起点。
+    start: usize,
+    data: Arc<ChunkData>,
+}
+
+struct ChunkData {
+    ranges: Box<[Range<usize>]>,
+    continues: Box<[bool]>,
+}
+
+impl Chunk {
+    /// `ranges` 是全文坐标，`first_ix` 是其中第一块的下标。
+    fn new(first_ix: usize, ranges: &[Range<usize>], continues: &[bool]) -> Self {
+        let start = ranges.first().map_or(0, |r| r.start);
+        Self {
+            first_ix,
+            start,
+            data: Arc::new(ChunkData {
+                ranges: ranges.iter().map(|r| r.start - start..r.end - start).collect(),
+                continues: continues.iter().copied().collect(),
+            }),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.data.ranges.len()
+    }
+
+    fn range(&self, i: usize) -> Range<usize> {
+        let r = &self.data.ranges[i];
+        self.start + r.start..self.start + r.end
+    }
+}
+
+/// 区间整体挪 `by`。
+fn shift_range(r: Range<usize>, by: isize) -> Range<usize> {
+    ((r.start as isize + by) as usize)..((r.end as isize + by) as usize)
+}
+
+impl RangeTable {
+    /// 整张表一次建好（打开文档时用），按 [`TABLE_CHUNK`] 切片。
+    pub fn from_parts(ranges: Vec<Range<usize>>, continues: Vec<bool>) -> Self {
+        debug_assert_eq!(ranges.len(), continues.len());
+        let len = ranges.len();
+        let mut chunks = Vec::with_capacity(len.div_ceil(TABLE_CHUNK));
+        let mut at = 0;
+        for (part, flags) in ranges.chunks(TABLE_CHUNK).zip(continues.chunks(TABLE_CHUNK)) {
+            chunks.push(Chunk::new(at, part, flags));
+            at += part.len();
+        }
+        Self { chunks: chunks.into(), len }
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn chunk_of_ix(&self, ix: usize) -> usize {
+        self.chunks.partition_point(|c| c.first_ix <= ix) - 1
+    }
+
+    /// 第 `ix` 块的源码区间。
+    pub fn get(&self, ix: usize) -> Option<Range<usize>> {
+        if ix >= self.len {
+            return None;
+        }
+        let c = &self.chunks[self.chunk_of_ix(ix)];
+        Some(c.range(ix - c.first_ix))
+    }
+
+    pub fn first(&self) -> Option<Range<usize>> {
+        self.get(0)
+    }
+
+    /// 第 `ix` 块是不是前一块所在段的后半截。
+    pub fn continues(&self, ix: usize) -> Option<bool> {
+        if ix >= self.len {
+            return None;
+        }
+        let c = &self.chunks[self.chunk_of_ix(ix)];
+        Some(c.data.continues[ix - c.first_ix])
+    }
+
+    /// 数块：`end` 为假数起点、为真数终点，各块整体挪 `shift` 之后与 `byte` 比较
+    /// （`strict` 为真取小于，否则取不大于）。
+    fn count_until(&self, byte: usize, shift: isize, end: bool, strict: bool) -> usize {
+        let edge = |c: &Chunk, r: &Range<usize>| {
+            let at = if end { r.end } else { r.start };
+            c.start as isize + shift + at as isize
+        };
+        let before = |e: isize| if strict { e < byte as isize } else { e <= byte as isize };
+        let ci = self.chunks.partition_point(|c| before(edge(c, c.data.ranges.last().unwrap())));
+        let Some(c) = self.chunks.get(ci) else {
+            return self.len;
+        };
+        c.first_ix + c.data.ranges.partition_point(|r| before(edge(c, r)))
+    }
+
+    /// 起点不超过 `byte` 的块数。
+    pub fn starts_until(&self, byte: usize) -> usize {
+        self.count_until(byte, 0, false, false)
+    }
+
+    /// 终点不超过 `byte` 的块数。
+    pub fn ends_until(&self, byte: usize) -> usize {
+        self.count_until(byte, 0, true, false)
+    }
+
+    /// 各块起点整体挪动 `shift` 之后，起点小于 `byte` 的块数。
+    pub fn starts_shifted_until(&self, shift: isize, byte: usize) -> usize {
+        self.count_until(byte, shift, false, true)
+    }
+
+    /// 末尾追加一块（空文档补占位块用）。
+    fn push(&mut self, range: Range<usize>, continues: bool) {
+        let mut chunks: Vec<Chunk> = self.chunks.to_vec();
+        if let Some(last) = chunks.last_mut().filter(|c| c.len() < 2 * TABLE_CHUNK) {
+            let mut ranges = (0..last.len()).map(|i| last.range(i)).collect::<Vec<_>>();
+            let mut flags = last.data.continues.to_vec();
+            ranges.push(range);
+            flags.push(continues);
+            *last = Chunk::new(last.first_ix, &ranges, &flags);
+        } else {
+            chunks.push(Chunk::new(self.len, &[range], &[continues]));
+        }
+        self.len += 1;
+        self.chunks = chunks.into();
+    }
+
+    /// 把 `[head, tail_start)` 的旧块换成 `fresh`（新全文坐标），后面的块整体挪 `delta`。
+    /// 没被碰到的片原样共享，只有窗口所在的片（太小的话连同相邻一片）重建。
+    fn splice(
+        &self,
+        head: usize,
+        tail_start: usize,
+        fresh_ranges: Vec<Range<usize>>,
+        fresh_continues: Vec<bool>,
+        delta: isize,
+    ) -> Self {
+        debug_assert!(head <= tail_start && tail_start <= self.len);
+        debug_assert_eq!(fresh_ranges.len(), fresh_continues.len());
+        let removed = tail_start - head;
+        let count_delta = fresh_ranges.len() as isize - removed as isize;
+        let Some(last) = self.chunks.len().checked_sub(1) else {
+            return Self::from_parts(fresh_ranges, fresh_continues);
+        };
+        let a = if head < self.len { self.chunk_of_ix(head) } else { last };
+        let b = if tail_start > 0 { self.chunk_of_ix(tail_start - 1) } else { a };
+        let (mut lo, mut hi) = (a, b.max(a));
+        let merged_len = |lo: usize, hi: usize| {
+            self.chunks[hi].first_ix + self.chunks[hi].len() - self.chunks[lo].first_ix - removed + fresh_ranges.len()
+        };
+        // 并出来不足半片就把相邻的一片也并进来，免得片越碎越小
+        if merged_len(lo, hi) < TABLE_CHUNK / 2 && !(lo == 0 && hi == last) {
+            if hi < last {
+                hi += 1;
+            } else {
+                lo -= 1;
+            }
+        }
+        let m = merged_len(lo, hi);
+        // 合并区 = 首片中窗口前的部分 + 新块 + 末片中窗口后的部分（挪 delta）
+        let (first, last_c) = (&self.chunks[lo], &self.chunks[hi]);
+        let mut ranges = Vec::with_capacity(m);
+        let mut flags = Vec::with_capacity(m);
+        for i in 0..head - first.first_ix {
+            ranges.push(first.range(i));
+            flags.push(first.data.continues[i]);
+        }
+        ranges.extend_from_slice(&fresh_ranges);
+        flags.extend_from_slice(&fresh_continues);
+        for i in tail_start.saturating_sub(last_c.first_ix)..last_c.len() {
+            ranges.push(shift_range(last_c.range(i), delta));
+            flags.push(last_c.data.continues[i]);
+        }
+        debug_assert_eq!(ranges.len(), m);
+        // 两片以内存成一片；更多就均分成几片，每片不超过一片的量
+        let n = if m > 2 * TABLE_CHUNK { m.div_ceil(TABLE_CHUNK) } else { 1 };
+        let size = m.div_ceil(n);
+        let mut out = Vec::with_capacity(lo + n + (self.chunks.len() - hi - 1));
+        out.extend_from_slice(&self.chunks[..lo]);
+        let mut at = first.first_ix;
+        for (part, part_flags) in ranges.chunks(size).zip(flags.chunks(size)) {
+            out.push(Chunk::new(at, part, part_flags));
+            at += part.len();
+        }
+        for c in &self.chunks[hi + 1..] {
+            out.push(Chunk {
+                first_ix: (c.first_ix as isize + count_delta) as usize,
+                start: (c.start as isize + delta) as usize,
+                data: c.data.clone(),
+            });
+        }
+        Self { chunks: out.into(), len: (self.len as isize + count_delta) as usize }
+    }
+
+    /// 全部区间（测试对账用）。
+    #[cfg(test)]
+    fn all(&self) -> Vec<Range<usize>> {
+        (0..self.len).map(|ix| self.get(ix).unwrap()).collect()
+    }
+
+    /// 全部拆段标记（测试对账用）。
+    #[cfg(test)]
+    fn all_continues(&self) -> Vec<bool> {
+        self.chunks.iter().flat_map(|c| c.data.continues.iter().copied()).collect()
+    }
+}
+
+impl BlockIndex for RangeTable {
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn range(&self, ix: usize) -> Range<usize> {
+        self.get(ix).expect("块下标越界")
+    }
+
+    fn continues(&self, ix: usize) -> bool {
+        self.continues(ix).expect("块下标越界")
+    }
+
+    fn starts_until(&self, byte: usize) -> usize {
+        RangeTable::starts_until(self, byte)
+    }
+
+    fn ends_until(&self, byte: usize) -> usize {
+        RangeTable::ends_until(self, byte)
+    }
+
+    fn starts_shifted_until(&self, shift: isize, byte: usize) -> usize {
+        RangeTable::starts_shifted_until(self, shift, byte)
+    }
+}
+
+/// 能按下标取块区间的东西：扁平数组或分片的 [`RangeTable`]。
+pub trait BlockRanges {
+    fn get(&self, ix: usize) -> Option<Range<usize>>;
+}
+
+impl BlockRanges for [Range<usize>] {
+    fn get(&self, ix: usize) -> Option<Range<usize>> {
+        <[Range<usize>]>::get(self, ix).cloned()
+    }
+}
+
+impl BlockRanges for RangeTable {
+    fn get(&self, ix: usize) -> Option<Range<usize>> {
+        RangeTable::get(self, ix)
+    }
+}
+
+/// 文档的顶层块，按需解析。
+///
+/// 常驻的只有每块的源码区间（16 字节一块，分片存）和一个固定大小的解析缓存；块本身用到
+/// 哪个才把哪一块从源码里解析出来，结果放进有界的缓存。顶层块各自独立解析与整篇解析逐块
+/// 等价，前提是没有全篇作用域的定义（脚注、引用式链接）——有的话单独解析对不上，
+/// 这类文档整篇常驻（[`Blocks::eager`] 为真），内存与从前一样。
+///
+/// 克隆很便宜，而且克隆之间共用缓存：渲染层每帧克隆一份交给列表，帧里解析出来的块
+/// 留给后面的帧用，不会每帧把可视区的块重新解析一遍。
+pub struct Blocks {
+    source: SharedText,
+    ranges: Arc<RangeTable>,
+    meta_end: usize,
+    /// 与缓存里的世代一致，缓存里的块才对得上这份区间表；克隆只在本帧内用，编辑
+    /// 之后留下的旧克隆读不到缓存，也写不进去。
+    generation: u64,
+    /// 整篇常驻的块；惰性文档为 None。
+    eager: Rc<RefCell<Option<Arc<Vec<Block>>>>>,
+    cache: Rc<RefCell<Cache>>,
+}
+
+/// 缓存里的一格：块下标、源码字节数（淘汰时不必回查区间表）、块本身。
+#[derive(Clone)]
+struct Cached {
+    ix: usize,
+    bytes: u32,
+    block: Arc<Block>,
+}
+
+/// 解析结果的环形缓存：块下标取模落槽，槽位数固定（[`CACHE_SLOTS`]），不随块数增长；
+/// 下标相差槽位数整数倍的块共用一格，读的时候核对下标。
+#[derive(Default)]
+struct Cache {
+    slots: Vec<Option<Cached>>,
+    blocks: usize,
+    bytes: usize,
+    generation: u64,
+}
+
+impl Cache {
+    fn lookup(&self, ix: usize) -> Option<Arc<Block>> {
+        self.slots
+            .get(ix & (CACHE_SLOTS - 1))?
+            .as_ref()
+            .filter(|c| c.ix == ix)
+            .map(|c| c.block.clone())
+    }
+
+    /// 放一块进去，被它挤出去的那块返回给调用方（计数已经扣掉）。
+    fn insert(&mut self, ix: usize, bytes: usize, block: Arc<Block>) -> Option<Cached> {
+        if self.slots.is_empty() {
+            self.slots = vec![None; CACHE_SLOTS];
+        }
+        let bytes = bytes.min(u32::MAX as usize) as u32;
+        let prev = self.slots[ix & (CACHE_SLOTS - 1)].replace(Cached { ix, bytes, block });
+        match &prev {
+            Some(p) => self.bytes -= p.bytes as usize,
+            None => self.blocks += 1,
+        }
+        self.bytes += bytes as usize;
+        prev
+    }
+
+    /// 清空。
+    fn clear(&mut self) {
+        self.slots.clear();
+        self.blocks = 0;
+        self.bytes = 0;
+    }
+}
+
+impl Clone for Blocks {
+    fn clone(&self) -> Self {
+        Self {
+            source: self.source.clone(),
+            ranges: self.ranges.clone(),
+            meta_end: self.meta_end,
+            generation: self.generation,
+            eager: self.eager.clone(),
+            cache: self.cache.clone(),
+        }
+    }
+}
+
+impl Default for Blocks {
+    fn default() -> Self {
+        Self::empty(SharedText::default())
+    }
+}
+
+/// 不超过 `at` 的最大字符边界（`at` 可能落在多字节字符中间）。
+fn floor_boundary(text: &str, at: usize) -> usize {
+    let mut at = at.min(text.len());
+    while !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    at
+}
+
+/// `from` 所在的行起，第一处空行（只含空格、制表符或什么都没有）的行首；找不到返回 None。
+fn blank_line_at(text: &str, from: usize) -> Option<usize> {
+    let mut at = text[..floor_boundary(text, from)].rfind('\n').map_or(0, |i| i + 1);
+    while at < text.len() {
+        let end = text[at..].find('\n').map_or(text.len(), |i| at + i + 1);
+        if text[at..end].trim_matches([' ', '\t', '\n', '\r']).is_empty() {
+            return Some(at);
+        }
+        at = end;
+    }
+    None
+}
+
+/// `at` 所在行的下一行的行首；没有下一行返回 `text.len()`。
+fn next_line(text: &str, at: usize) -> usize {
+    let at = floor_boundary(text, at);
+    text[at..].find('\n').map_or(text.len(), |i| at + i + 1)
+}
+
+/// 按空行把全文切成若干窗口逐个解析，每个顶层块连同它的下标交给 `visit`，窗口解析完
+/// 块就丢。返回各块的源码区间、拆段标记与 frontmatter 的终点。
+///
+/// 窗口之间在顶层块边界上衔接。切点先取一处空行，再用"把最后一块和后面一块连起来
+/// 重解析一遍"核实最后一块还在原地结束——松散列表、缩进代码块、HTML 块里的空行不是
+/// 边界，核实不过就把窗口往后延；实在切不开返回 `None`，调用方整篇解析。
+fn scan_windows(
+    text: &str,
+    visit: &mut dyn FnMut(usize, &Block),
+) -> Option<(Vec<Range<usize>>, Vec<bool>, usize)> {
+    let (mut ranges, mut continues, mut meta_end, mut at, mut ix) = (Vec::new(), Vec::new(), 0, 0, 0);
+    while at < text.len() {
+        let mut end = blank_line_at(text, at + SCAN_WINDOW).filter(|blank| *blank > at).unwrap_or(text.len());
+        let mut next = blank_line_at(text, next_line(text, end));
+        let mut tries = 0;
+        let piece = loop {
+            let piece = parse_slice(&text[at..end], at);
+            // 窗口开头到头一块之间只能有空白（文档开头还许有 frontmatter）
+            let leading = piece.ranges.first().map_or(end - at, |r| r.start);
+            let starts_clean = if at == 0 {
+                text[piece.meta_end..leading].trim().is_empty()
+            } else {
+                text[at..at + leading].trim().is_empty()
+            };
+            // 窗口开头就有没认出来的东西：切点不是块边界
+            if !starts_clean {
+                return None;
+            }
+            if piece.ranges.is_empty() || end == text.len() {
+                break piece;
+            }
+            // 核实切点：最后一块后面接上再一块解析，它还在原地结束才算真边界
+            let Some(probe_end) = next else {
+                end = text.len();
+                continue;
+            };
+            let last = piece.ranges.last()?;
+            // 与按需解析同一切法：从最后一块所在行的行首起
+            let from = line_start(text, at + last.start);
+            let indent = at + last.start - from;
+            let probe = parse_slice(&text[from..probe_end], from);
+            if probe.ranges.first() == Some(&(indent..indent + last.len())) {
+                break piece;
+            }
+            tries += 1;
+            end = if tries > 8 { text.len() } else { probe_end };
+            next = blank_line_at(text, next_line(text, end));
+        };
+        if at == 0 {
+            meta_end = piece.meta_end;
+        }
+        let Document { ranges: part, blocks: parsed, continues: flags, .. } = piece;
+        for ((range, mut block), split) in part.into_iter().zip(parsed).zip(flags) {
+            // 块里的行内源码区间是窗口内的坐标，换成全文坐标再交出去
+            shift_block_src_ranges(std::slice::from_mut(&mut block), at as isize);
+            ranges.push(at + range.start..at + range.end);
+            continues.push(split);
+            visit(ix, &block);
+            ix += 1;
+        }
+        at = end;
+    }
+    Some((ranges, continues, meta_end))
+}
+
+impl Blocks {
+    fn empty(source: SharedText) -> Self {
+        Self {
+            source,
+            ranges: Arc::new(RangeTable::default()),
+            meta_end: 0,
+            generation: 0,
+            eager: Rc::new(RefCell::new(None)),
+            cache: Rc::new(RefCell::new(Cache::default())),
+        }
+    }
+
+    /// 区间表换了：旧克隆按旧下标读不到缓存，也写不进来。
+    fn invalidate(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.cache.borrow_mut().generation = self.generation;
+    }
+
+    fn current(&self) -> bool {
+        self.generation == self.cache.borrow().generation
+    }
+
+    /// 块整篇常驻的文档（带全篇定义时只能这样）。
+    pub fn from_document(doc: Document, source: SharedText) -> Self {
+        let mut blocks = Self::empty(source);
+        blocks.meta_end = doc.meta_end;
+        blocks.ranges = Arc::new(RangeTable::from_parts(doc.ranges, doc.continues));
+        *blocks.eager.borrow_mut() = Some(Arc::new(doc.blocks));
+        blocks
+    }
+
+    /// 打开文档：分窗扫一遍全文，边扫边把每个顶层块（连同下标）交给 `visit`（算高度、
+    /// 收目录、找图片地址），扫完即丢。带全篇定义的文档整篇常驻。
+    pub fn scan(source: SharedText, mut visit: impl FnMut(usize, &Block)) -> Self {
+        if has_global_definitions(&source) {
+            let doc = parse_document(&source);
+            for (ix, block) in doc.blocks.iter().enumerate() {
+                visit(ix, block);
+            }
+            return Self::from_document(doc, source);
+        }
+        let text = source.as_str();
+        let (ranges, continues, meta_end) = scan_windows(text, &mut visit).unwrap_or_else(|| {
+            let doc = parse_document(text);
+            for (ix, block) in doc.blocks.iter().enumerate() {
+                visit(ix, block);
+            }
+            (doc.ranges, doc.continues, doc.meta_end)
+        });
+        let mut blocks = Self::empty(source);
+        blocks.ranges = Arc::new(RangeTable::from_parts(ranges, continues));
+        blocks.meta_end = meta_end;
+        blocks
+    }
+
+    pub fn len(&self) -> usize {
+        self.ranges.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ranges.is_empty()
+    }
+
+    /// 各块的源码区间，与下标一一对应。
+    #[cfg(test)]
+    pub fn ranges(&self) -> Vec<Range<usize>> {
+        self.ranges.all()
+    }
+
+    /// 区间表的共享句柄（渲染层要用）。
+    pub fn ranges_handle(&self) -> Arc<RangeTable> {
+        self.ranges.clone()
+    }
+
+    /// 第 `ix` 块所在解析单元的头、尾下标：普通块就是它自己，被拆开的段落是连着的几块。
+    fn unit(&self, ix: usize) -> Range<usize> {
+        let mut first = ix;
+        while first > 0 && self.ranges.continues(first) == Some(true) {
+            first -= 1;
+        }
+        let mut last = ix + 1;
+        while last < self.ranges.len() && self.ranges.continues(last) == Some(true) {
+            last += 1;
+        }
+        first..last
+    }
+
+    pub fn meta_end(&self) -> usize {
+        self.meta_end
+    }
+
+    pub fn source(&self) -> &SharedText {
+        &self.source
+    }
+
+    /// 换一份全文（区间表与缓存不变）。编辑前先换成一个空的：全文的引用计数回到 1，
+    /// 缓冲区才能原地改，不必整篇复制；编辑完再把新全文换回来。
+    pub fn set_source(&mut self, source: SharedText) {
+        self.source = source;
+    }
+
+    /// 块是否整篇常驻（带全篇定义的文档）。
+    pub fn eager(&self) -> bool {
+        self.eager.borrow().is_some()
+    }
+
+    /// 取第 `ix` 块（解析结果留在缓存里，反复取不重复解析）。下标越界返回 None。
+    pub fn get(&self, ix: usize) -> Option<Arc<Block>> {
+        if ix >= self.ranges.len() {
+            return None;
+        }
+        let current = self.current();
+        if current && let Some(block) = self.cache.borrow().lookup(ix) {
+            return Some(block);
+        }
+        let eager = self.eager.borrow().clone();
+        let block = match eager {
+            Some(all) => Arc::new(all.get(ix)?.clone()),
+            None => self.parse_block(ix)?,
+        };
+        self.put(ix, block.clone());
+        Some(block)
+    }
+
+    /// 遍历全部块。整篇常驻的文档直接走一遍；惰性文档按窗口重新解析，不进缓存。
+    pub fn for_each(&self, mut visit: impl FnMut(usize, &Block)) {
+        if let Some(all) = self.eager.borrow().clone() {
+            for (ix, block) in all.iter().enumerate() {
+                visit(ix, block);
+            }
+            return;
+        }
+        // 空文档补的那个空段落块没有源码
+        if self.ranges.len() == 1 && self.ranges.get(0).is_some_and(|r| r.is_empty()) {
+            visit(0, &Block::Paragraph(Vec::new()));
+            return;
+        }
+        let mut ix = 0;
+        let _ = scan_windows(&self.source, &mut |_, block| {
+            visit(ix, block);
+            ix += 1;
+        });
+        debug_assert_eq!(ix, self.ranges.len(), "分窗扫描的块数应与区间数一致");
+    }
+
+    /// 编辑后把旧文档 `[head, tail_start)` 的块换成窗口里的新块；`source` 是编辑后的全文。
+    pub fn replace_window(&mut self, source: SharedText, window: Window) {
+        debug_assert!(self.eager.borrow().is_none(), "整篇常驻的文档不走窗口替换");
+        let Window { head, tail_start, blocks, ranges, continues, delta } = window;
+        self.ranges = Arc::new(self.ranges.splice(head, tail_start, ranges, continues, delta));
+        self.source = source;
+        // 缓存里的块按旧下标存：窗口前的原样留，窗口里的丢掉换成新解析的，窗口后的跟着
+        // 块一起挪下标（块里的行内源码区间也要平移；文本没挪位就什么都不用动）
+        let fresh = blocks.len();
+        let mut cache = self.cache.borrow_mut();
+        if cache.blocks > 0 {
+            let count_delta = fresh as isize - (tail_start as isize - head as isize);
+            let moved = std::mem::take(&mut cache.slots);
+            cache.blocks = 0;
+            cache.bytes = 0;
+            for Cached { ix, bytes, mut block } in moved.into_iter().flatten() {
+                // 旧下标换新下标：窗口里的丢掉，窗口前的原样留
+                let (ix, after) = match ix {
+                    ix if ix < head => (ix, false),
+                    ix if ix >= tail_start => ((ix as isize + count_delta) as usize, true),
+                    _ => continue,
+                };
+                if after && delta != 0 {
+                    shift_block_src_ranges(std::slice::from_mut(Arc::make_mut(&mut block)), delta);
+                }
+                cache.insert(ix, bytes as usize, block);
+            }
+        }
+        for (k, block) in blocks.into_iter().enumerate() {
+            let bytes = self.ranges.get(head + k).map_or(0, |r| r.len());
+            cache.insert(head + k, bytes, Arc::new(block));
+        }
+        drop(cache);
+        self.invalidate();
+    }
+
+    /// 空文档补一个空段落块，光标才有地方落。
+    pub fn ensure_nonempty(&mut self) {
+        if !self.ranges.is_empty() {
+            return;
+        }
+        if let Some(all) = self.eager.borrow_mut().as_mut() {
+            Arc::make_mut(all).push(Block::Paragraph(Vec::new()));
+        }
+        Arc::make_mut(&mut self.ranges).push(self.source.len()..self.source.len(), false);
+        {
+            let mut cache = self.cache.borrow_mut();
+            cache.clear();
+            cache.insert(0, 0, Arc::new(Block::Paragraph(Vec::new())));
+        }
+        self.invalidate();
+    }
+
+    /// 把第 `ix` 块解析出来（源码区间换算到全文坐标）。解析单元是它所在的整段（见
+    /// [`Blocks::unit`]）：从单元头一块所在行的行首起，到单元末一块的区间终点止——块的
+    /// 区间不含行首空白，缩进代码块少了它就成了段落。单元一起解析出来的几块都进缓存。
+    /// 切片解析出来与区间表对不上账时整篇解析一次，之后都从整篇里取。
+    fn parse_block(&self, ix: usize) -> Option<Arc<Block>> {
+        let unit = self.unit(ix);
+        let (first, last) = (unit.start, unit.end - 1);
+        let first_range = self.ranges.get(first)?;
+        // 空文档补的空段落块没有源码
+        if first_range.is_empty() {
+            return Some(Arc::new(Block::Paragraph(Vec::new())));
+        }
+        let from = line_start(&self.source, first_range.start);
+        let piece = parse_slice(&self.source[from..self.ranges.get(last)?.end], from);
+        let same = piece.ranges.len() == unit.len()
+            && piece.ranges.iter().zip(unit.clone()).all(|(got, k)| {
+                self.ranges.get(k).is_some_and(|want| *got == (want.start - from..want.end - from))
+            });
+        if !same {
+            let all = match self.eager.borrow().clone() {
+                Some(all) => all,
+                None => {
+                    let parsed = Arc::new(parse_document(&self.source).blocks);
+                    if self.current() {
+                        *self.eager.borrow_mut() = Some(parsed.clone());
+                    }
+                    parsed
+                }
+            };
+            return all.get(ix).cloned().map(Arc::new);
+        }
+        let blocks: Vec<Arc<Block>> = piece
+            .blocks
+            .into_iter()
+            .map(|mut block| {
+                shift_block_src_ranges(std::slice::from_mut(&mut block), from as isize);
+                Arc::new(block)
+            })
+            .collect();
+        for (k, block) in blocks.iter().enumerate() {
+            self.put(first + k, block.clone());
+        }
+        blocks.get(ix - first).cloned()
+    }
+
+    /// 把解析出来的一块放进缓存；留的块太多就把离它远的都丢掉。编辑之后留下的旧克隆
+    /// 不往里写（它手上的块对不上现在的区间表）。
+    fn put(&self, ix: usize, block: Arc<Block>) {
+        if !self.current() {
+            return;
+        }
+        let mut cache = self.cache.borrow_mut();
+        cache.insert(ix, self.ranges.get(ix).map_or(0, |r| r.len()), block);
+        if cache.blocks <= CACHE_BLOCKS && cache.bytes <= CACHE_BYTES {
+            return;
+        }
+        let keep = if cache.bytes > CACHE_BYTES { 16 } else { 64 };
+        let Cache { slots, blocks, bytes, .. } = &mut *cache;
+        for slot in slots.iter_mut() {
+            if slot.as_ref().is_some_and(|c| c.ix.abs_diff(ix) > keep) && let Some(c) = slot.take() {
+                *blocks -= 1;
+                *bytes -= c.bytes as usize;
+            }
+        }
+    }
+}
+
+impl BlockIndex for Blocks {
+    fn len(&self) -> usize {
+        self.ranges.len()
+    }
+
+    fn range(&self, ix: usize) -> Range<usize> {
+        self.ranges.get(ix).expect("块下标越界")
+    }
+
+    fn continues(&self, ix: usize) -> bool {
+        self.ranges.continues(ix).expect("块下标越界")
+    }
+
+    fn starts_until(&self, byte: usize) -> usize {
+        self.ranges.starts_until(byte)
+    }
+
+    fn ends_until(&self, byte: usize) -> usize {
+        self.ranges.ends_until(byte)
+    }
+
+    fn starts_shifted_until(&self, shift: isize, byte: usize) -> usize {
+        self.ranges.starts_shifted_until(shift, byte)
+    }
+}
+
 /// 把文档导出为纯文本（编辑菜单"复制全文"用）。
 pub fn document_to_plain_text(blocks: &[Block]) -> String {
     let mut out = String::new();
     for block in blocks {
-        match block {
+        push_plain_text(block, &mut out);
+    }
+    out.trim_end().to_string()
+}
+
+/// 一个顶层块的纯文本追加到 `out`（块按需解析的文档逐块调用）。
+pub fn push_plain_text(block: &Block, out: &mut String) {
+    {
+        {
+            match block {
             Block::Heading { inlines, .. } => {
                 out.push_str(&flatten_inlines(inlines));
                 out.push_str("\n\n");
@@ -2518,7 +3768,7 @@ pub fn document_to_plain_text(blocks: &[Block]) -> String {
             }
         }
     }
-    out.trim_end().to_string()
+    }
 }
 
 #[cfg(test)]
@@ -2627,9 +3877,7 @@ mod tests {
                         start,
                         rem,
                         ins,
-                        &old.blocks,
-                        &old.ranges,
-                        old.meta_end,
+                        &old,
                     ) {
                         assert_eq!(inc.blocks, full.blocks, "blocks 不一致（位置 {} 删 {} 插 {:?}）", start, rem, ins);
                         assert_eq!(inc.ranges, full.ranges, "ranges 不一致（位置 {} 删 {} 插 {:?}）", start, rem, ins);
@@ -2653,50 +3901,717 @@ mod tests {
         assert!(!has_global_definitions("纯文本没有任何定义"));
         // frontmatter 动了 → None
         let before = parse_document("---\ntitle: t\n---\n\n正文。");
-        assert!(parse_incremental("---\ntitle: x\n---\n\n正文。", 4, 1, "x", &before.blocks, &before.ranges, before.meta_end).is_none());
+        assert!(parse_incremental("---\ntitle: x\n---\n\n正文。", 4, 1, "x", &before).is_none());
         // 未闭合围栏吞到全文(没有闭合行) → None
+        let text = "零段。\n\n前一段。\n\n另一段。\n\n尾段。\n\n末段。";
+        let before = parse_document(text);
+        assert!(parse_incremental("零段。\n\n前一段。\n\n```开另一段。\n\n尾段。\n\n末段。", text.find("另一段").unwrap(), 0, "```开", &before).is_none());
+        // 窗口本来就盖到文末时,围栏没闭合也是全文的真相:按窗口解析的结果与全量一致
         let before = parse_document("前一段。\n\n另一段。");
-        assert!(parse_incremental("```开前一段。\n\n另一段。", 0, 0, "```开", &before.blocks, &before.ranges, before.meta_end).is_none());
+        let after = "```开前一段。\n\n另一段。";
+        let full = parse_document(after);
+        if let Some(inc) = parse_incremental(after, 0, 0, "```开", &before) {
+            assert_eq!(inc.blocks, full.blocks);
+            assert_eq!(inc.ranges, full.ranges);
+        }
         // 插入围栏行会翻转后面所有围栏的开/闭角色(奇偶性),末尾围栏变成未闭合 → 窗口
         // 扩到全文都找不到闭合,退全量——结果仍然正确,只是这一次击键慢
         let before = parse_document("前一段。\n\n```\ncode\n```\n\n尾段。");
         let after = "```开前一段。\n\n```\ncode\n```\n\n尾段。";
         let full = parse_document(after);
-        assert!(parse_incremental(after, 0, 0, "```开", &before.blocks, &before.ranges, before.meta_end).is_none());
+        assert!(parse_incremental(after, 0, 0, "```开", &before).is_none());
         // 后面还有一对围栏也一样:动了定界符就保守退全量(结果由全量保证正确)
         let before = parse_document("第一段\n\n```\n甲\n```\n\n```\n乙\n```\n\n尾段。");
         let after = "第```\n一段\n\n```\n甲\n```\n\n```\n乙\n```\n\n尾段。";
-        assert!(parse_incremental(after, 3, 0, "```\n", &before.blocks, &before.ranges, before.meta_end).is_none());
+        assert!(parse_incremental(after, 3, 0, "```\n", &before).is_none());
         // 围栏内容里正常打字(不碰定界符) → 走增量,结果与全量一致
         let before = parse_document("前一段。\n\n```\ncode\n```\n\n尾段。");
         let after = "前一段。\n\n```\nmore code\n```\n\n尾段。";
         let full = parse_document(after);
-        let inc = parse_incremental(after, 20, 0, "more ", &before.blocks, &before.ranges, before.meta_end)
+        let inc = parse_incremental(after, 20, 0, "more ", &before)
             .expect("围栏内容里打字就该走增量");
         assert_eq!(inc.blocks, full.blocks);
         assert_eq!(inc.ranges, full.ranges);
     }
 
+    fn block_kind(block: &Block) -> &'static str {
+        match block {
+            Block::Heading { .. } => "Heading",
+            Block::Paragraph(_) => "Paragraph",
+            Block::Code { .. } => "Code",
+            Block::Quote(_) => "Quote",
+            Block::Callout { .. } => "Callout",
+            Block::List { .. } => "List",
+            Block::Table { .. } => "Table",
+            Block::Rule => "Rule",
+            Block::RawHtml(_) => "RawHtml",
+            Block::FootnoteDefinition { .. } => "FootnoteDefinition",
+            Block::Math(_) => "Math",
+        }
+    }
+
+    /// 与编辑器同一条路径维护的惰性文档：全文、块索引、全篇定义标记。
+    struct Session {
+        text: String,
+        blocks: Blocks,
+        flags: DocFlags,
+    }
+
+    impl Session {
+        fn open(text: &str) -> Self {
+            Self { text: text.into(), blocks: Blocks::scan(text.to_string().into(), |_, _| {}), flags: DocFlags::scan(text) }
+        }
+
+        /// 与整篇解析逐项对账：块数、区间、frontmatter 终点、每一块（取到的可能是缓存里
+        /// 留下的那一块）、遍历顺序。
+        fn check(&self, note: &str) {
+            let full = parse_document(&self.text);
+            assert_eq!(self.blocks.len(), full.blocks.len(), "块数 {note}");
+            assert_eq!(self.blocks.meta_end(), full.meta_end, "frontmatter 终点 {note}");
+            assert_eq!(self.blocks.ranges(), &full.ranges[..], "块区间 {note}");
+            for (ix, expect) in full.blocks.iter().enumerate() {
+                assert_eq!(self.blocks.get(ix).as_deref(), Some(expect), "第 {ix} 块 {note}\n{}", self.text);
+            }
+            let mut walked = Vec::new();
+            self.blocks.for_each(|_, block| walked.push(block.clone()));
+            assert_eq!(walked, full.blocks, "遍历顺序 {note}");
+        }
+
+        /// 与 `Viewer::edit` 同一条路径：能走窗口就只换窗口里的块（返回 true），拿不准退回
+        /// 全量重扫。
+        fn edit(&mut self, start: usize, removed: usize, inserted: &str) -> bool {
+            let after = format!("{}{}{}", &self.text[..start], inserted, &self.text[start + removed..]);
+            let before = self.flags;
+            self.flags.after_edit(&after, start, start + inserted.len());
+            let window = (before == self.flags && !self.blocks.eager()).then(|| {
+                parse_window(
+                    &after,
+                    start,
+                    removed,
+                    inserted,
+                    &self.blocks,
+                    self.blocks.meta_end(),
+                    self.flags,
+                    &|ix| matches!(self.blocks.get(ix).as_deref(), Some(Block::Code { .. })),
+                )
+            });
+            self.text = after;
+            match window.flatten() {
+                Some(window) => {
+                    self.blocks.replace_window(self.text.clone().into(), window);
+                    true
+                }
+                None => {
+                    self.blocks = Blocks::scan(self.text.clone().into(), |_, _| {});
+                    self.flags = DocFlags::scan(&self.text);
+                    false
+                }
+            }
+        }
+
+        /// 这次编辑会盖到的窗口 `[head, tail_start)`（走不了窗口返回 `None`），不动文档。
+        fn window_span(&self, start: usize, removed: usize, inserted: &str) -> Option<(usize, usize)> {
+            let after = format!("{}{}{}", &self.text[..start], inserted, &self.text[start + removed..]);
+            let window = parse_window(
+                &after,
+                start,
+                removed,
+                inserted,
+                &self.blocks,
+                self.blocks.meta_end(),
+                self.flags,
+                &|ix| matches!(self.blocks.get(ix).as_deref(), Some(Block::Code { .. })),
+            )?;
+            Some((window.head, window.tail_start))
+        }
+    }
+
+    /// 渲染层每帧克隆一份文档：帧里按需解析出来的块要留在共用的缓存里，后面的帧直接
+    /// 取；编辑之后还攥在手里的旧克隆读不到缓存、也写不进去，不会把旧块塞给新文档。
+    #[test]
+    fn block_cache_is_shared_between_clones() {
+        let mut session = Session::open("# 标题\n\n第一段。\n\n第二段。\n\n第三段。");
+        let frame = session.blocks.clone();
+        let parsed = frame.get(1).expect("第 1 块该在");
+        assert!(Arc::ptr_eq(&parsed, &session.blocks.get(1).unwrap()), "克隆里解析的块要留给原件");
+        assert!(Arc::ptr_eq(&parsed, &session.blocks.clone().get(1).unwrap()), "下一帧不该重新解析");
+        assert_eq!(frame.get(9), None, "越界返回 None");
+
+        // 第一段开头插一个字：旧克隆还按旧区间表取块
+        let stale = session.blocks.clone();
+        let at = session.text.find("第一段").expect("找得到第一段");
+        assert!(session.edit(at, 0, "改"));
+        let old = stale.get(1).unwrap();
+        let new = session.blocks.get(1).unwrap();
+        assert_eq!(old, parsed, "旧克隆看到的是编辑前的块");
+        assert_ne!(old, new, "原件看到的是编辑后的块");
+        assert_eq!(session.blocks.get(1).unwrap(), new, "旧克隆取过的块不会盖掉新块");
+        for ix in 0..session.blocks.len() {
+            assert!(!Arc::ptr_eq(&old, &session.blocks.get(ix).unwrap()), "第 {ix} 块不该是旧克隆写进来的");
+        }
+        session.check("旧克隆取过块之后");
+    }
+
+    /// 分片区间表与扁平模型对账：逐块取、按起点/终点数块（含整体平移）、分片大小的不变量。
+    #[test]
+    fn range_table_matches_flat_model() {
+        let src: String = (0..5200).map(|i| format!("段落 {i}。\n\n")).collect();
+        let full = parse_document(&src);
+        let table = RangeTable::from_parts(full.ranges.clone(), full.continues.clone());
+        let flat_starts = |byte: usize| full.ranges.partition_point(|r| r.start <= byte);
+        let flat_ends = |byte: usize| full.ranges.partition_point(|r| r.end <= byte);
+        let mut bytes: Vec<usize> = vec![0, src.len() + 5];
+        for r in &full.ranges {
+            bytes.extend([r.start, r.start.saturating_sub(1), r.start + 1, r.end, r.end.saturating_sub(1)]);
+        }
+        for byte in bytes {
+            assert_eq!(table.starts_until(byte), flat_starts(byte), "起点计数 byte={byte}");
+            assert_eq!(table.ends_until(byte), flat_ends(byte), "终点计数 byte={byte}");
+        }
+        for shift in [-300isize, -1, 0, 7, 5000] {
+            let flat = full.ranges.partition_point(|r| (r.start as isize + shift) < 12345isize);
+            assert_eq!(table.starts_shifted_until(shift, 12345), flat, "平移 {shift}");
+        }
+        for ix in 0..=table.len() {
+            assert_eq!(table.get(ix), full.ranges.get(ix).cloned(), "区间 {ix}");
+            assert_eq!(table.continues(ix), full.continues.get(ix).copied(), "拆段 {ix}");
+        }
+        assert_eq!(table.first(), Some(full.ranges[0].clone()));
+        check_chunks(&table);
+        let empty = RangeTable::default();
+        assert_eq!((empty.len(), empty.get(0), empty.first(), empty.starts_until(9), empty.ends_until(9)), (0, None, None, 0, 0));
+    }
+
+    /// 分片不变量：片首下标首尾相接，末片之前的片不小于半片、任何片不超过两片。
+    fn check_chunks(table: &RangeTable) {
+        let mut at = 0;
+        for (i, c) in table.chunks.iter().enumerate() {
+            assert_eq!(c.first_ix, at, "第 {i} 片的首下标");
+            assert!(c.len() > 0, "没有空气片");
+            assert!(c.len() <= 2 * TABLE_CHUNK, "第 {i} 片太大 {}", c.len());
+            if i + 1 < table.chunks.len() {
+                assert!(c.len() >= TABLE_CHUNK / 2, "第 {i} 片太小 {}", c.len());
+            }
+            at += c.len();
+        }
+        assert_eq!(at, table.len());
+    }
+
+    /// 随机差分：几千次 `splice`（窗口位置、新块数、文本增减都随机），每一步与扁平模型
+    /// 逐块对账并查分片不变量；窗口后面的片必须原样共享（数据没有重建）。
+    #[test]
+    fn range_table_splice_matches_flat_model() {
+        let src: String = (0..5200).map(|i| format!("段落 {i}。\n\n")).collect();
+        let full = parse_document(&src);
+        let mut table = RangeTable::from_parts(full.ranges.clone(), full.continues.clone());
+        let (mut model, mut flags) = (full.ranges.clone(), full.continues.clone());
+        let mut state = 0x20261226u64;
+        let mut rand = move || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((state >> 33) as usize) % (1 << 30)
+        };
+        let mut shared_tail_checks = 0;
+        for step in 0..3000 {
+            let len = model.len();
+            let head = rand() % (len + 1);
+            let tail_start = (head + rand() % 60).min(len);
+            // 新块从窗口起点（或前一块的终点）接着排
+            let mut at = model[..head].last().map_or(0, |r| r.end + 1);
+            let mut fresh = Vec::new();
+            for _ in 0..rand() % 70 {
+                fresh.push(at..at + 1 + rand() % 40);
+                at = fresh.last().unwrap().end + 1;
+            }
+            let mut fresh_flags: Vec<bool> = (0..fresh.len()).map(|_| rand() % 4 == 0).collect();
+            // 窗口后面的块挪到新块后面
+            let delta = if tail_start < len { at as isize - model[tail_start].start as isize } else { 0 };
+            let shift = |r: &Range<usize>| shift_range(r.clone(), delta);
+            let expect: Vec<Range<usize>> = model[..head]
+                .iter()
+                .cloned()
+                .chain(fresh.iter().cloned())
+                .chain(model[tail_start..].iter().map(shift))
+                .collect();
+            let expect_flags: Vec<bool> =
+                flags[..head].iter().chain(fresh_flags.iter()).chain(&flags[tail_start..]).copied().collect();
+            // 窗口整片在一块里、并出来够大：后面的片不该重建
+            let b = if tail_start > 0 { table.chunk_of_ix(tail_start - 1) } else { 0 };
+            let expect_shared = table.chunk_of_ix(head) == b
+                && table.chunks[b].len() - (tail_start - head) + fresh.len() >= TABLE_CHUNK / 2
+                && b + 1 < table.chunks.len();
+            let count_delta = expect.len() as isize - len as isize;
+            let next = table.splice(head, tail_start, std::mem::take(&mut fresh), std::mem::take(&mut fresh_flags), delta);
+            assert_eq!(next.len(), expect.len(), "块数 step={step}");
+            assert_eq!(next.all(), expect, "区间 step={step}");
+            assert_eq!(next.all_continues(), expect_flags, "拆段 step={step}");
+            check_chunks(&next);
+            if expect_shared {
+                let tail = table.chunks.len() - b - 1;
+                for (o, n) in table.chunks[b + 1..].iter().zip(&next.chunks[next.chunks.len() - tail..]) {
+                    assert!(Arc::ptr_eq(&o.data, &n.data), "窗口后面的片要原样共享 step={step}");
+                    assert_eq!((n.first_ix, n.start), ((o.first_ix as isize + count_delta) as usize, (o.start as isize + delta) as usize));
+                }
+                shared_tail_checks += 1;
+            }
+            for _ in 0..8 {
+                let byte = rand() % (at + 50);
+                assert_eq!(next.starts_until(byte), expect.partition_point(|r| r.start <= byte), "起点 step={step}");
+                assert_eq!(next.ends_until(byte), expect.partition_point(|r| r.end <= byte), "终点 step={step}");
+                let ix = rand() % (expect.len() + 2);
+                assert_eq!(next.get(ix), expect.get(ix).cloned(), "取块 step={step}");
+            }
+            table = next;
+            model = expect;
+            flags = expect_flags;
+        }
+        assert!(shared_tail_checks > 1000, "共享检查要真的覆盖到：{shared_tail_checks}");
+        // 末尾追加（空文档补占位块的路径）
+        let mut table = RangeTable::default();
+        for i in 0..3 {
+            table.push(i * 10..i * 10 + 5, i == 1);
+        }
+        assert_eq!(table.all(), vec![0..5, 10..15, 20..25]);
+        assert_eq!(table.all_continues(), vec![false, true, false]);
+    }
+
+    /// 环形缓存：下标相差槽位数整数倍的块共用一格，取出来仍是对的块；解析过的块数有上界，
+    /// 槽位数不随块数增长；编辑后窗口前后的块按新下标还能命中。
+    #[test]
+    fn block_cache_ring_is_bounded_and_correct() {
+        let src: String = (0..3000).map(|i| format!("第 {i} 段：**加粗** `代码`。\n\n")).collect();
+        let full = parse_document(&src);
+        let mut session = Session::open(&src);
+        for ix in (0..2000).chain([1024, 0, 2048, 1024, 1, 2999]) {
+            assert_eq!(session.blocks.get(ix).as_deref(), Some(&full.blocks[ix]), "第 {ix} 块");
+        }
+        {
+            let cache = session.blocks.cache.borrow();
+            assert!(cache.blocks <= CACHE_BLOCKS, "留的块有上界：{}", cache.blocks);
+            assert!(cache.bytes <= CACHE_BYTES, "留的字节有上界：{}", cache.bytes);
+            assert!(cache.slots.len() <= CACHE_SLOTS, "槽位数不随块数增长");
+            let live: Vec<_> = cache.slots.iter().flatten().collect();
+            assert_eq!(live.len(), cache.blocks, "块数计数与槽里的一致");
+            assert_eq!(live.iter().map(|c| c.bytes as usize).sum::<usize>(), cache.bytes, "字节计数与槽里的一致");
+            assert!(live.iter().all(|c| c.ix < session.blocks.len()));
+        }
+        // 留几块在缓存里：窗口前的、窗口里的、窗口后的、离得远的各一个
+        for ix in [1400, 1499, 1500, 1700, 2500] {
+            session.blocks.get(ix);
+        }
+        let cached = |session: &Session, ix: usize| session.blocks.cache.borrow().lookup(ix);
+        let before = |ix| cached(&session, ix).unwrap_or_else(|| panic!("第 {ix} 块该在缓存里"));
+        let (old_1400, old_1499, old_1700) = (before(1400), before(1499), before(1700));
+        let at = session.text.find("第 1500 段").unwrap();
+        // 编辑后：窗口后面的块挪了 3 个字节，缓存里那些块的内联区间要跟着挪
+        assert!(session.edit(at, 0, "新"), "要走到窗口路径");
+        assert!(Arc::ptr_eq(&cached(&session, 1400).unwrap(), &old_1400), "窗口前的块原样留着");
+        let fresh = cached(&session, 1499).expect("窗口里换成了新解析的块");
+        assert!(!Arc::ptr_eq(&fresh, &old_1499), "窗口里的旧块丢掉了");
+        let moved = cached(&session, 1700).expect("挪了位的块留在了缓存里");
+        assert!(!Arc::ptr_eq(&moved, &old_1700), "挪了位的块换了新对象");
+        assert!(Arc::ptr_eq(&moved, &session.blocks.get(1700).unwrap()), "第 1700 块直接命中缓存");
+        assert!(cached(&session, 2500).is_some(), "更远的块也留下来了");
+        let ix = session.blocks.starts_until(session.text.find("第 1700 段").unwrap()) - 1;
+        assert_eq!(ix, 1700);
+        assert_eq!(session.blocks.get(ix).as_deref(), Some(&full.blocks[1700]));
+        session.check("环形缓存编辑后");
+    }
+
+    /// 窗口必须有界：空行隔开的块互不牵连，编辑点落在长文档中间时窗口只盖两侧相邻的几块，
+    /// 不往后铺到全文末尾（否则每次击键都是全文的代价）。
+    #[test]
+    fn window_stops_at_blank_lines() {
+        let src: String = (0..2000)
+            .flat_map(|i| [format!("## 第 {i} 节\n\n"), format!("第 {i} 段：**加粗** `代码`。\n\n"), format!("- 第 {i} 项甲\n- 第 {i} 项乙\n\n")])
+            .collect();
+        let mut session = Session::open(&src);
+        for (needle, insert) in [("第 1000 段", "新"), ("- 第 1000 项甲", "新"), ("## 第 1000 节", "新"), ("第 1000 段", "\n\n\n")] {
+            let at = session.text.find(needle).unwrap();
+            let (head, tail) = session.window_span(at, 0, insert).expect("要走到窗口路径");
+            assert!(tail - head <= 5, "{needle} 插 {insert:?} 的窗口 [{head}, {tail}) 太大");
+            assert!(session.edit(at, 0, insert), "要走到窗口路径");
+        }
+        session.check("长文档中间编辑后");
+    }
+
+    /// 代码块后面紧跟的那一块里打字必须走窗口：窗口多盖的前一块是代码块，围栏守卫不能把
+    /// "删除区域整个在代码块前面"当成擦到了闭合围栏——技术文档里"代码块后面接一段文字"
+    /// 到处都是，在那里打字每键都退全量的话，增量解析等于没有。
     #[test]
     fn typing_after_a_code_block_keeps_the_window() {
-        // 代码块后面紧跟的那一块里打字必须走增量:窗口多盖的前一块是代码块,围栏守卫不能把
-        // "删除区域整个在代码块前面"当成擦到了闭合围栏——技术文档里"代码块后面接一段文字"
-        // 到处都是,在那里打字每键都退全量的话,增量解析等于没有
-        let text = "前文一段。\n\n```rust\nfn a() {}\n```\n\n## 代码块后面的标题\n\n代码块后面的段落。\n\n尾段。\n";
-        let before = parse_document(text);
-        for (needle, skip) in [("## 代码块后面的标题", 3), ("代码块后面的段落", 0), ("尾段", 0)] {
-            let at = text.find(needle).unwrap() + skip;
-            let after = format!("{}x{}", &text[..at], &text[at..]);
-            let inc = parse_incremental(&after, at, 0, "x", &before.blocks, &before.ranges, before.meta_end)
-                .unwrap_or_else(|| panic!("在 {needle:?} 里打字要走增量"));
-            let full = parse_document(&after);
-            assert_eq!(inc.blocks, full.blocks, "{needle:?}");
-            assert_eq!(inc.ranges, full.ranges, "{needle:?}");
+        let text = "前文一段。\n\n```rust\nfn a() {}\n```\n\n## 代码块后面的标题\n\n代码块后面的段落。\n\n> 后面的引用\n";
+        let mut session = Session::open(text);
+        for (needle, skip, name) in [("## 代码块后面的标题", 3, "标题"), ("代码块后面的段落", 3, "段落"), ("> 后面的引用", 2, "引用")] {
+            let at = session.text.find(needle).unwrap();
+            assert!(session.edit(at, 0, "x"), "在 {name}开头打字要走窗口");
+            session.check(&format!("在 {name}开头打了一个字"));
+            assert!(session.edit(at, 1, ""), "删掉 {name}开头的字要走窗口");
+            session.check("删掉");
+            assert!(session.edit(at + skip, 0, "y"), "在 {name}文字里打字要走窗口");
+            session.check(&format!("在 {name}文字里打了一个字"));
+            assert!(session.edit(at + skip, 1, ""), "删掉 {name}文字里的字要走窗口");
+            session.check("删掉");
         }
-        // 真的动到闭合围栏(从代码块内容一路删过闭合行)才退全量
-        let inside = text.find("fn a() {}\n").unwrap() + "fn a() {}\n".len();
-        let after = format!("{}{}", &text[..inside], &text[inside + 4..]);
-        assert!(parse_incremental(&after, inside, 4, "", &before.blocks, &before.ranges, before.meta_end).is_none());
+        // 真的动到围栏才退全量：从代码块内容一路删过闭合行
+        let close = session.text.find("```\n\n## 代码块后面的标题").unwrap();
+        let inside = session.text.find("fn a() {}\n").unwrap() + "fn a() {}\n".len();
+        assert!(!session.edit(inside, close + 3 - inside, ""), "删掉闭合围栏要退全量");
+        session.check("删掉闭合围栏后");
+    }
+
+    /// 目录按窗口拼接的结果要与"编辑后整篇重新收集"逐条一致（文字和块下标），换进来的条目
+    /// 范围要正好盖住窗口里的标题——目录宽度缓存按这个范围只重量那几条。
+    #[test]
+    fn toc_splice_matches_a_fresh_collect() {
+        let mut state = 0x1226u64;
+        let mut rand = move || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((state >> 33) as usize) % (1 << 30)
+        };
+        let inserts = ["x", "中", "\n", "\n\n", "# ", "## ", "### ", "```\n", "- "];
+        let (mut spliced, mut unchanged) = (0usize, 0usize);
+        for doc_ix in 0..10 {
+            let mut src = String::new();
+            for i in 0..80 {
+                src.push_str(&match rand() % 5 {
+                    0 => format!("## 第 {i} 节：标题\n\n"),
+                    1 => format!("段落 {i}，带 **粗** 和 `代码`。\n\n"),
+                    2 => format!("- 项 {i}\n- 第二项\n\n"),
+                    3 => format!("# 大标题 {i}\n\n"),
+                    _ => format!("```\ncode {i}\n```\n\n"),
+                });
+            }
+            for step in 0..150 {
+                let doc = parse_document(&src);
+                let toc = collect_headings(&doc.blocks);
+                let mut start = rand() % (src.len() + 1);
+                while !src.is_char_boundary(start) {
+                    start += 1;
+                }
+                let inserted = inserts[rand() % inserts.len()];
+                let after = format!("{}{}{}", &src[..start], inserted, &src[start..]);
+                let note = format!("第 {doc_ix} 篇 第 {step} 步：位置 {start} 插 {inserted:?}");
+                let window = parse_window(&after, start, 0, inserted, &doc, doc.meta_end, DocFlags::scan(&src), |ix| {
+                    matches!(doc.blocks.get(ix), Some(Block::Code { .. }))
+                });
+                if let Some(window) = window {
+                    let (head, count) = (window.head, window.blocks.len());
+                    let mut in_window = collect_headings(&window.blocks);
+                    for entry in &mut in_window {
+                        entry.block_ix += head;
+                    }
+                    // 旧目录里落在窗口里的那一段
+                    let (first, last) = (
+                        toc.partition_point(|entry| entry.block_ix < head),
+                        toc.partition_point(|entry| entry.block_ix < window.tail_start),
+                    );
+                    let mut spliced_toc = toc.clone();
+                    match splice_headings_in_place(&mut spliced_toc, head, window.tail_start, count, &window.blocks) {
+                        None => {
+                            // 没变:窗口里的标题与旧目录里那一段逐条相同,块数也没变
+                            assert_eq!(count as isize - (window.tail_start - head) as isize, 0, "{note}");
+                            assert_eq!(in_window, toc[first..last], "{note}");
+                            unchanged += 1;
+                        }
+                        Some((fresh, replaced)) => {
+                            assert_eq!(spliced_toc, collect_headings(&parse_document(&after).blocks), "{note}");
+                            assert!(in_window.iter().all(|entry| (head..head + count).contains(&entry.block_ix)), "{note}");
+                            assert_eq!(&spliced_toc[fresh.clone()], &in_window[..], "{note}");
+                            assert_eq!(replaced, last - first, "{note}: 被换掉的条数就是窗口里的旧条目数");
+                            assert_eq!(spliced_toc.len() + replaced, toc.len() + fresh.len(), "{note}");
+                            assert!(fresh.start.checked_sub(1).map_or(true, |i| spliced_toc[i].block_ix < head), "{note}");
+                            assert!(spliced_toc.get(fresh.end).is_none_or(|entry| entry.block_ix >= head + count), "{note}");
+                            spliced += 1;
+                        }
+                    }
+                }
+                src = after;
+            }
+        }
+        assert!(spliced > 300 && unchanged > 100, "两种结果都要覆盖到：拼接 {spliced}，没变 {unchanged}");
+    }
+
+    /// 随机长文档上的窗口审计：各种块随机拼成几百块的文档，随机编辑几百步，每一步都与整篇
+    /// 解析对账；走窗口的编辑窗口都不能大（窗口一旦失去上界，每次击键就都是全文的代价）。
+    /// 插入围栏定界符的编辑除外：围栏是"吞到闭合"的，窗口按规矩要伸到闭合行。
+    #[test]
+    fn window_is_bounded_on_random_documents() {
+        const LINES: [&str; 6] = [
+            "段落文字 **加粗** `代码`。",
+            "普通一行，带 [链接](https://a.b) 和 *斜体*。",
+            "行尾两个空格  ",
+            "$x^2$ 行内公式一行。",
+            "第三行文字没有记号",
+            "Setext 底下这行",
+        ];
+        let mut state = 0x20261227u64;
+        let mut rand = move || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((state >> 33) as usize) % (1 << 30)
+        };
+        let inserts = ["x", "中", "\n", "# ", "- ", "1. ", "```", "\n```\n", "> ", "\n\n", "  ", "\n  ", "**粗**", "---\n", "    ", "$$"];
+        let (mut windows, mut biggest) = (0usize, 0usize);
+        let (mut took_count, mut fell_count) = (0usize, 0usize);
+        for doc in 0..24 {
+            let mut src = String::new();
+            for i in 0..240 {
+                let piece = match rand() % 20 {
+                    0..=2 => format!("## 第 {i} 节 标题\n"),
+                    3..=9 => {
+                        let lines = 1 + rand() % 4;
+                        (0..lines).map(|_| LINES[rand() % LINES.len()]).collect::<Vec<_>>().join("\n")
+                    }
+                    10..=12 => "- 第一项\n- 第二项 **粗**\n  - 嵌套项\n    续行".to_owned(),
+                    13..=14 => "- 松散甲\n\n- 松散乙\n\n   缩进三格的续行".to_owned(),
+                    15..=16 => "1. 有序一\n2. 有序二\n3) 换个记号".to_owned(),
+                    17 => "> 引用一行\n> 引用二行\n\n> 空行后的引用".to_owned(),
+                    18 => "> [!NOTE] 提示标题\n> 提示内容 **粗**".to_owned(),
+                    _ => [
+                        "```rust\nfn x() {}\n```",
+                        "| 列一 | 列二 |\n|---|---|\n| a | b |",
+                        "---",
+                        "$$\nx = 1\n$$",
+                        "    缩进代码块",
+                        "<!-- 注释 -->",
+                    ][i % 6]
+                    .to_owned(),
+                };
+                src.push_str(&piece);
+                src.push_str("\n\n");
+            }
+            let mut session = Session::open(&src);
+            session.check("打开");
+            for step in 0..160 {
+                let mut start = rand() % (session.text.len() + 1);
+                while !session.text.is_char_boundary(start) {
+                    start += 1;
+                }
+                let mut removed = [0, 1, 2, 3, 5, 9][rand() % 6].min(session.text.len() - start);
+                while !session.text.is_char_boundary(start + removed) {
+                    removed += 1;
+                }
+                let inserted = inserts[rand() % inserts.len()];
+                let note = format!("第 {doc} 篇 第 {step} 步：位置 {start} 删 {removed} 插 {inserted:?}");
+                let span = session.window_span(start, removed, inserted);
+                // 围栏代码块、HTML 块是"吞到闭合"的整块：在里头编辑，窗口按规矩要伸到闭合处
+                let inside = session.blocks.get(session.blocks.starts_until(start).checked_sub(1).unwrap_or(0));
+                let swallowed = matches!(inside.as_deref(), Some(Block::Code { .. } | Block::RawHtml(_)));
+                let took = session.edit(start, removed, inserted);
+                assert_eq!(took, span.is_some(), "{note}");
+                session.check(&note);
+                if took { took_count += 1; } else { fell_count += 1; }
+                if let Some((head, tail)) = span {
+                    windows += 1;
+                    if !swallowed && !inserted.contains("```") {
+                        let around = session.text.get(start.saturating_sub(400)..(start + 600).min(session.text.len())).unwrap_or("");
+                        assert!(tail - head <= 16, "窗口 [{head}, {tail}) 太大：{note}\n{around}");
+                    }
+                    biggest = biggest.max(tail - head);
+                }
+            }
+        }
+        // 退全量只能是少数:守卫写宽了(比如把"编辑点前面是代码块"当成擦到了围栏),常见的编辑
+        // 就会每键全文重扫,而正确性测试照样全绿。2026-12-26 实测 88%
+        assert!(took_count * 5 > (took_count + fell_count) * 4, "走窗口的太少了：{took_count} 对 {fell_count}");
+        assert!(windows > 2000, "窗口路径要真的覆盖到：{windows}");
+        assert!(biggest > 6, "大窗口（围栏伸到闭合行）也要覆盖到：{biggest}");
+    }
+
+    /// 惰性文档审计：打开时分窗扫描的块索引、逐块按需解析的结果与整篇解析一致；再做
+    /// 一连串随机编辑（与编辑器同一条路径），每一步都对账。带全篇定义的文档整篇常驻，
+    /// 编辑一律退回全量，也在其中。
+    #[test]
+    fn lazy_blocks_match_full_parse() {
+        let corpus = [
+            "段落一。\n\n段落二有 `代码` 和 **加粗**。\n\n段落三。",
+            "# 标题\n\n- 列表项一\n- 列表项二\n  - 嵌套项\n\n另一段。",
+            "1. 有序\n2. 第二项\n\n> 引用一行\n> 再一行\n\n---\n\n结尾段。",
+            "```rust\nfn main() {\n    let x = 1;\n}\n```\n\n围栏后面的段落。",
+            "| 列一 | 列二 |\n|---|---|\n| a | b |\n\n表格后的段落。",
+            "---\ntitle: 示例\n---\n\nfrontmatter 之后的正文段落。\n\n再来一段。",
+            "正文[^1]里带脚注。\n\n[^1]: 脚注定义\n\n[文档][doc]\n\n[doc]: https://example.com",
+            "a\n\n---\n\ntitle: x\n\n---\n\nb",
+            "   - 列表项甲\n\n  缩进段落\n\n    缩进四格\n\n后文段落。\n\n1. 有序\n\n2. 第二项\n\n- 换记号",
+            "[^1]: 脚注\n\n    缩进续行\n\n正文[^1]。\n\n> 引用\n\n    代码",
+        ];
+        let inserts = [
+            "x", "中", "\n", "# ", "- ", "1. ", "```", "\n```rust\n```\n", "\n> ", "\n\n\n", "|a|b|\n|-|-|\n",
+            "$$y$$", "**粗**", "\n======", "  \n", "\n---\n", "[^1]: 注\n", "[d]: https://a.b\n", "\n...\n",
+        ];
+        let mut state = 0x20261225u64;
+        let mut rand = move || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((state >> 33) as usize) % (1 << 30)
+        };
+        let (mut windows, mut rescans) = (0usize, 0usize);
+        for before in corpus {
+            let mut session = Session::open(before);
+            session.check("打开");
+            assert_eq!(session.blocks.eager(), has_global_definitions(before), "带全篇定义的文档整篇常驻");
+            for step in 0..240 {
+                let mut start = rand() % (session.text.len() + 1);
+                while !session.text.is_char_boundary(start) {
+                    start += 1;
+                }
+                let mut removed = [0, 1, 2, 3, 6, 12][rand() % 6].min(session.text.len() - start);
+                while !session.text.is_char_boundary(start + removed) {
+                    removed += 1;
+                }
+                let inserted = inserts[rand() % inserts.len()];
+                let note = format!("第 {step} 步：位置 {start} 删 {removed} 插 {inserted:?}");
+                if session.edit(start, removed, inserted) {
+                    windows += 1;
+                } else {
+                    rescans += 1;
+                }
+                session.check(&note);
+            }
+        }
+        // 随机插入里有全篇定义，文档很快转成整篇常驻；在那之前窗口路径该被充分走到
+        assert!(windows > 300 && rescans > 200, "窗口 {windows} 次、全量 {rescans} 次：两条路径都该被走到");
+    }
+
+    /// 分窗扫描的接缝：窗口切在空行上，但空行不一定是块边界（松散列表、缩进代码、围栏、
+    /// `<pre>` 里的空行）。一份超过三个窗口的中英混排长文，把各种构造轮着放到接缝上，
+    /// 扫出来的块索引和逐块解析都要与整篇解析一致。
+    #[test]
+    fn window_scan_joins_on_every_construct() {
+        let units = [
+            "中文段落，带 `行内代码` 和 **加粗**，还有 $a+b$ 公式。这一段要长一点才好占地方，多写几句。\n\n",
+            "- 松散列表项一\n\n- 松散列表项二\n\n  - 嵌套项\n\n",
+            "```rust\nfn main() {\n\n    let x = 1;\n}\n```\n\n",
+            "    缩进代码第一行\n\n    缩进代码还是同一块\n\n",
+            "<pre>\n\n预格式化里的空行\n\n</pre>\n\n",
+            "> 引用一行\n>\n> 引用另一行\n\n",
+            "| 列一 | 列二 | 列三 |\n|---|---|---|\n| a | b | c |\n\n",
+            "Setext 标题\n==========\n\n",
+            "$$\nE = mc^2\n$$\n\n",
+            "English paragraph with some *emphasis* and a [link](https://example.com).\n\n",
+            "---\n\n",
+        ];
+        let mut text = String::new();
+        while text.len() < SCAN_WINDOW * 3 {
+            for unit in &units {
+                text.push_str(unit);
+            }
+        }
+        for skip in 0..48 {
+            let source = format!("{}{text}", "铺垫段落。\n\n".repeat(skip));
+            let full = parse_document(&source);
+            let mut visited = Vec::new();
+            let blocks = Blocks::scan(source.clone().into(), |_, block| visited.push(block.clone()));
+            assert!(!blocks.eager());
+            assert!(full.ranges.len() > 300);
+            assert_eq!(blocks.ranges(), &full.ranges[..], "接缝对不上（铺垫 {skip} 段）");
+            assert_eq!(visited, full.blocks, "扫描时交出的块（铺垫 {skip} 段）");
+            for ix in (0..blocks.len()).step_by(7) {
+                assert_eq!(blocks.get(ix).as_deref(), Some(&full.blocks[ix]), "第 {ix} 块（铺垫 {skip} 段）");
+            }
+        }
+    }
+
+    /// frontmatter 只认文档开头：正文里成对的 `---` 是分隔线 / Setext 标题，中间的内容不丢。
+    #[test]
+    fn frontmatter_only_at_document_start() {
+        let cases: [(&str, &[&str], &[&str]); 9] = [
+            ("a\n\n---\ntitle: x\n---\n\nb\n", &["Paragraph", "Rule", "Heading", "Paragraph"], &["a", "title: x", "b"]),
+            ("a\n\n---\n\nb\n\n---\n\nc\n", &["Paragraph", "Rule", "Paragraph", "Rule", "Paragraph"], &["a", "b", "c"]),
+            ("> \n> ---\n> 被吞的文字\n\n---\n\nb\n", &["Quote", "Rule", "Paragraph"], &["被吞的文字", "b"]),
+            ("---\ntitle: x\n---\n\n# h\n", &["Heading"], &["h"]),
+            ("---\ntitle: x\n...\n\n# h\n", &["Heading"], &["h"]),
+            ("\n\n---\ntitle: x\n---\n正文紧跟在后\n\nb", &["Paragraph", "Paragraph"], &["正文紧跟在后", "b"]),
+            ("---\n---\n\nb\n", &["Rule", "Rule", "Paragraph"], &["b"]),
+            ("----\ntitle: x\n----\n\nb\n", &["Rule", "Heading", "Paragraph"], &["title: x", "b"]),
+            ("  ---\ntitle: x\n  ---\n\nb\n", &["Rule", "Heading", "Paragraph"], &["title: x", "b"]),
+        ];
+        for (source, kinds, kept) in cases {
+            let doc = parse_document(source);
+            let got: Vec<&str> = doc.blocks.iter().map(|b| block_kind(b)).collect();
+            assert_eq!(got, kinds, "{source:?}");
+            let text = document_to_plain_text(&doc.blocks);
+            for needle in kept {
+                assert!(text.contains(needle), "{source:?} 丢了 {needle:?}：{text:?}");
+            }
+        }
+        assert_eq!(frontmatter_end("---\ntitle: x\n---\n"), 17);
+        assert_eq!(frontmatter_end("---\ntitle: x\n---"), 16);
+        assert_eq!(frontmatter_end("\n\n---\r\ntitle: x\r\n---   \r\nrest"), 25);
+        assert_eq!(frontmatter_end("---\n\n---\n"), 0, "头一行内容不能空");
+        assert_eq!(frontmatter_end("---\n---\n"), 0, "头一行内容不能就是结尾");
+        assert_eq!(frontmatter_end("---\ntitle: x\n"), 0, "没有结尾");
+        assert_eq!(frontmatter_end("a\n\n---\ntitle: x\n---\n"), 0, "不在文档开头");
+        assert_eq!(frontmatter_end(""), 0);
+        // frontmatter 的三个事件在前，正文事件紧随其后；换行符统一成 \n，区间都是全文坐标
+        let source = "---\r\ntitle: x\r\n---\r\n\r\n正文\r\n";
+        let end = frontmatter_end(source);
+        let all: Vec<(Event, Range<usize>)> = events(source).collect();
+        assert!(matches!(&all[0], (Event::Start(Tag::MetadataBlock(_)), _)) && all[0].1 == (0..end), "{all:?}");
+        assert!(matches!(&all[1], (Event::Text(t), _) if t.as_ref() == "title: x\n") && all[1].1 == (5..15), "{all:?}");
+        assert!(matches!(&all[2], (Event::End(TagEnd::MetadataBlock(_)), _)), "{all:?}");
+        assert!(matches!(&all[3], (Event::Start(Tag::Paragraph), _)) && all[3].1 == (end + 2..end + 10), "{all:?}");
+        assert!(matches!(&all[4], (Event::Text(t), _) if t.as_ref() == "正文"), "{all:?}");
+    }
+
+    /// 带公式的块：块级公式、文字里的行内公式、表格与容器里的都算；代码块、纯文字不算。
+    /// 编辑后下标表按窗口拼接。
+    #[test]
+    fn math_blocks_are_tracked_and_spliced() {
+        let doc = parse_document("纯文字\n\n行内 $x+y$ 公式。\n\n```rust\nx\n```\n\n$$z$$\n\n| $a$ | b |\n|-|-|\n| c | $d$ |\n\n> 引用里 $q$\n\n- 列表\n  - **粗体 $w$**");
+        let marked: Vec<usize> = (0..doc.blocks.len()).filter(|&ix| has_math(&doc.blocks[ix])).collect();
+        assert_eq!(marked, [1, 3, 4, 5, 6], "{:?}", doc.blocks);
+        // 窗口 [2, 5) 换成三块（两块带公式），窗口后的下标整体平移
+        let window = parse_document("文字\n\n$$k$$\n\n行内 $m$\n");
+        let mut spliced = marked.clone();
+        splice_marks(&mut spliced, 2, 5, &window.blocks, has_math);
+        assert_eq!(spliced, [1, 3, 4, 5, 6]);
+        let window = parse_document("$$k$$\n\n行内 $m$\n");
+        splice_marks(&mut spliced, 2, 5, &window.blocks, has_math);
+        assert_eq!(spliced, [1, 2, 3, 4, 5]);
+        let mut spliced = marked.clone();
+        splice_marks(&mut spliced, 0, 0, &[], has_math);
+        assert_eq!(spliced, marked, "空窗口原样");
+        // 窗口里的块换了一遍但带公式的还是同几块:表不变,容量也不动(没重新分配)
+        let window = parse_document("改过的纯文字\n\n$$k+1$$\n");
+        let before = (spliced.clone(), spliced.capacity());
+        splice_marks(&mut spliced, 2, 4, &window.blocks, has_math);
+        assert_eq!((spliced.clone(), spliced.capacity()), before);
+        splice_marks(&mut spliced, 0, doc.blocks.len(), &[], has_math);
+        assert!(spliced.is_empty());
+    }
+
+    /// 全篇定义的标记增量维护：编辑碰到的首尾两行里写进了脚注 / 引用定义才翻成"有"，
+    /// 别处编辑不翻；翻过就不翻回去。
+    #[test]
+    fn doc_flags_follow_edits() {
+        let mut flags = DocFlags::scan("正文一段。\n\n正文二段。");
+        let text = "正文一段。\n\n正文二段[^1]。";
+        let at = text.find("[^1]").unwrap();
+        flags.after_edit(text, at, at + 4);
+        assert!(!flags.global_definitions, "引用不算定义");
+        let text = "正文一段。\n\n[^1]: 脚注\n\n正文二段[^1]。";
+        let at = text.find("[^1]:").unwrap();
+        flags.after_edit(text, at, at + 5);
+        assert!(flags.global_definitions);
+        flags.after_edit("正文一段。\n\n正文二段[^1]。", 15, 17);
+        assert!(flags.global_definitions, "删掉定义也要等下次全量才发现");
+        // 定义是分几次敲出来的：每次编辑只看碰到的行，敲到 `]:` 那一下认出来
+        let mut flags = DocFlags::scan("正文。\n");
+        let mut text = "正文。\n".to_string();
+        for ch in "[^1]:".chars() {
+            text.push(ch);
+            flags.after_edit(&text, text.len() - ch.len_utf8(), text.len());
+        }
+        assert!(flags.global_definitions);
+        for (line, defined) in [
+            ("正文 [^1]: x", false),
+            ("  [^1]: x", true),
+            ("    [^1]: x", false),
+            ("[a]: https://x", true),
+            ("[a]:x", false),
+            ("[a]: (x)", true),
+        ] {
+            assert_eq!(DocFlags::scan(line).global_definitions, defined, "{line:?}");
+        }
     }
 
     /// 回归:文字夹着转义数学(`\(z\)` 在一串中文中间)曾把显示串按源码偏移切开而 panic
@@ -2828,28 +4743,6 @@ mod tests {
         let nested = parse("> [!NOTE] 外层\n> > [!WARNING] 内层\n");
         let [Block::Callout { body, .. }, ..] = &nested[..] else { panic!("expected callout") };
         assert!(matches!(body[0], Block::Callout { kind: "warning", .. }), "嵌套引用同样改写");
-    }
-
-    #[test]
-    fn height_table_item_at_matches_linear_scan() {
-        // item_at 是二分;与「从后往前找最后一个起点不大于目标」的线性扫描逐点对拍。
-        // 掺进零高度条目(前缀和里出现相等的值),目标点也取到负数和文末留白里
-        let mut heights = Vec::new();
-        let mut state = 0x2545_f491_4f6c_dd1du64;
-        for _ in 0..400 {
-            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-            heights.push(match state % 7 {
-                0 => 0.0,
-                k => 1.0 + k as f32 * 3.5,
-            });
-        }
-        let table = HeightTable::from_heights(heights, 250.0);
-        let n = table.prefix.len() - 1;
-        for step in -2..=2700 {
-            let px = step as f32 * 0.5;
-            let linear = (0..=n).rev().find(|&j| table.item_top(j) <= px).unwrap_or(0);
-            assert_eq!(table.item_at(px), linear, "px={px}");
-        }
     }
 
     #[test]
@@ -3056,6 +4949,28 @@ let blocks = parse(&source);
         // 前缀和自洽:item_top(ix+1) - item_top(ix) ≥ 0
         for ix in 0..blocks.len() {
             assert!(table.item_top(ix + 1) >= table.item_top(ix));
+        }
+    }
+
+    #[test]
+    fn height_table_item_at_matches_linear_scan() {
+        // item_at 是二分;与「从后往前找最后一个起点不大于目标」的线性扫描逐点对拍。
+        // 掺进零高度条目(前缀和里出现相等的值),目标点也取到负数和文末留白里
+        let mut heights = Vec::new();
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        for _ in 0..400 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            heights.push(match state % 7 {
+                0 => 0.0,
+                k => 1.0 + k as f32 * 3.5,
+            });
+        }
+        let table = HeightTable::from_heights(heights, 250.0);
+        let n = table.prefix.len() - 1;
+        for step in -2..=2700 {
+            let px = step as f32 * 0.5;
+            let linear = (0..=n).rev().find(|&j| table.item_top(j) <= px).unwrap_or(0);
+            assert_eq!(table.item_at(px), linear, "px={px}");
         }
     }
 
@@ -3422,7 +5337,7 @@ let blocks = parse(&source);
     #[test]
     fn frontmatter_end_is_recorded_and_skipped() {
         let doc = parse_document("---\ntitle: x\n---\n\n正文\n");
-        assert_eq!(doc.meta_end, 16);
+        assert_eq!(doc.meta_end, 17, "含结尾那条定界线的换行");
         assert_eq!(doc.blocks.len(), 1);
         assert!(doc.ranges[0].start >= 16);
     }
@@ -3569,3 +5484,4 @@ let blocks = parse(&source);
         out
     }
 }
+

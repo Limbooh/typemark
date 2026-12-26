@@ -2,6 +2,7 @@
 //! 只做数据操作,不含 UI;UI(光标绘制、键盘、IME 接线)在 main.rs。
 
 use std::ops::Range;
+use std::sync::Arc;
 
 /// 一次编辑:把 [start, start + removed.len()) 的文本替换成 inserted。
 /// 撤销栈存的是它而不是全文快照,内存只和编辑量有关。
@@ -54,10 +55,89 @@ enum Group {
     Deleting,
 }
 
+/// 全文源码,共享只读:渲染层与按块解析各拿一份句柄(克隆是 O(1)),改文字时整体重建。
+/// 上一帧留在事件闭包里的旧句柄仍指着旧文本,不会读到半新半旧的全文;只有缓冲自己
+/// 持有时才原地改,和普通 `String` 一样省。
+#[derive(Clone, Default)]
+pub struct SharedText(Arc<String>);
+
+impl SharedText {
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+
+    fn splice(&mut self, a: usize, b: usize, s: &str) {
+        if let Some(text) = Arc::get_mut(&mut self.0) {
+            text.replace_range(a..b, s);
+            return;
+        }
+        let old = self.0.as_str();
+        let mut new = String::with_capacity(old.len() - (b - a) + s.len());
+        new.push_str(&old[..a]);
+        new.push_str(s);
+        new.push_str(&old[b..]);
+        self.0 = Arc::new(new);
+    }
+}
+
+impl std::ops::Deref for SharedText {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl std::fmt::Debug for SharedText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::fmt::Display for SharedText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self)
+    }
+}
+
+impl From<String> for SharedText {
+    fn from(text: String) -> Self {
+        Self(Arc::new(text))
+    }
+}
+
+impl From<&str> for SharedText {
+    fn from(text: &str) -> Self {
+        Self::from(text.to_string())
+    }
+}
+
+impl PartialEq for SharedText {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl PartialEq<&str> for SharedText {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
+impl PartialEq<String> for SharedText {
+    fn eq(&self, other: &String) -> bool {
+        self.as_str() == other
+    }
+}
+
 /// 编辑缓冲:全文 + 光标(字节偏移,始终落在字符边界) + 选区锚点 + 撤销栈。
 #[derive(Debug, Clone)]
 pub struct EditorBuf {
-    pub text: String,
+    pub text: SharedText,
+    /// 全文字符数(随编辑增减,不逐键重数)。
+    chars: usize,
+    /// 文本版本号:每改一次加一,拿它判断派生数据(脏标记、共享句柄)过没过期。
+    version: u64,
     pub cursor: usize,
     /// 选区锚点(拖选/Shift 移动的起点);None 表示没有选区。
     pub anchor: Option<usize>,
@@ -76,7 +156,9 @@ pub struct EditorBuf {
 impl Default for EditorBuf {
     fn default() -> Self {
         Self {
-            text: String::new(),
+            text: SharedText::default(),
+            chars: 0,
+            version: 0,
             cursor: 0,
             anchor: None,
             undo: Vec::new(),
@@ -93,7 +175,25 @@ const UNDO_LIMIT: usize = 500;
 
 impl EditorBuf {
     pub fn new(text: String) -> Self {
-        Self { text, ..Self::default() }
+        let chars = text.chars().count();
+        Self { text: SharedText::from(text), chars, ..Self::default() }
+    }
+
+    /// 全文字符数(状态栏统计用)。
+    pub fn char_count(&self) -> usize {
+        self.chars
+    }
+
+    /// 文本版本号:文字每变一次加一,没变过就一直是 0。
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
+    /// 改文字的唯一入口:全文、字符数、版本号一起更新。
+    fn rewrite(&mut self, a: usize, b: usize, s: &str) {
+        self.chars = (self.chars + s.chars().count()).saturating_sub(self.text[a..b].chars().count());
+        self.version += 1;
+        self.text.splice(a, b, s);
     }
 
     /// 选区范围(光标与锚点之间,起点 ≤ 终点),无选区返回 None。
@@ -281,7 +381,7 @@ impl EditorBuf {
         let (a, b) = (clamp_char_boundary(&self.text, a), clamp_char_boundary(&self.text, b));
         let (a, b) = (a.min(b), a.max(b));
         let removed = self.text[a..b].to_string();
-        self.text.replace_range(a..b, s);
+        self.rewrite(a, b, s);
         self.cursor = a + s.len();
         self.anchor = None;
         self.redo.clear();
@@ -444,7 +544,7 @@ impl EditorBuf {
     pub fn undo(&mut self) -> Option<EditOp> {
         let op = self.undo.pop()?;
         let inverse = op.inverse();
-        self.text.replace_range(op.after(), &op.removed);
+        self.rewrite(op.after().start, op.after().end, &op.removed);
         self.cursor = op.start + op.removed.len();
         self.anchor = None;
         self.redo.push(op);
@@ -456,7 +556,7 @@ impl EditorBuf {
     /// 重做一步,返回这次重做实际造成的编辑。
     pub fn redo(&mut self) -> Option<EditOp> {
         let op = self.redo.pop()?;
-        self.text.replace_range(op.start..op.start + op.removed.len(), &op.inserted);
+        self.rewrite(op.start, op.start + op.removed.len(), &op.inserted);
         self.cursor = op.start + op.inserted.len();
         self.anchor = None;
         self.undo.push(op.clone());
@@ -1346,5 +1446,33 @@ mod tests {
         assert_eq!(prev_word_boundary("abc def", 4), 0);
         assert_eq!(prev_word_boundary("abc def", 2), 0);
         assert_eq!(prev_word_boundary("abc ", 4), 0);
+    }
+
+    #[test]
+    fn shared_text_keeps_old_handles_and_counts_chars() {
+        let mut b = EditorBuf::new("a中".to_string());
+        b.set_cursor(b.text.len(), false);
+        assert_eq!(b.char_count(), 2);
+        let held = b.text.clone();
+        assert!(Arc::ptr_eq(&b.text.0, &held.0));
+        b.type_text("文");
+        // 别人还拿着旧句柄:新文本另起一份,旧句柄原样不变
+        assert_eq!(held.as_str(), "a中");
+        assert_eq!(b.text, "a中文");
+        assert_eq!(b.char_count(), 3);
+        assert_eq!(b.version(), 1);
+        let stale = b.version();
+        drop(held);
+        b.type_text("!");
+        // 没人共享时原地改
+        assert!(Arc::strong_count(&b.text.0) == 1);
+        assert_eq!(b.text, "a中文!");
+        assert_eq!(b.char_count(), 4);
+        assert!(b.version() > stale);
+        b.undo();
+        b.redo();
+        assert_eq!((b.text.as_str(), b.char_count()), ("a中文!", 4));
+        b.backspace();
+        assert_eq!((b.text.as_str(), b.char_count()), ("a中文", 3));
     }
 }

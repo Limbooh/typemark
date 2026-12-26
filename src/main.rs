@@ -34,8 +34,10 @@ use typemark::editor::{
     next_word_boundary, backspace_kind, delete_kind, newline_kind, prev_char_boundary, prev_word_boundary, utf16_len,
     word_range, EditOp, EditorBuf, Erase, Newline,
 };
+/// 高度表的折行计数(小文档用真实字体整形的那一个,按需装箱)。
+type LineSource = Box<dyn Fn(&[markdown::Inline], f32, f32) -> f32>;
 use typemark::image::{self, decode_scaled, ImageBox, ImageKind, ImageKey, ImageStore};
-use typemark::markdown::{self, Block, HeightTable, Sizer, TocEntry};
+use typemark::markdown::{self, toc_read, toc_write, Block, HeightTable, Sizer, TocEntry, TocHandle};
 use typemark::markdown::LineCounter;
 use typemark::session;
 use typemark::math::{self, MathFont, MathRequest, MathState};
@@ -44,7 +46,8 @@ use typemark::metrics::{self, COLUMN_PAD, COLUMN_W};
 use typemark::render::{
     cell_live, cell_spec, cell_wrap_width, follow_link, hscroll_bar, index_at, jump_to_heading, live_content, live_range, live_text_top,
     live_wrap_width, plain_runs, render_block_item, render_document, scroll_x_only, shape_live, shaped_line_counter, status_label_el,
-    text_el, toc_content_width, toc_font, toc_indent, update_active_heading, CodeScrolls, DragSelect,
+    text_el, toc_entry_width, toc_entry_widths, toc_font, toc_indent, toc_shapable, toc_width_of,
+    update_active_heading, CodeScrolls, DragSelect,
     Geoms, HScrollDrag, HScrollState, InlineMath, LiveMarks, LiveSpec, MathHits, RenderOptions, Selection, SelectionState,
     LiveContent, SearchMarks, ShapedText, TextGeom, TOC_ROW_H,
 };
@@ -129,6 +132,18 @@ fn tip(text: impl Into<SharedString>, theme: Theme) -> impl Fn(&mut Window, &mut
     }
 }
 
+/// 目录列表的实际宽度:落在 `[内容宽, 内容宽 + 2 倍余量]` 之外时才挪到 `内容宽 + 余量`。
+/// gpui 的列表宽度一变就把全部条目作废重测、整棵表重建(十万条目录约 6 ms),最宽的标题每多打
+/// 一个字列表就宽一点;留余量后,内容顶到列表宽度才跟着长,缩到余量之外才跟着缩。代价是
+/// 横向滚到底时右侧最多多出一段余量的空白。
+fn banded_width(list_w: &mut f32, content_w: f32) -> f32 {
+    const SLACK: f32 = 64.0;
+    if *list_w < content_w || *list_w > content_w + 2.0 * SLACK {
+        *list_w = content_w + SLACK;
+    }
+    *list_w
+}
+
 /// 滚动条的几何:轨道铺满 `frame_height`,上下各留 4px。返回滑块顶部的位置和可移动行程;
 /// 行程也是拖动、轨道点击换算百分比的分母。拉到底时滑块下沿贴着可视区底部。
 fn scrollbar_geometry(
@@ -170,6 +185,27 @@ struct Hit {
 }
 
 /// 一份光标状态:位置、折行边界上的归属、所在的表格单元格。活动块按源码形态显示时都看它。
+/// 一件草稿活:写一份(文档路径 + 当时的全文)或删掉一份。
+enum DraftJob {
+    Write { file: Option<PathBuf>, text: typemark::editor::SharedText },
+    Remove(Option<PathBuf>),
+}
+
+/// 一张顶层表格:攥着这一块(块按需解析,用的时候不能让回收掉),借出单元格的区间表。
+#[derive(Clone)]
+struct Cells(Arc<markdown::Block>);
+
+impl std::ops::Deref for Cells {
+    type Target = markdown::TableCells;
+
+    fn deref(&self) -> &markdown::TableCells {
+        match &*self.0 {
+            markdown::Block::Table { cells, .. } => cells,
+            _ => unreachable!("Cells 只从表格块构造"),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct CaretState {
     /// 光标位置(全文源码字节偏移)。
@@ -266,17 +302,6 @@ fn text_hash(text: &str) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     text.hash(&mut h);
     h.finish()
-}
-
-/// 解析全文;空文档(或只有 frontmatter/空白)补一个空的段落块,光标才有地方落。
-fn parse_doc(source: &str) -> markdown::Document {
-    let mut doc = markdown::parse_document(source);
-    if doc.blocks.is_empty() {
-        let at = source.len();
-        doc.blocks.push(markdown::Block::Paragraph(Vec::new()));
-        doc.ranges.push(at..at);
-    }
-    doc
 }
 
 fn main() {
@@ -747,13 +772,18 @@ enum ZoomRequest {
 struct Viewer {
     /// 全文源码 + 光标/选区/撤销:文档内容的唯一来源。
     buf: EditorBuf,
-    /// 全部文档块：与 list 渲染闭包共享（虚拟化后只有可见块会构建元素）
-    blocks: Arc<Vec<markdown::Block>>,
+    /// 全部文档块：与 list 渲染闭包共享。顶层块按需解析——常驻的只是块索引，
+    /// 渲染到哪块才解析哪块（带全篇定义的文档整篇常驻）。
+    blocks: markdown::Blocks,
     /// 各顶层块的源码字节区间(与 blocks 下标一一对应)。
-    block_ranges: Arc<Vec<Range<usize>>>,
+    block_ranges: Arc<markdown::RangeTable>,
     /// YAML frontmatter 之后的位置:光标不进入 frontmatter。
     meta_end: usize,
-    toc: Arc<Vec<TocEntry>>,
+    /// 全篇作用域的信息（有没有脚注/引用式链接定义），增量解析按它决定走窗口还是全量。
+    doc_flags: markdown::DocFlags,
+    /// 上次打开/保存时的全文长度：长度不同就一定脏，不必逐键算全文哈希。
+    saved_len: usize,
+    toc: TocHandle,
     theme: Theme,
     source_label: SharedString,
     /// 窗口标题里的文件名(当前文件名)。
@@ -878,6 +908,11 @@ struct Viewer {
     toc_scroll: gpui::ScrollHandle,
     /// 目录内容宽度(px);换文档后置 0,下一帧重算。
     toc_w: f32,
+    /// 目录列表的实际宽度:比 `toc_w` 多留一截余量,少触发 gpui 列表的整表重建(见 `toc_list_width`)。
+    toc_list_w: f32,
+    /// 目录每一项的内容宽度,与 [`Self::toc`] 一一对应。目录只改了一窗口时只重量换进来的
+    /// 那几条,其余照旧;与目录对不上(还没量过)时是空的。
+    toc_widths: Vec<f32>,
     toc_hdrag: HScrollDrag,
     /// 高度表建表时的文字宽度;0 表示待按实际宽度重建
     table_width: f32,
@@ -934,6 +969,15 @@ struct Viewer {
     quit_after_save: bool,
     /// 崩溃恢复的草稿:有没写盘的修改要记(节流写),清掉的时机见 `flush_draft`。
     draft_dirty: bool,
+    /// 带公式的顶层块的下标（升序）。公式排完了只有这些块的高度会变，逐块改，不重扫全文。
+    math_blocks: Vec<usize>,
+    /// 围栏代码块的下标（升序）：增量解析据此判断编辑有没有擦到围栏定界符，不必去解析旧块。
+    code_blocks: Vec<usize>,
+    /// 后台正在写一份草稿。同一时刻只写一份,后面的记在 `draft_pending`,先后次序才不会乱。
+    draft_writing: bool,
+    draft_pending: Option<DraftJob>,
+    /// 用户选了"放弃修改并退出":等在途的草稿写完、清掉草稿再退。
+    quit_when_draft_settled: bool,
     /// 上次写草稿的时刻:编辑节流用,约两秒一次。
     draft_written_at: Option<std::time::Instant>,
 }
@@ -970,10 +1014,12 @@ impl Viewer {
         ];
         let mut viewer = Self {
             buf: EditorBuf::default(),
-            blocks: Arc::new(Vec::new()),
-            block_ranges: Arc::new(Vec::new()),
+            blocks: markdown::Blocks::default(),
+            block_ranges: Arc::new(markdown::RangeTable::default()),
             meta_end: 0,
-            toc: Arc::new(Vec::new()),
+            doc_flags: markdown::DocFlags::default(),
+            saved_len: 0,
+            toc: TocHandle::default(),
             theme,
             source_label: label.into(),
             read_only_encoding: None,
@@ -1045,6 +1091,8 @@ impl Viewer {
             code_scrolls: Rc::new(RefCell::new(std::collections::HashMap::new())),
             toc_scroll: gpui::ScrollHandle::new(),
             toc_w: 0.0,
+            toc_list_w: 0.0,
+            toc_widths: Vec::new(),
             toc_hdrag: Rc::new(Cell::new(None)),
             table_width: 0.0,
             edit_mode: start_in_edit,
@@ -1072,6 +1120,11 @@ impl Viewer {
             key_hint: None,
             draft_dirty: false,
             draft_written_at: None,
+            math_blocks: Vec::new(),
+            code_blocks: Vec::new(),
+            draft_writing: false,
+            draft_pending: None,
+            quit_when_draft_settled: false,
         };
         viewer.load_source(source, cx);
         // 草稿节流写盘的循环:kill -9 也不丢超过一个间隔的输入;实体没了(update 失败)就收摊
@@ -1102,28 +1155,90 @@ impl Viewer {
     /// 按当前字号缩放与文字宽度重建高度表(滚动条的恒定坐标系)。
     /// 行数用真实字体整形,与绘制结果一致;过大的文档改用估算。
     fn rebuild_height_table(&mut self, width: f32, text_system: Rc<gpui::WindowTextSystem>) {
+        let counter = (self.buf.text.len() <= SHAPE_LIMIT_BYTES)
+            .then(|| Box::new(shaped_line_counter(self.theme.clone(), text_system, self.inline_math(false))) as LineSource);
+        self.rescan(width, counter.as_deref());
+    }
+
+    /// 公式排完了（或公式显示方式改了）：只有带公式的块高度会变。逐块重算这几条的高度，
+    /// 让列表重测这几条；其余块的索引、量过的尺寸照旧，滚动位置不跳。
+    fn refresh_math_heights(&mut self, width: f32, text_system: Rc<gpui::WindowTextSystem>) {
+        let top = self.list_state.logical_scroll_top();
+        let m = self.metrics();
+        let counter = (self.buf.text.len() <= SHAPE_LIMIT_BYTES)
+            .then(|| Box::new(shaped_line_counter(self.theme.clone(), text_system, self.inline_math(false))) as LineSource);
+        let lines: LineCounter = counter.as_deref().unwrap_or_else(|| Sizer::estimated().lines);
+        let (states, typeset) = (self.math.clone(), self.math_typeset());
+        let math = math_sizer(&states, lines, typeset);
+        let kinds = self.image_kinds.clone();
+        let images = |url: &str| kinds.get(url).map_or(ImageBox::Note, |kind| kind.box_in(&m));
+        let sizer = Sizer { lines, image: &images, math: &math };
+        let marked = std::mem::take(&mut self.math_blocks);
+        self.height_table = Arc::new(HeightTable::with_heights(&self.height_table, |ix, height| {
+            if marked.binary_search(&ix).is_ok()
+                && let Some(block) = self.blocks.get(ix)
+            {
+                *height = markdown::top_block_height(&block, &m, width, ix, sizer);
+            }
+        }));
+        self.math_blocks = marked;
+        for &ix in &self.math_blocks {
+            self.list_state.splice(ix..ix + 1, 1);
+        }
+        self.list_state.scroll_to(top);
+    }
+
+    /// 高度表的折行计数:小文档用真实字体整形(与绘制一致),大文档按字符宽度估算。
+    fn line_sizer(&self, window: &Window) -> Option<LineSource> {
+        (self.buf.text.len() <= SHAPE_LIMIT_BYTES)
+            .then(|| Box::new(shaped_line_counter(self.theme.clone(), window.text_system().clone(), self.inline_math(false))) as LineSource)
+    }
+
+    /// 重新扫一遍全文:块索引、高度表、目录、图片地址表一起重建。打开文档、增量解析
+    /// 拿不准退回全量、版面宽度变了都走这里。边扫边算,块扫完即丢,内存里不留整篇的块。
+    fn rescan(&mut self, width: f32, lines: Option<&dyn Fn(&[markdown::Inline], f32, f32) -> f32>) {
         let started = std::time::Instant::now();
         let m = self.metrics();
         let (states, typeset) = (self.math.clone(), self.math_typeset());
-        let images = |url: &str| self.image_box(url, &m);
-        let table = if self.buf.text.len() <= SHAPE_LIMIT_BYTES {
-            let counter = shaped_line_counter(self.theme.clone(), text_system, self.inline_math(false));
-            let math = math_sizer(&states, &counter, typeset);
-            HeightTable::build(&self.blocks, &m, width, Sizer { lines: &counter, image: &images, math: &math })
-        } else {
-            let math = math_sizer(&states, Sizer::estimated().lines, typeset);
-            HeightTable::build(&self.blocks, &m, width, Sizer { lines: Sizer::estimated().lines, image: &images, math: &math })
-        };
+        let lines: LineCounter = lines.unwrap_or_else(|| Sizer::estimated().lines);
+        let math = math_sizer(&states, lines, typeset);
+        let kinds = self.image_kinds.clone();
+        let images = |url: &str| kinds.get(url).map_or(ImageBox::Note, |kind| kind.box_in(&m));
+        let sizer = Sizer { lines, image: &images, math: &math };
+        let (mut heights, mut toc, mut urls) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut math_blocks, mut code_blocks) = (Vec::new(), Vec::new());
+        let mut blocks = markdown::Blocks::scan(self.buf.text.clone(), |ix, block| {
+            heights.push(markdown::top_block_height(block, &m, width, ix, sizer));
+            if let Block::Heading { level, inlines } = block {
+                toc.push(TocEntry { block_ix: ix, level: *level, text: markdown::flatten_inlines(inlines) });
+            }
+            if markdown::has_math(block) {
+                math_blocks.push(ix);
+            }
+            if matches!(block, Block::Code { .. }) {
+                code_blocks.push(ix);
+            }
+            image::collect_urls(std::slice::from_ref(block), &mut urls);
+        });
+        self.math_blocks = math_blocks;
+        self.code_blocks = code_blocks;
+        self.note_images(&urls);
+        self.doc_flags = markdown::DocFlags::scan(&self.buf.text);
+        blocks.ensure_nonempty();
+        self.meta_end = blocks.meta_end();
+        self.blocks = blocks;
+        self.block_ranges = self.blocks.ranges_handle();
+        self.toc = Arc::new(std::sync::RwLock::new(toc));
+        self.height_table = Arc::new(HeightTable::from_heights(heights, self.height_table.tail));
+        self.table_width = width;
         if std::env::var_os("GPUI_MD_PROFILE").is_some() {
             eprintln!(
                 "height table: {} blocks, width {width}, total {:.0}px, {:?}",
                 self.blocks.len(),
-                table.total,
+                self.height_table.total,
                 started.elapsed()
             );
         }
-        self.height_table = Arc::new(table);
-        self.table_width = width;
     }
 
     /// 某张图片在版面里占的区域(渲染与高度表共用同一结果)。
@@ -1136,13 +1251,12 @@ impl Viewer {
 
     /// 用新的 Markdown 源文本重建文档/目录/统计，清空选区。
     fn load_source(&mut self, source: String, cx: &mut Context<Self>) {
-        let doc = parse_doc(&source);
-        self.stats = tr!("{} 块 · {} 字符", doc.blocks.len(), source.chars().count()).into();
-        self.saved_hash = Some(text_hash(&source));
-        self.dirty = false;
-        self.crlf = source.contains("\r\n");
         self.buf = EditorBuf::new(source);
         self.buf.fence_autoclose = self.config.fence_autoclose;
+        self.saved_hash = Some(text_hash(&self.buf.text));
+        self.saved_len = self.buf.text.len();
+        self.dirty = false;
+        self.crlf = self.buf.text.contains("\r\n");
         self.caret_shown = false;
         self.sticky_x = None;
         self.caret_wrap_start = false;
@@ -1152,7 +1266,6 @@ impl Viewer {
         self.reveal_block = None;
         self.math_queue.borrow_mut().clear();
         self.math.borrow_mut().clear();
-        self.apply_parsed(doc);
         self.mermaid.borrow_mut().clear();
         self.mermaid_inflight.borrow_mut().clear();
 
@@ -1168,47 +1281,74 @@ impl Viewer {
         self.toc_scroll.set_offset(gpui::Point::default());
         self.toc_hdrag.set(None);
         self.toc_w = 0.0;
+        // 先按默认宽度给估算表立即可用;下一帧按实际文字宽度换成精确表
+        self.rescan(COLUMN_W, None);
+        self.table_width = 0.0;
+        self.update_stats();
         // 虚拟化列表的条目数随文档变化；reset 同时回到顶部
         self.list_state.reset(self.blocks.len());
-        self.toc_list_state.reset(self.toc.len());
-        self.toc_height_table = Arc::new(HeightTable::uniform(self.toc.len(), TOC_ROW_H));
-        self.refresh_images();
-        // 先给估算表立即可用;下一帧按实际文字宽度换成精确表
-        let m = self.metrics();
-        let images = |url: &str| self.image_box(url, &m);
-        let (states, typeset) = (self.math.clone(), self.math_typeset());
-        let math = math_sizer(&states, Sizer::estimated().lines, typeset);
-        self.height_table = Arc::new(HeightTable::build(
-            &self.blocks,
-            &m,
-            COLUMN_W,
-            Sizer { lines: Sizer::estimated().lines, image: &images, math: &math },
-        ));
-        self.table_width = 0.0;
+        let count = toc_read(&self.toc).len();
+        self.toc_list_state.reset(count);
+        self.toc_height_table = Arc::new(HeightTable::uniform(count, TOC_ROW_H));
         if self.find.is_some() {
             self.run_find(None, cx);
         }
-        // 解析过程的临时分配都已释放，裁一次，常驻内存回到文档本身的占用
+        // 扫描过程的临时分配都已释放，裁一次，常驻内存回到文档本身的占用
         trim_heap();
+    }
+
+    /// 状态栏的统计:块数与字符数都不重新数全文。
+    fn update_stats(&mut self) {
+        self.stats = tr!("{} 块 · {} 字符", self.blocks.len(), self.buf.char_count()).into();
+    }
+
+    /// 有没有未保存的修改。全文长度和上次打开/保存时不一样就一定有;一样长才值得算
+    /// 一遍全文哈希(撤销回了存过的样子、换了一个字这类情况)。
+    fn is_dirty(&self) -> bool {
+        self.saved_hash.is_none_or(|saved| self.buf.text.len() != self.saved_len || saved != text_hash(&self.buf.text))
     }
 
     /// 崩溃恢复的草稿落盘(或清理)。没有未写盘的修改时把旧草稿删掉;
     /// 保存过就说明草稿和文件一致了,也删。
-    fn flush_draft(&mut self, _cx: &mut Context<Self>) {
+    fn flush_draft(&mut self, cx: &mut Context<Self>) {
         if !std::mem::take(&mut self.draft_dirty) {
             return;
         }
         self.draft_written_at = Some(std::time::Instant::now());
-        match self.file_path.as_deref() {
-            // 改完又撤销回存过的样子:草稿没有存在的意义了
-            Some(path) if !self.dirty => session::remove_draft(Some(path)),
-            Some(path) => session::write_draft(Some(path), &self.buf.text),
-            // 内置示例上写的东西:未命名槽位,下次不带参数启动才恢复
-            None if !self.dirty => session::remove_draft(None),
-            None => session::write_draft(None, &self.buf.text),
-        }
+        // 内置示例上写的东西:未命名槽位,下次不带参数启动才恢复
+        self.draft_pending = Some(if self.dirty {
+            DraftJob::Write { file: self.file_path.clone(), text: self.buf.text.clone() }
+        } else {
+            DraftJob::Remove(self.file_path.clone())
+        });
+        self.start_draft_job(cx);
     }
 
+    /// 草稿写盘放到后台线程(全文是共享的只读文本,直接交过去):大文档写一次要几毫秒,
+    /// 不该卡住击键。删除很便宜,当场做。
+    fn start_draft_job(&mut self, cx: &mut Context<Self>) {
+        if self.draft_writing {
+            return;
+        }
+        let Some(job) = self.draft_pending.take() else { return };
+        match job {
+            DraftJob::Remove(file) => session::remove_draft(file.as_deref()),
+            DraftJob::Write { file, text } => {
+                self.draft_writing = true;
+                cx.spawn(async move |viewer, cx| {
+                    cx.background_executor().spawn(async move { session::write_draft(file.as_deref(), &text) }).await;
+                    viewer.update(cx, |viewer, cx| {
+                        viewer.draft_writing = false;
+                        viewer.start_draft_job(cx);
+                        if std::mem::take(&mut viewer.quit_when_draft_settled) && !viewer.draft_writing {
+                            cx.quit();
+                        }
+                    }).ok();
+                })
+                .detach();
+            }
+        }
+    }
     /// 更新检查的结论告诉用户。自动检查只在有新版本时说话,失败静默;手动检查都说。
     fn update_checked(&mut self, result: update::Check, manual: bool, window: &mut Window, cx: &mut Context<Self>) {
         match result {
@@ -1237,24 +1377,29 @@ impl Viewer {
         .detach();
     }
 
-    /// 采纳一次解析结果:块、块区间、frontmatter 位置、目录。
-    fn apply_parsed(&mut self, doc: markdown::Document) {
-        self.toc = Arc::new(markdown::collect_headings(&doc.blocks));
-        self.meta_end = doc.meta_end;
-        self.block_ranges = Arc::new(doc.ranges);
-        self.blocks = Arc::new(doc.blocks);
+    /// 给文档里新出现的图片地址做解析(已有的复用,编辑时不必每次读文件头)。
+    fn note_images(&mut self, urls: &[String]) {
+        let mut kinds: Option<std::collections::HashMap<String, ImageKind>> = None;
+        for url in urls {
+            if !self.image_kinds.contains_key(url) {
+                kinds.get_or_insert_with(|| (*self.image_kinds).clone()).insert(
+                    url.clone(),
+                    ImageKind::classify(url, self.base_dir.as_deref(), &self.attachments),
+                );
+            }
+        }
+        if let Some(kinds) = kinds {
+            self.image_kinds = Arc::new(kinds);
+        }
     }
 
-    /// 给文档里新出现的图片地址做解析(已有的复用,编辑时不必每次读文件头)。
+    /// 文档里的图片地址全部重新解析一遍(换了附件目录之后)。
     fn refresh_images(&mut self) {
         let mut urls = Vec::new();
-        image::collect_urls(&self.blocks, &mut urls);
-        let mut kinds = (*self.image_kinds).clone();
-        for url in urls {
-            if !kinds.contains_key(&url) {
-                let kind = ImageKind::classify(&url, self.base_dir.as_deref(), &self.attachments);
-                kinds.insert(url, kind);
-            }
+        self.blocks.for_each(|_, block| image::collect_urls(std::slice::from_ref(block), &mut urls));
+        let mut kinds = std::collections::HashMap::new();
+        for url in &urls {
+            kinds.insert(url.clone(), ImageKind::classify(url, self.base_dir.as_deref(), &self.attachments));
         }
         self.image_kinds = Arc::new(kinds);
     }
@@ -1396,12 +1541,13 @@ impl Viewer {
     }
 
     fn copy_all_text(&mut self, _action: &CopyAllText, _window: &mut gpui::Window, cx: &mut Context<Self>) {
-        let text = markdown::document_to_plain_text(&self.blocks);
-        self.copy_text(text, cx);
+        let mut out = String::new();
+        self.blocks.for_each(|_, block| markdown::push_plain_text(block, &mut out));
+        self.copy_text(out.trim_end().to_string(), cx);
     }
 
     fn copy_markdown(&mut self, _action: &CopyMarkdown, _window: &mut gpui::Window, cx: &mut Context<Self>) {
-        self.copy_text(self.buf.text.clone(), cx);
+        self.copy_text(self.buf.text.to_string(), cx);
     }
 
     /// 退出(Ctrl+Q、菜单):没有未保存的修改直接退;有的话先在窗口里问一下。
@@ -1441,9 +1587,15 @@ impl Viewer {
     }
 
     fn quit_discard(&mut self, _event: &gpui::ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        // 用户明确不要这些修改:崩溃恢复的草稿直接清掉(不能走 flush_draft,那是"该写"的语义)
-        session::remove_draft(self.file_path.as_deref());
-        cx.quit();
+        // 用户明确不要这些修改:崩溃恢复的草稿直接清掉(不能走 flush_draft,那是"该写"的语义)。
+        // 后台还有草稿在写:等它落定、把更晚的草稿写撤掉之后再清再退,否则草稿会被留在这儿
+        self.draft_pending = Some(DraftJob::Remove(self.file_path.clone()));
+        if self.draft_writing {
+            self.quit_when_draft_settled = true;
+        } else {
+            self.start_draft_job(cx);
+            cx.quit();
+        }
     }
 
     fn quit_cancel(&mut self, _event: &gpui::ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
@@ -1525,7 +1677,7 @@ impl Viewer {
         let active = self.active_block_ix.clone();
         let toc_list = self.toc_list_state.clone();
         std::sync::Arc::new(move |top_ix| {
-            update_active_heading(&toc, top_ix, &active, &toc_list);
+            update_active_heading(&toc_read(&toc), top_ix, &active, &toc_list);
         })
     }
 
@@ -1552,7 +1704,7 @@ impl Viewer {
             move |_, _, _| {},
             move |_, (), _window, cx| {
                 let top_ix = list_state.logical_scroll_top().item_ix;
-                let changed = update_active_heading(&toc, top_ix, &active_cell, &toc_list_state);
+                let changed = update_active_heading(&toc_read(&toc), top_ix, &active_cell, &toc_list_state);
                 for key in images.borrow_mut().startable() {
                     spawn_image_decode(cx, entity.clone(), key);
                 }
@@ -1654,7 +1806,7 @@ impl Viewer {
 
     /// 某个源码位置所属的顶层块:块之间的空行归上面那块,第一块之前归第一块。
     fn block_at(&self, byte: usize) -> usize {
-        self.block_ranges.partition_point(|r| r.start <= byte).saturating_sub(1)
+        self.block_ranges.starts_until(byte).saturating_sub(1)
     }
 
     /// 光标所在的块(按源码形态显示的那块);没有光标或在阅读模式时为 None。
@@ -1744,11 +1896,12 @@ impl Viewer {
     /// 光标落在围栏代码块的内容区间之外时,吸附到最近的内容边界。
     fn clamp_code_cursor(&mut self) {
         let ix = self.block_at(self.buf.cursor);
-        let Some(block) = self.blocks.get(ix) else { return };
+        let block = self.blocks.get(ix);
+        let Some(block) = block.as_deref() else { return };
         if !matches!(block, Block::Code { .. }) {
             return;
         }
-        let range = live_range(block, &self.block_ranges, ix, self.buf.cursor, &self.buf.text);
+        let range = live_range(block, self.block_ranges.as_ref(), ix, self.buf.cursor, &self.buf.text);
         let extend = self.buf.anchor.is_some();
         if range.is_empty() {
             if self.buf.cursor != range.start {
@@ -1767,7 +1920,7 @@ impl Viewer {
     fn reveal_caret_line(&mut self, window: &Window) {
         let cursor = self.buf.cursor;
         let ix = self.block_at(cursor);
-        let cells = self.table_cells(ix).cloned();
+        let cells = self.table_cells(ix);
         let Some((_, shaped, row)) = self.caret_row(cursor, window) else { return };
         let table = &self.height_table;
         let top = self.list_state.logical_scroll_top();
@@ -1780,7 +1933,10 @@ impl Viewer {
         let caret_top = match &cells {
             Some(cells) => self.table_caret_top(ix, cells, row, line_h),
             None => {
-                table.item_top(ix) + live_text_top(&self.blocks[ix], &self.metrics(), ix == 0) + row as f32 * line_h
+                let block = self.blocks.get(ix);
+                table.item_top(ix)
+                    + block.map_or(0.0, |block| live_text_top(&block, &self.metrics(), ix == 0))
+                    + row as f32 * line_h
             }
         };
         let target = if caret_top < view_top + line_h {
@@ -1803,30 +1959,69 @@ impl Viewer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (old_blocks, old_ranges, old_toc) =
-            (self.blocks.clone(), self.block_ranges.clone(), self.toc.clone());
         let old_top = self.list_state.logical_scroll_top();
-        let Some(op) = edit(&mut self.buf) else { return };
+        // 改文字前先松开文档攥着的那份全文引用：引用计数回到 1，缓冲区就能原地改，不必整篇复制
+        self.blocks.set_source(typemark::editor::SharedText::default());
+        let Some(op) = edit(&mut self.buf) else {
+            self.blocks.set_source(self.buf.text.clone());
+            return;
+        };
 
+        let source = self.buf.text.clone();
+        let old_ranges = self.block_ranges.clone();
+        let old_toc = self.toc.clone();
+        let old_table = self.height_table.clone();
+        let flags = self.doc_flags;
+        // 这次编辑要是写进了一条全篇定义,窗口解析看不见它:认出来就退全量
+        self.doc_flags.after_edit(&source, op.start, op.after().end);
+        let counter = self.line_sizer(window);
+        let width = if self.table_width > 1.0 { self.table_width } else { COLUMN_W };
         // 块级增量解析:只重解析被编辑块及其相邻块的切片;拿不准(全篇定义、围栏翻转、
-        // metadata 陷阱)就退全文——与全文解析同一套口径,块数与区间数结构一致
-        let doc = markdown::parse_incremental(
-            &self.buf.text,
-            op.start,
-            op.removed.len(),
-            &op.inserted,
-            &old_blocks,
-            &old_ranges,
-            self.meta_end,
-        )
-        .unwrap_or_else(|| parse_doc(&self.buf.text));
-        let toc = markdown::collect_headings(&doc.blocks);
-        // 滚动位置:让编辑前贴着视口顶部的那段文字,编辑后还贴着视口顶部
-        let top = anchored_top(&old_ranges, old_top, &doc.ranges, &op, &self.height_table, &self.metrics());
-        let toc_changed = *old_toc != toc;
-        self.apply_parsed(doc);
-        self.dirty = self.saved_hash != Some(text_hash(&self.buf.text));
-        self.stats = tr!("{} 块 · {} 字符", self.blocks.len(), self.buf.text.chars().count()).into();
+        // 对不上账)就退全文——与全文解析同一套口径。按块解析中途退成整篇常驻的文档也退全文
+        let parsed = (flags == self.doc_flags && !self.blocks.eager()).then(|| {
+            markdown::parse_window(
+                &source,
+                op.start,
+                op.removed.len(),
+                &op.inserted,
+                &self.blocks,
+                self.meta_end,
+                self.doc_flags,
+                &|ix| self.code_blocks.binary_search(&ix).is_ok(),
+            )
+        });
+        match parsed.flatten() {
+            Some(parsed) => self.apply_window(
+                source,
+                parsed,
+                &op,
+                &old_ranges,
+                old_top,
+                &old_table,
+                counter.as_deref(),
+                width,
+                window.text_system().clone(),
+            ),
+            None => {
+                let m = self.metrics();
+                self.rescan(width, counter.as_deref());
+                // 滚动位置:让编辑前贴着视口顶部的那段文字,编辑后还贴着视口顶部
+                let top = anchored_top(&old_ranges, old_top, &self.block_ranges, &op, &old_table, &m);
+                // 列表全部重新测量,滚动位置按源码锚点恢复
+                self.list_state.reset(self.blocks.len());
+                self.list_state.scroll_to(top);
+                // 目录:标题没变就不动它(重置会把目录滚回顶部)
+                if *toc_read(&old_toc) != *toc_read(&self.toc) {
+                    let toc_top = self.toc_list_state.logical_scroll_top();
+                    self.toc_list_state.reset(toc_read(&self.toc).len());
+                    self.toc_list_state.scroll_to(toc_top);
+                    self.splice_toc_heights();
+                    self.toc_w = 0.0;
+                }
+            }
+        }
+        self.dirty = self.is_dirty();
+        self.update_stats();
         // 崩溃恢复的草稿:到点就写,没到点等后台循环
         self.draft_dirty = true;
         if self.draft_written_at.is_none_or(|at| at.elapsed() >= DRAFT_INTERVAL) {
@@ -1836,43 +2031,119 @@ impl Viewer {
         if op.inserted.contains('\r') || op.removed.contains('\r') {
             self.crlf = self.buf.text.contains("\r\n");
         }
-
-        // 高度表只重算变化的那一段:新旧文档逐块比较,没变的块沿用旧高度
-        let m = self.metrics();
-        let width = if self.table_width > 1.0 { self.table_width } else { COLUMN_W };
-        let counter = shaped_line_counter(self.theme.clone(), window.text_system().clone(), self.inline_math(false));
-        let lines: &dyn Fn(&[markdown::Inline], f32, f32) -> f32 =
-            if self.buf.text.len() <= SHAPE_LIMIT_BYTES { &counter } else { Sizer::estimated().lines };
-        let (states, typeset) = (self.math.clone(), self.math_typeset());
-        let math = math_sizer(&states, lines, typeset);
-        let images = |url: &str| self.image_box(url, &m);
-        self.height_table = Arc::new(HeightTable::rebuild_around(
-            &self.height_table,
-            &old_blocks,
-            &self.blocks,
-            &m,
-            width,
-            Sizer { lines, image: &images, math: &math },
-        ));
-        self.refresh_images();
-        // 列表全部重新测量(可见条目每帧本来就会重测),滚动位置按源码锚点恢复
-        self.list_state.reset(self.blocks.len());
-        self.list_state.scroll_to(top);
-        // 目录:标题没变就不动它(重置会把目录滚回顶部)
-        if toc_changed {
-            let toc_top = self.toc_list_state.logical_scroll_top();
-            self.toc_list_state.reset(self.toc.len());
-            self.toc_list_state.scroll_to(toc_top);
-            self.toc_height_table = Arc::new(HeightTable::uniform(self.toc.len(), TOC_ROW_H));
-            self.toc_w = 0.0;
-        }
         self.caret_wrap_start = false;
         self.after_caret_move(window, cx);
         // 查找栏开着:正文变了,匹配跟着重算(当前项按这次编辑平移,不滚动)
         self.refresh_find(Some(&op), cx);
     }
 
-    // ──────────────── 编辑:动作 ────────────────
+    /// 编辑后只动受影响的窗口:窗口里的块换成新解析的,其余块的索引、高度原样保留,
+    /// 不复制、不重新解析。整篇常驻的文档(带全篇定义)不走这里,那边一律全量。
+    #[allow(clippy::too_many_arguments)]
+    fn apply_window(
+        &mut self,
+        source: typemark::editor::SharedText,
+        window: markdown::Window,
+        op: &EditOp,
+        old_ranges: &markdown::RangeTable,
+        old_top: ListOffset,
+        old_table: &HeightTable,
+        lines: Option<&dyn Fn(&[markdown::Inline], f32, f32) -> f32>,
+        width: f32,
+        text_system: Rc<gpui::WindowTextSystem>,
+    ) {
+        let (head, tail_start) = (window.head, window.tail_start);
+        let m = self.metrics();
+        let lines: LineCounter = lines.unwrap_or_else(|| Sizer::estimated().lines);
+        let (states, typeset) = (self.math.clone(), self.math_typeset());
+        let math = math_sizer(&states, lines, typeset);
+        let images = |url: &str| self.image_box(url, &m);
+        let sizer = Sizer { lines, image: &images, math: &math };
+        let heights: Vec<f32> = window
+            .blocks
+            .iter()
+            .enumerate()
+            .map(|(k, block)| markdown::top_block_height(block, &m, width, head + k, sizer))
+            .collect();
+        markdown::splice_marks(&mut self.math_blocks, head, tail_start, &window.blocks, markdown::has_math);
+        markdown::splice_marks(&mut self.code_blocks, head, tail_start, &window.blocks, |block| {
+            matches!(block, Block::Code { .. })
+        });
+        let mut urls = Vec::new();
+        image::collect_urls(&window.blocks, &mut urls);
+        self.note_images(&urls);
+        // 目录:原地拼接,不整表换新;标题没变就不动它(重置会把目录滚回顶部)
+        let spliced = {
+            let mut toc = toc_write(&self.toc);
+            let old_len = toc.len();
+            markdown::splice_headings_in_place(&mut toc, head, tail_start, window.blocks.len(), &window.blocks)
+                .map(|(fresh, replaced)| (fresh, replaced, old_len))
+        };
+        let new_count = window.blocks.len();
+        self.blocks.replace_window(source, window);
+        self.block_ranges = self.blocks.ranges_handle();
+        // 滚动位置:让编辑前贴着视口顶部的那段文字,编辑后还贴着视口顶部
+        let top = anchored_top(old_ranges, old_top, &self.block_ranges, op, old_table, &m);
+        // 高度表:块数没变、窗口里每块的高度也都和旧表一样,整张表就和编辑前相同,沿用不重建
+        let same_heights = heights.len() == tail_start - head
+            && heights.iter().enumerate().all(|(k, height)| old_table.item_height(head + k) == *height);
+        if !same_heights {
+            self.height_table = Arc::new(HeightTable::splice(old_table, head, tail_start, heights));
+        }
+        if let Some((fresh, replaced, old_len)) = spliced {
+            self.splice_toc_widths(fresh.clone(), replaced, old_len, &text_system);
+            // 目录列表只把换进来的条目换成没测量的,其余条目量过的尺寸照旧,滚动位置由 splice 自己平移
+            self.toc_list_state.splice(fresh.start..fresh.start + replaced, fresh.len());
+            self.splice_toc_heights();
+        }
+        // 列表只把窗口里的条目换成没测量的,其余条目量过的尺寸照旧;最后一块带着文末留白,
+        // 块数变了它就得换人,新旧最后一块都要重测
+        self.list_state.splice(head..tail_start, new_count);
+        let delta = new_count as isize - (tail_start - head) as isize;
+        let last = self.blocks.len().saturating_sub(1);
+        if delta != 0 && !self.blocks.is_empty() {
+            self.list_state.splice(last..last + 1, 1);
+            let previous_last = (last as isize - delta) as usize;
+            if previous_last != last {
+                self.list_state.splice(previous_last..previous_last + 1, 1);
+            }
+        }
+        self.list_state.scroll_to(top);
+    }
+
+    /// 目录列表的实际宽度。gpui 的列表宽度一变就把全部条目作废重测、整棵表重建(十万条目录
+    /// 约 6 ms):最宽的标题每多打一个字,列表就宽一点,每键都触发。所以列表宽度比内容宽度
+    /// 多留一截余量——内容顶到列表宽度才跟着长,缩到余量之外才跟着缩;横向滚到底时右侧
+    /// 最多多出一段余量的空白。
+    fn toc_list_width(&mut self) -> f32 {
+        banded_width(&mut self.toc_list_w, self.toc_w)
+    }
+
+    /// 目录的行高表:每行一样高,只跟条数有关,条数没变就不重建。
+    fn splice_toc_heights(&mut self) {
+        let count = toc_read(&self.toc).len();
+        if self.toc_height_table.len() != count {
+            self.toc_height_table = Arc::new(HeightTable::uniform(count, TOC_ROW_H));
+        }
+    }
+
+    /// 目录按窗口换过了:逐项宽度只重量换进来的那几条(`fresh` 是它们在新目录里的下标,
+    /// `replaced` 是换掉的条数,`old_len` 是拼接前的条数),其余照旧。整形一条只要几微秒,
+    /// 把整张目录逐条重量一遍在标题多的文档里要几十毫秒——在标题文字里打字时每键都会改目录。
+    /// 缓存与旧目录对不上(还没量过)就清空,宽度置 0,下一帧整表重量。
+    fn splice_toc_widths(&mut self, fresh: Range<usize>, replaced: usize, old_len: usize, text_system: &Rc<gpui::WindowTextSystem>) {
+        if self.toc_widths.len() != old_len {
+            self.toc_widths.clear();
+            self.toc_w = 0.0;
+            return;
+        }
+        let toc = toc_read(&self.toc);
+        let shaper = toc_shapable(toc.len()).then(|| text_system.clone());
+        let widths: Vec<f32> =
+            toc[fresh.clone()].iter().map(|entry| toc_entry_width(entry, &self.theme, shaper.as_ref())).collect();
+        self.toc_widths.splice(fresh.start..fresh.start + replaced, widths);
+        self.toc_w = toc_width_of(&self.toc_widths);
+    }
 
     /// Ctrl+E 或顶栏的切换:预览(只读)↔ 编辑。切到编辑模式后点一下正文落下光标。
     fn toggle_editing(&mut self, _action: &ToggleEditing, window: &mut Window, cx: &mut Context<Self>) {
@@ -2003,6 +2274,7 @@ impl Viewer {
                 self.source_label = self.title_name.clone().into();
                 self.base_dir = path.parent().map(|p| p.to_path_buf());
                 self.saved_hash = Some(text_hash(&self.buf.text));
+                self.saved_len = self.buf.text.len();
                 self.dirty = false;
                 self.save_error = None;
                 // 存进文件了:崩溃恢复的草稿没有存在的意义
@@ -2172,7 +2444,7 @@ impl Viewer {
     /// 表格单元格里的回车另走 [`Self::table_enter`]。
     fn newline_kind(&self) -> Newline {
         let cursor = self.buf.cursor;
-        match self.blocks.get(self.block_at(cursor)) {
+        match self.blocks.get(self.block_at(cursor)).as_deref() {
             Some(markdown::Block::Code { .. } | markdown::Block::Table { .. } | markdown::Block::RawHtml(_)) => {
                 Newline::Plain
             }
@@ -2189,7 +2461,7 @@ impl Viewer {
     /// 表格单元格里的删除另走 [`Self::table_erase`]。
     fn erase_kind(&self, backward: bool) -> Erase {
         let raw = matches!(
-            self.blocks.get(self.block_at(self.buf.cursor)),
+            self.blocks.get(self.block_at(self.buf.cursor)).as_deref(),
             Some(markdown::Block::Code { .. } | markdown::Block::Table { .. } | markdown::Block::RawHtml(_))
         );
         if raw || self.buf.selection().is_some() {
@@ -2230,15 +2502,16 @@ impl Viewer {
             let pos = if cursor == self.buf.cursor {
                 self.active_cell()?
             } else {
-                match table::spot(cells, &self.buf.text, cursor) {
+                match table::spot(&cells, &self.buf.text, cursor) {
                     TableSpot::Cell(pos) => pos,
                     TableSpot::Line { .. } => return self.shape_blank_line(cursor, window),
                 }
             };
             return self.shape_cell(ix, pos, window);
         }
-        let block = self.blocks.get(ix)?;
-        let range = live_range(block, &self.block_ranges, ix, cursor, &self.buf.text);
+        let block = self.blocks.get(ix);
+        let block = block.as_deref()?;
+        let range = live_range(block, self.block_ranges.as_ref(), ix, cursor, &self.buf.text);
         let content = live_content(block, range.clone(), &self.buf.text, LiveMarks::default(), &self.theme, &self.metrics());
         let wrap = live_wrap_width(self.text_width, &content.spec);
         Some((range, shape_live(&window.text_system(), &content, wrap)?, content.spec))
@@ -2396,9 +2669,9 @@ impl Viewer {
     // ──────────────── 编辑:表格 ────────────────
 
     /// 第 ix 块是顶层表格时,返回它各单元格的源码区间。
-    fn table_cells(&self, ix: usize) -> Option<&markdown::TableCells> {
+    fn table_cells(&self, ix: usize) -> Option<Cells> {
         match self.blocks.get(ix) {
-            Some(markdown::Block::Table { cells, .. }) => Some(cells),
+            Some(block) if matches!(&*block, markdown::Block::Table { .. }) => Some(Cells(block)),
             _ => None,
         }
     }
@@ -2406,14 +2679,14 @@ impl Viewer {
     /// 光标在表格块里的落点;不在表格里返回 None。
     fn table_spot(&self) -> Option<TableSpot> {
         let cells = self.table_cells(self.block_at(self.buf.cursor))?;
-        Some(table::spot(cells, &self.buf.text, self.buf.cursor))
+        Some(table::spot(&cells, &self.buf.text, self.buf.cursor))
     }
 
     /// 光标所在的单元格,不在单元格里返回 None。
     fn active_cell(&self) -> Option<CellPos> {
         let (cur, text) = (self.buf.cursor, self.buf.text.as_str());
         let cells = self.table_cells(self.block_at(cur))?;
-        self.cell.filter(|pos| table::holds(cells, *pos, cur)).or_else(|| match table::spot(cells, text, cur) {
+        self.cell.filter(|pos| table::holds(&cells, *pos, cur)).or_else(|| match table::spot(&cells, text, cur) {
             TableSpot::Cell(pos) => Some(pos),
             TableSpot::Line { .. } => None,
         })
@@ -2422,7 +2695,7 @@ impl Viewer {
     /// 光标所在单元格的内容区间。
     fn cell_range(&self) -> Option<Range<usize>> {
         let cells = self.table_cells(self.block_at(self.buf.cursor))?;
-        table::content(cells, &self.buf.text, self.active_cell()?)
+        table::content(&cells, &self.buf.text, self.active_cell()?)
     }
 
     /// 光标动了之后:进了表格就记下所在单元格(渲染、键盘导航都认它);
@@ -2430,7 +2703,7 @@ impl Viewer {
     /// 光标在格的内容或两侧空白里(刚敲的空格后面)就原地不动,不然接着打字会插到空格前面。
     fn sync_cell(&mut self) {
         let (cur, text) = (self.buf.cursor, self.buf.text.as_str());
-        let cells = self.table_cells(self.block_at(cur)).cloned();
+        let cells = self.table_cells(self.block_at(cur));
         self.cell = self.cell.filter(|pos| cells.as_ref().is_some_and(|c| table::holds(c, *pos, cur)));
         let (Some(cells), false) = (cells, self.cell.is_some()) else { return };
         let TableSpot::Cell(pos) = table::spot(&cells, text, cur) else { return };
@@ -2448,16 +2721,16 @@ impl Viewer {
         let text = self.buf.text.as_str();
         let cell_of = |byte: usize| -> Option<Range<usize>> {
             let cells = self.table_cells(self.block_at(byte))?;
-            match table::spot(cells, text, byte) {
-                TableSpot::Cell(pos) => table::content(cells, text, pos),
+            match table::spot(&cells, text, byte) {
+                TableSpot::Cell(pos) => table::content(&cells, text, pos),
                 TableSpot::Line { .. } => None,
             }
         };
         // 锚点所在的格:行尾少写的格靠记着的那一格认
         let anchor_cell = self
             .cell
-            .filter(|pos| self.table_cells(self.block_at(anchor)).is_some_and(|c| table::holds(c, *pos, anchor)))
-            .and_then(|pos| self.table_cells(self.block_at(anchor)).and_then(|c| table::content(c, text, pos)))
+            .filter(|pos| self.table_cells(self.block_at(anchor)).is_some_and(|c| table::holds(&c, *pos, anchor)))
+            .and_then(|pos| self.table_cells(self.block_at(anchor)).and_then(|c| table::content(&c, text, pos)))
             .or_else(|| cell_of(anchor));
         match (anchor_cell, cell_of(target)) {
             (Some(g), _) => target.clamp(g.start, g.end),
@@ -2469,12 +2742,12 @@ impl Viewer {
     /// 某个表格单元格按行内原文显示时的范围、整形结果与排版规格(键盘导航用,与绘制同一套整形)。
     fn shape_cell(&self, ix: usize, pos: CellPos, window: &Window) -> Option<(Range<usize>, ShapedText, LiveSpec)> {
         let cells = self.table_cells(ix)?;
-        let range = table::display(cells, &self.buf.text, pos, self.buf.cursor)?;
+        let range = table::display(&cells, &self.buf.text, pos, self.buf.cursor)?;
         let marks = LiveMarks { selection: self.buf.selection().map(|(a, b)| a..b), marked: self.buf.marked_range(), search: Vec::new() };
         let m = self.metrics();
         let mut content = cell_live(range, &self.buf.text, &marks, &self.theme, &m)?;
-        content.spec = cell_spec(self.text_width, &self.theme, &m, table::cols(cells), pos.col);
-        let wrap = cell_wrap_width(self.text_width, &m, table::cols(cells));
+        content.spec = cell_spec(self.text_width, &self.theme, &m, table::cols(&cells), pos.col);
+        let wrap = cell_wrap_width(self.text_width, &m, table::cols(&cells));
         let shaped = shape_live(window.text_system(), &content, Some(wrap))?;
         Some((content.range.clone(), shaped, content.spec))
     }
@@ -2523,7 +2796,7 @@ impl Viewer {
             let at = match spot {
                 Some(TableSpot::Line { above: true }) => 0.0,
                 Some(TableSpot::Line { above: false }) => 1.0,
-                Some(TableSpot::Cell(pos)) => (pos.row as f32 + 0.5) / table::row_count(cells) as f32,
+                Some(TableSpot::Cell(pos)) => (pos.row as f32 + 0.5) / table::row_count(&cells) as f32,
                 None => 0.5,
             };
             top + (table.item_top(ix + 1) - top) * at
@@ -2563,9 +2836,9 @@ impl Viewer {
         let ix = self.block_at(cur);
         let Some(pos) = self.active_cell() else { return };
         let Some(cells) = self.table_cells(ix) else { return };
-        let Some(range) = table::content(cells, &self.buf.text, pos) else { return };
+        let Some(range) = table::content(&cells, &self.buf.text, pos) else { return };
         // 扩选只到内容的边缘:选区不进两侧的空白
-        let Some(raw) = table::raw(cells, pos) else { return };
+        let Some(raw) = table::raw(&cells, pos) else { return };
         let raw = if extend { range.clone() } else { raw.clone() };
         let target = table::step(&self.buf.text, &range, &raw, cur, dir, word).or_else(|| {
             // 按词移动到了头:停在单元格边缘
@@ -2582,12 +2855,12 @@ impl Viewer {
             return;
         }
         // 单元格边缘:去上一格的末尾 / 下一格的开头
-        let k = table::index(cells, pos) as isize + dir;
+        let k = table::index(&cells, pos) as isize + dir;
         if k < 0 {
             return;
         }
-        let Some(next) = table::at_index(cells, k as usize) else { return };
-        let Some(g) = table::content(cells, &self.buf.text, next) else { return };
+        let Some(next) = table::at_index(&cells, k as usize) else { return };
+        let Some(g) = table::content(&cells, &self.buf.text, next) else { return };
         self.cell = Some(next);
         self.caret_wrap_start = false;
         self.buf.set_cursor(if dir < 0 { g.end } else { g.start }, false);
@@ -2627,7 +2900,7 @@ impl Viewer {
             return;
         }
         let target_row = pos.row as isize + dir;
-        let rows = self.table_cells(ix).map_or(0, table::row_count);
+        let rows = self.table_cells(ix).map_or(0, |cells| table::row_count(&cells));
         if target_row >= 0 && (target_row as usize) < rows {
             // dx 是相对这一格文字左缘的距离,同一列的格文字左缘相同
             self.enter_cell(ix, CellPos { row: target_row as usize, col: pos.col }, dir < 0, dx + spec.inset, window, cx);
@@ -2672,11 +2945,11 @@ impl Viewer {
     /// 走进第 `ix` 块(表格):按横向位置落到首行(从上往下)或末行(从下往上)里最近的单元格。
     fn enter_table(&mut self, ix: usize, dir: isize, abs_x: f32, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(cells) = self.table_cells(ix) else { return false };
-        let rows = table::row_count(cells);
+        let rows = table::row_count(&cells);
         if rows == 0 {
             return false;
         }
-        let pos = CellPos { row: if dir < 0 { rows - 1 } else { 0 }, col: self.col_at_x(table::cols(cells), abs_x) };
+        let pos = CellPos { row: if dir < 0 { rows - 1 } else { 0 }, col: self.col_at_x(table::cols(&cells), abs_x) };
         self.enter_cell(ix, pos, dir < 0, abs_x, window, cx)
     }
 
@@ -2723,8 +2996,8 @@ impl Viewer {
         let Some(cells) = self.table_cells(ix) else { return };
         let Some(pos) = self.active_cell() else { return };
         let next = CellPos { row: pos.row + 1, col: pos.col };
-        if next.row < table::row_count(cells) {
-            if let Some(g) = table::content(cells, &self.buf.text, next) {
+        if next.row < table::row_count(&cells) {
+            if let Some(g) = table::content(&cells, &self.buf.text, next) {
                 self.cell = Some(next);
                 self.sticky_x = None;
                 self.caret_wrap_start = false;
@@ -2747,12 +3020,12 @@ impl Viewer {
         let ix = self.block_at(self.buf.cursor);
         let Some(cells) = self.table_cells(ix) else { return };
         let Some(pos) = self.active_cell() else { return };
-        let k = table::index(cells, pos) as isize + if backward { -1 } else { 1 };
+        let k = table::index(&cells, pos) as isize + if backward { -1 } else { 1 };
         if k < 0 {
             return;
         }
-        if let Some(next) = table::at_index(cells, k as usize) {
-            if let Some(g) = table::content(cells, &self.buf.text, next) {
+        if let Some(next) = table::at_index(&cells, k as usize) {
+            if let Some(g) = table::content(&cells, &self.buf.text, next) {
                 self.cell = Some(next);
                 self.sticky_x = None;
                 self.caret_wrap_start = false;
@@ -2775,7 +3048,7 @@ impl Viewer {
         }
         let ix = self.block_at(self.buf.cursor);
         !matches!(
-            self.blocks.get(ix),
+            self.blocks.get(ix).as_deref(),
             Some(markdown::Block::Code { .. }) | Some(markdown::Block::Table { .. }) | Some(markdown::Block::RawHtml(_))
         )
     }
@@ -2847,7 +3120,7 @@ impl Viewer {
         }
         let text = self.buf.text.clone();
         let cursor = self.buf.cursor;
-        let sel = self.buf.selection().filter(|_| !matches!(self.blocks.get(self.block_at(cursor)), Some(markdown::Block::Code { .. })));
+        let sel = self.buf.selection().filter(|_| !matches!(self.blocks.get(self.block_at(cursor)).as_deref(), Some(markdown::Block::Code { .. })));
         let (a, b, ins, caret) = commands::link_edit(&text, cursor, sel);
         if ins.is_empty() {
             return;
@@ -3175,13 +3448,13 @@ impl Viewer {
         self.config.language = (setting != typemark::i18n::SYSTEM).then(|| setting.to_string());
         self.config.save();
         typemark::i18n::set(typemark::i18n::resolve(self.config.language.as_deref()));
-        self.stats = tr!("{} 块 · {} 字符", markdown::parse(&self.buf.text).len(), self.buf.text.chars().count()).into();
+        self.update_stats();
         self.save_error = None;
         self.key_hint = None;
         if self.file_path.is_none() {
             self.source_label = tr!("内置示例 sample.md").into();
             // 开着的正是没改过的内置示例：换成新语言的那一份
-            if self.saved_hash == Some(text_hash(&self.buf.text)) {
+            if !self.is_dirty() {
                 self.load_source(sample_text().to_string(), cx);
                 return;
             }
@@ -3208,7 +3481,7 @@ impl Viewer {
     /// 在光标所在行的下面加一个空行(沿用这一行的写法),光标落到新行第 `col` 格。
     fn table_new_row(&mut self, col: usize, window: &mut Window, cx: &mut Context<Self>) {
         let ix = self.block_at(self.buf.cursor);
-        let Some(cells) = self.table_cells(ix).cloned() else { return };
+        let Some(cells) = self.table_cells(ix) else { return };
         let Some(pos) = self.active_cell() else { return };
         let row = pos.row + 1;
         let Some((at, text, caret)) = table::new_row(&cells, &self.buf.text, pos.row, col) else { return };
@@ -3227,7 +3500,7 @@ impl Viewer {
 
     /// 末行向下走、表格后面没有别的块:在表格后面补一个空段落(与表格隔一个空行),光标落到那一行。
     fn append_paragraph_after(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(cells) = self.table_cells(ix).cloned() else { return };
+        let Some(cells) = self.table_cells(ix) else { return };
         let last = table::row_count(&cells).saturating_sub(1);
         let Some(line) = table::row_line(&cells, &self.buf.text, last) else { return };
         // 紧挨着表格行的下一行会被当成表格的一行:先保证空出一行
@@ -3273,8 +3546,8 @@ impl Viewer {
     }
 
     /// 正在输入的单元格:区间表与格的位置(光标在单元格里时)。
-    fn typing_cell(&self) -> Option<(markdown::TableCells, CellPos)> {
-        let cells = self.table_cells(self.block_at(self.buf.cursor))?.clone();
+    fn typing_cell(&self) -> Option<(Cells, CellPos)> {
+        let cells = self.table_cells(self.block_at(self.buf.cursor))?;
         Some((cells, self.active_cell()?))
     }
 
@@ -3305,12 +3578,12 @@ impl Viewer {
     // ──────────────── 表格的行列命令 ────────────────
 
     /// 行列命令的公共闸门:编辑模式 + 光标在某个单元格里。返回格与所在行的格区间表。
-    fn table_command_cell(&self) -> Option<(markdown::TableCells, CellPos)> {
+    fn table_command_cell(&self) -> Option<(Cells, CellPos)> {
         if !self.editing() {
             return None;
         }
         let pos = self.active_cell()?;
-        let cells = self.table_cells(self.block_at(self.buf.cursor))?.clone();
+        let cells = self.table_cells(self.block_at(self.buf.cursor))?;
         Some((cells, pos))
     }
 
@@ -3457,7 +3730,7 @@ impl Viewer {
     /// 某个源码字节在表格块里的落点(不在表格里返回 None)。
     fn spot_at(&self, byte: usize) -> Option<TableSpot> {
         let cells = self.table_cells(self.block_at(byte))?;
-        Some(table::spot(cells, &self.buf.text, byte))
+        Some(table::spot(&cells, &self.buf.text, byte))
     }
 
     /// 某段文字(窗口坐标)上的位置 → 源码字节,以及它是否就是所在视觉行的行首。
@@ -3509,7 +3782,7 @@ impl Viewer {
         // 点在表格单元格上:光标落进这一格(格里的空白处也算)
         if let Some(pos) = cell
             && let Some(g) =
-                self.table_cells(self.block_at(byte)).and_then(|c| table::content(c, &self.buf.text, pos))
+                self.table_cells(self.block_at(byte)).and_then(|c| table::content(&c, &self.buf.text, pos))
         {
             byte = byte.clamp(g.start, g.end);
         }
@@ -3536,16 +3809,16 @@ impl Viewer {
                 // 表格:三击选中这一格的内容;表格前/后的空行只选这一行
                 let r = match (cell, self.spot_at(byte)) {
                     (Some(pos), _) => {
-                        self.table_cells(self.block_at(byte)).and_then(|c| table::content(c, &self.buf.text, pos)).unwrap_or(byte..byte)
+                        self.table_cells(self.block_at(byte)).and_then(|c| table::content(&c, &self.buf.text, pos)).unwrap_or(byte..byte)
                     }
                     (_, Some(TableSpot::Line { .. })) => line_range(&self.buf.text, byte),
-                    _ => self.block_ranges[self.block_at(byte)].clone(),
+                    _ => self.block_ranges.get(self.block_at(byte)).unwrap_or(byte..byte),
                 };
                 self.buf.select(r.start, r.end);
             }
             _ => {
                 if ctrl && !extend && let Some(url) = self.link_at(pos) {
-                    follow_link(&self.toc, &url, &self.list_state, &self.toc_list_state, &self.active_block_ix);
+                    follow_link(&toc_read(&self.toc), &url, &self.list_state, &self.toc_list_state, &self.active_block_ix);
                     // 跳转只是登记了目标位置和目录高亮,要有新的一帧才会生效
                     cx.notify();
                     return;
@@ -3580,9 +3853,9 @@ impl Viewer {
 /// 编辑后列表的滚动位置:编辑前贴着视口顶部的那段文字,编辑后还贴着视口顶部。
 /// 源码位置随编辑平移;顶部那块被并进前面的块时(行首退格),把并进来的高度补到偏移里。
 fn anchored_top(
-    old_ranges: &[Range<usize>],
+    old_ranges: &markdown::RangeTable,
     old_top: ListOffset,
-    new_ranges: &[Range<usize>],
+    new_ranges: &markdown::RangeTable,
     op: &EditOp,
     old_table: &HeightTable,
     m: &metrics::Metrics,
@@ -3603,7 +3876,7 @@ fn anchored_top(
         }
     };
     let p = moved(old.start);
-    let ix = new_ranges.partition_point(|r| r.start <= p).saturating_sub(1);
+    let ix = new_ranges.starts_until(p).saturating_sub(1);
     let offset = match new_ranges.get(ix) {
         Some(r) if r.start == p => t_off,
         Some(r) => {
@@ -3611,7 +3884,7 @@ fn anchored_top(
             let mut merged = 0.0;
             for j in (0..t_ix).rev() {
                 merged += old_table.item_top(j + 1) - old_table.item_top(j) - m.gap();
-                if moved(old_ranges[j].start) == r.start {
+                if moved(old_ranges.get(j).map_or(0, |r| r.start)) == r.start {
                     break;
                 }
             }
@@ -4020,13 +4293,16 @@ impl EntityInputHandler for Viewer {
 /// 渲染单条目录条目（虚拟化目录列表的条目构建）。
 fn render_toc_entry(
     item_ix: usize,
-    toc: &std::sync::Arc<Vec<TocEntry>>,
+    toc: &TocHandle,
     theme: &Theme,
     active_cell: &Rc<Cell<Option<usize>>>,
     doc_list: &gpui::ListState,
     toc_list: &ListState,
     view_id: gpui::EntityId,
 ) -> gpui::AnyElement {
+    // 目录句柄留给点击回调;这里只借读锁里的那一条
+    let handle = Arc::clone(toc);
+    let toc = toc_read(toc);
     let Some(entry) = toc.get(item_ix) else {
         return div().into_any_element();
     };
@@ -4038,7 +4314,7 @@ fn render_toc_entry(
     let active_cell = active_cell.clone();
     let doc_list = doc_list.clone();
     let toc_list = toc_list.clone();
-    let toc = Arc::clone(toc);
+    let toc = handle;
 
     div()
         .id(("toc-entry", block_ix))
@@ -4059,7 +4335,7 @@ fn render_toc_entry(
         .hover(|style| style.bg(theme.chrome_hover_bg).cursor_pointer())
         .cursor_pointer()
         .on_click(move |_event, _window, cx| {
-            jump_to_heading(&toc, block_ix, &doc_list, &toc_list, &active_cell);
+            jump_to_heading(&toc_read(&toc), block_ix, &doc_list, &toc_list, &active_cell);
             cx.notify(view_id);
         })
         .child(text_el(
@@ -4084,13 +4360,12 @@ impl Render for Viewer {
         if self.reveal_block.is_some() {
             self.reveal_block_top(window, cx);
         }
-        // 公式排完了:块的高度变了,重算高度表并让列表重新测量(排版完成前后滚动位置不跳)
+        // 公式排完了:带公式的块高度变了,只重算这几条(排版完成前后滚动位置不跳)
         if self.math_dirty {
             self.math_dirty = false;
             if self.table_width > 1.0 {
                 let width = self.table_width;
-                self.rebuild_height_table(width, window.text_system().clone());
-                self.remeasure_items();
+                self.refresh_math_heights(width, window.text_system().clone());
             }
         }
         // 上一次拖放已经结束(松手、拖出窗口、被取消):撤掉拖放提示框
@@ -4163,7 +4438,7 @@ impl Render for Viewer {
             caret_wrap_start: live_caret.wrap_start,
             caret_on: self.caret_on,
             edit_selection: self.buf.selection().map(|(a, b)| a..b),
-            source: Arc::from(self.buf.text.as_str()),
+            source: self.buf.text.clone(),
             ranges: self.block_ranges.clone(),
             marked: self.buf.marked_range(),
             caret_rect: self.caret_rect.clone(),
@@ -4206,8 +4481,10 @@ impl Render for Viewer {
         // 文件菜单的二级菜单:和右键菜单一样挂在窗口根上,不被主菜单的裁切挡住,也盖在主菜单上面
         let submenu_popup = self.submenu_open.map(|id| self.submenu_popup(id, cx));
         if self.toc_w <= 0.0 {
-            self.toc_w = toc_content_width(&self.toc, &self.theme, Some(window.text_system().clone()));
+            self.toc_widths = toc_entry_widths(&toc_read(&self.toc), &self.theme, Some(window.text_system().clone()));
+            self.toc_w = toc_width_of(&self.toc_widths);
         }
+        let toc_list_w = self.toc_list_width();
         if self.open_menu.is_none() {
             self.menu_bounds.set(None);
         }
@@ -4351,7 +4628,7 @@ impl Render for Viewer {
                                         .flex_1()
                                         .min_h_0()
                                         .child(self.toc_hscroll_bar(view_id))
-                                        .when(self.toc.is_empty(), |el| {
+                                        .when(toc_read(&self.toc).is_empty(), |el| {
                                             el.child(
                                                 div()
                                                     .px(px(10.))
@@ -4394,9 +4671,9 @@ impl Render for Viewer {
                                                     // 收缩到"已测量条目的总高",短列表的末尾几行画得出来却点不到
                                                     .with_sizing_behavior(gpui::ListSizingBehavior::Auto)
                                                     .size_full()
-                                                    // 宽度取"容器宽 / 最宽标题"的较大者,才有横向滚动范围
+                                                    // 宽度取"容器宽 / 最宽标题(留一段余量)"的较大者,才有横向滚动范围
                                                     .min_w_full()
-                                                    .w(px(self.toc_w))
+                                                    .w(px(toc_list_w))
                                                     .px(px(8.))
                                                     .pb(px(16.)),
                                                 )),
@@ -5862,7 +6139,11 @@ mod tests {
         cx.run_until_parked();
         let (text, is_code, block_ix) = viewer.read_with(cx, |v, _| {
             let ix = v.block_at(v.buf.cursor);
-            (v.buf.text.clone(), matches!(&v.blocks[ix], markdown::Block::Code { .. }), ix)
+            (
+                v.buf.text.to_string(),
+                v.blocks.get(ix).is_some_and(|block| matches!(block.as_ref(), markdown::Block::Code { .. })),
+                ix,
+            )
         });
         assert_eq!(text, "第一段。\n\n```\n```");
         assert!(is_code, "光标落在新代码块里");
@@ -5883,6 +6164,90 @@ mod tests {
         });
         let text = viewer.read_with(cx, |v, _| v.buf.text.clone());
         assert_eq!(text, "第一段。\n\n``");
+    }
+
+    /// 目录列表的宽度留有余量:最宽的标题变宽、变窄几个字都不动列表宽度。
+    #[test]
+    fn toc_list_width_keeps_a_slack_band() {
+        let (mut w, mut list) = (300.0_f32, 0.0_f32);
+        assert_eq!(banded_width(&mut list, w), 364.0, "第一次取内容宽加余量");
+        for _ in 0..8 {
+            w += 7.5; // 最宽的标题长了 60px
+        }
+        assert_eq!(banded_width(&mut list, w), 364.0, "没顶到列表宽度就不动");
+        w += 10.0;
+        assert_eq!(banded_width(&mut list, w), 434.0, "顶到了跟着长");
+        w = 310.0;
+        assert_eq!(banded_width(&mut list, w), 434.0, "缩了但还在余量带里,不动");
+        w = 200.0;
+        assert_eq!(banded_width(&mut list, w), 264.0, "缩出余量带才跟着缩");
+    }
+
+    /// 改标题走窗口路径:目录列表只拼接换进来的条目,条数要始终与目录一致——
+    /// 拼接范围算错,列表下标就和目录对不上(点目录跳错、高亮错行)。
+    #[gpui::test]
+    async fn editing_headings_keeps_the_toc_list_in_sync(cx: &mut TestAppContext) {
+        let theme = Theme::new(ThemeName::Light, "Noto Sans".into(), "DejaVu Sans Mono".into(), None);
+        let config = config::Config { default_mode: Some("edit".into()), ..Default::default() };
+        let src = "# 标题 甲\n\n正文。\n\n# 标题 乙\n\n正文。\n\n# 标题 丙\n\n正文。\n";
+        let (viewer, cx) = cx.add_window_view(|_window, cx| {
+            Viewer::new(
+                src.into(),
+                "t.md".into(),
+                "t.md".into(),
+                theme,
+                None,
+                std::sync::Arc::new(Vec::new()),
+                config,
+                None,
+                cx,
+            )
+        });
+        fn edit_at(
+            viewer: &gpui::Entity<Viewer>,
+            cx: &mut VisualTestContext,
+            at: usize,
+            f: impl FnOnce(&mut EditorBuf) -> Option<EditOp>,
+        ) {
+            cx.update(|window, cx| {
+                viewer.update(cx, |v, cx| {
+                    v.buf.set_cursor(at, false);
+                    v.after_caret_move(window, cx);
+                    v.edit(f, window, cx);
+                })
+            });
+        }
+        // 跑完重绘后目录、目录列表、目录行高表三者的内容与条数
+        let toc_is = |cx: &mut VisualTestContext, expected: &[&str]| {
+            cx.run_until_parked();
+            cx.update(|_, cx| cx.refresh_windows());
+            cx.run_until_parked();
+            let (texts, listed, rows) = viewer.read_with(cx, |v, _| {
+                (toc_read(&v.toc).iter().map(|e| e.text.clone()).collect::<Vec<_>>(), v.toc_list_state.item_count(), v.toc_height_table.len())
+            });
+            assert_eq!(texts, expected, "目录内容");
+            assert_eq!(listed, expected.len(), "目录列表条目数");
+            assert_eq!(rows, expected.len(), "目录行高表条目数");
+        };
+        // 第二个标题:`#` 的位置和标题文字的开头
+        let (h2, t2) = (src.find("# 标题 乙").unwrap(), src.find("标题 乙").unwrap());
+        edit_at(&viewer, cx, t2 + "标题 乙".len(), |buf| buf.type_text("x"));
+        toc_is(cx, &["标题 甲", "标题 乙x", "标题 丙"]);
+        edit_at(&viewer, cx, t2 + "标题 乙x".len(), |buf| buf.type_text("yz"));
+        toc_is(cx, &["标题 甲", "标题 乙xyz", "标题 丙"]);
+        // 行首插一个字:这一行不再是标题,目录少一条;删掉它,标题回来
+        edit_at(&viewer, cx, h2, |buf| buf.type_text("x"));
+        toc_is(cx, &["标题 甲", "标题 丙"]);
+        edit_at(&viewer, cx, h2, |buf| Some(buf.replace_range(h2, h2 + 1, "")));
+        toc_is(cx, &["标题 甲", "标题 乙xyz", "标题 丙"]);
+        // 标题末尾回车、再写一个标题(`edit` 一次只收一个编辑操作,分两次):目录多一条,
+        // 后面条目的块下标后移
+        edit_at(&viewer, cx, t2 + "标题 乙xyz".len(), |buf| buf.newline(&Newline::Paragraph));
+        toc_is(cx, &["标题 甲", "标题 乙xyz", "标题 丙"]);
+        edit_at(&viewer, cx, t2 + "标题 乙xyz".len() + 2, |buf| buf.type_text("# 标题 丁"));
+        toc_is(cx, &["标题 甲", "标题 乙xyz", "标题 丁", "标题 丙"]);
+        let (ding, bing) = viewer.read_with(cx, |v, _| (toc_read(&v.toc)[2].block_ix, toc_read(&v.toc)[3].block_ix));
+        assert_eq!((ding, bing), (3, 5), "新标题占一块,「标题 丙」后移到第 5 块");
     }
 
     /// 拖选手势期间活动块冻结在按下时的块上,版面也必须保持按下前的样子。活动块若跟着
@@ -6117,7 +6482,7 @@ mod tests {
     }
 
     fn text_of(viewer: &gpui::Entity<Viewer>, cx: &mut VisualTestContext) -> String {
-        viewer.read_with(cx, |v, _| v.buf.text.clone())
+        viewer.read_with(cx, |v, _| v.buf.text.to_string())
     }
 
     /// 设置页打开后焦点在搜索框上:输入进搜索框,撤销/退格/全选/切模式这些快捷键不碰文档;
@@ -6744,7 +7109,7 @@ mod tests {
         assert!(viewer.read_with(cx, |v, _| v.config.math_linear() && !v.math_typeset() && v.inline_math(false).linear));
         draw_frames(cx, 2);
         assert!(math_hits(&viewer, cx).is_empty(), "线性文本不排版，没有公式位置");
-        assert!(viewer.read_with(cx, |v, _| v.toc.is_empty() || v.blocks.len() == 1));
+        assert!(viewer.read_with(cx, |v, _| toc_read(&v.toc).is_empty() || v.blocks.len() == 1));
     }
 
     /// 3×2 像素的 PNG(74 字节)。
@@ -6853,6 +7218,70 @@ mod tests {
         });
         assert!(attachments.join(name).exists(), "撤销不删附件文件");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// 崩溃恢复的草稿在后台写：改完字、后台任务跑完，草稿就是当时的全文；保存之后草稿被清掉
+    /// （清掉排在在途的那次写之后，不会又被写回来）。
+    #[gpui::test]
+    async fn draft_is_written_in_background(cx: &mut TestAppContext) {
+        let dir = scratch_dir("draft");
+        session::override_state_dir(Some(dir.join("state")));
+        let doc = dir.join("doc.md");
+        std::fs::write(&doc, "第一段。\n").unwrap();
+        let (viewer, cx) = viewer_with_file_under_component_root(cx, &doc, config::Config { default_mode: Some("edit".into()), ..Default::default() });
+        cx.update(|window, cx| viewer.update(cx, |v, cx| {
+            v.buf.set_cursor(v.buf.text.len(), false);
+            v.after_caret_move(window, cx);
+            v.replace_text_in_range(None, "改过了", window, cx);
+        }));
+        assert!(viewer.read_with(cx, |v, _| v.draft_writing), "改完字草稿活排进了后台，还没写");
+        cx.run_until_parked();
+        assert_eq!(session::read_draft(Some(&doc)).as_deref(), Some("第一段。\n改过了"));
+        cx.update(|_, cx| viewer.update(cx, |v, cx| v.write_to(&doc, cx)));
+        cx.run_until_parked();
+        assert_eq!(session::read_draft(Some(&doc)), None, "保存后草稿清掉");
+        session::override_state_dir(None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// 公式排完了只重算带公式的块：别的块高度一个像素不动，带公式那块按排版结果变了，
+    /// 列表条目数不变。
+    #[gpui::test]
+    async fn finished_math_only_remeasures_math_blocks(cx: &mut TestAppContext) {
+        let mut source = String::new();
+        for i in 0..30 {
+            source.push_str(&format!("第 {i} 段普通文字，写长一点好让每段占几行，公式在它们中间。\n\n"));
+        }
+        source.push_str("$$\\int_0^1 x^2\\,dx + \\frac{a+b}{c}$$\n\n");
+        for i in 0..40 {
+            source.push_str(&format!("尾段 {i}，也是普通文字。\n\n"));
+        }
+        let (viewer, cx) = viewer_for_dialog_test(cx, &source, None);
+        // 排版效果要有数学字体才算得出来；测试里挂一个假的
+        let font = cx.update(|_, cx| MathFont::fake(cx, "TypemarkTestMath"));
+        cx.update(|_, cx| viewer.update(cx, |v, _| v.math_font = Some(font)));
+        draw_frames(cx, 3);
+        let (before, key) = viewer.read_with(cx, |v, _| {
+            let Some(block) = v.blocks.get(30) else { panic!("第 30 块该在") };
+            let Block::Math(text) = block.as_ref() else { panic!("第 30 块该是公式：{block:?}") };
+            assert_eq!(v.math_blocks, [30], "只有中间那块带公式");
+            (v.height_table.clone(), math::key(markdown::math_source(&text.s), true))
+        });
+        // 后台排完了：这条公式没排出来（高度 = 源码行 + 错误提示行）
+        cx.update(|_, cx| viewer.update(cx, |v, cx| {
+            v.math.borrow_mut().insert(key, MathState::Failed("排不了".into()));
+            v.math_dirty = true;
+            cx.notify();
+        }));
+        draw_frames(cx, 3);
+        viewer.read_with(cx, |v, _| {
+            let after = &v.height_table;
+            let changed: Vec<usize> = (0..v.blocks.len())
+                .filter(|&ix| (after.item_height(ix) - before.item_height(ix)).abs() > 0.01)
+                .collect();
+            assert_eq!(changed, [30], "只有带公式那一块的高度变了");
+            assert!(after.item_height(30) > before.item_height(30));
+        });
     }
 
     /// 预览模式下粘贴:接到文末(文件末尾的换行还留在最后),并滚到新图片;文档没有光标。

@@ -203,7 +203,7 @@ impl Viewer {
     fn request(&self, format: Format) -> Export {
         Export {
             format,
-            source: self.buf.text.clone(),
+            source: self.buf.text.to_string(),
             base_dir: self.base_dir.clone(),
             attachments: (*self.attachments).clone(),
             title: self.title_name.clone(),

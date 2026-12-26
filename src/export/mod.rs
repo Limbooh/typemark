@@ -13,7 +13,7 @@ mod tdoc;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+use pulldown_cmark::{Event, Tag, TagEnd};
 
 use crate::image::ImageKind;
 use crate::tr;
@@ -188,7 +188,7 @@ impl<'a> Events<'a> {
     pub(crate) fn new(source: &'a str) -> Self {
         let mut items = Vec::new();
         let mut spans = Vec::new();
-        for (event, span) in Parser::new_ext(source, crate::markdown::parser_options()).into_offset_iter() {
+        for (event, span) in crate::markdown::events(source) {
             items.push(event.into_static());
             spans.push(span);
         }
