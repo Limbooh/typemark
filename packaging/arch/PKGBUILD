@@ -1,30 +1,36 @@
 # Maintainer: limbooh <limbooh@noreply.gitee.com>
 # contributer: limbooh <limbooh@noreply.gitee.com>
-# 发布一个新版本时更新 pkgver 与 sha256sums（typemark-v<pkgver>-linux-x64.tar.gz 的哈希
-# 在 Gitee Release 的说明里，或 sha256sum 下载包）。
+# 预编译二进制的包：source 取 Gitee Release 的免安装包，里面有程序、桌面入口、图标、MIME 与
+# AppStream 元数据。发布一个新版本时更新 pkgver 与 sha256sums（typemark-v<pkgver>-linux-x64.tar.gz
+# 的哈希见 Gitee Release 说明的 SHA256 段，或 sha256sum 下载包）。
 # 运行时依赖里 libvulkan 是 wgpu 渲染后端 dlopen 的；纯软件渲染装 mesa（含 lavapipe）。
 # AUR 上传要用 AUR 账号的 ssh key（git@gitee.com 无关），这里只维护 PKGBUILD 本身。
 
 pkgname=typemark
-pkgver=0.1.10
+pkgver=0.2.1
 pkgrel=1
 pkgdesc="GPU-rendered Markdown reader and Live Preview editor (Rust + GPUI, no browser engine)"
 arch=('x86_64')
 url="https://gitee.com/limbooh/typemark"
 license=('MIT')
-depends=('glibc>=2.30' 'libxau' 'libxcb' 'libxdmcp' 'libxkbcommon' 'libxkbcommon-x11')
+# 二进制是预编译、已剥离的：不让 makepkg 再剥一遍，也不出空的 debug 包
+options=('!strip' '!debug')
+# libXau / libXdmcp 是 libxcb 自己的依赖，跟着它装
+depends=('glibc>=2.30' 'libxcb' 'libxkbcommon' 'libxkbcommon-x11')
 optdepends=('vulkan-icd-driver: GPU rendering backend (wgpu loads libvulkan at runtime)'
             'noto-fonts-cjk: CJK text in documents, formulas and diagrams')
 source=("typemark-v${pkgver}-linux-x64.tar.gz::https://gitee.com/limbooh/typemark/releases/download/v${pkgver}/typemark-v${pkgver}-linux-x64.tar.gz")
-sha256sums=('e29a8bf22d225b458b06b5fa4a8fa2b515ea143b6cd51e01631c2fa5c2d66ae9')
+sha256sums=('0cdd38b7aa60bddf42f7273a9dbb1ff5bdba53e5525621e66618f859fbc14314')
 
 package() {
     install -Dm755 "${srcdir}/typemark" "${pkgdir}/usr/bin/typemark"
     install -Dm644 "${srcdir}/LICENSE" "${pkgdir}/usr/share/licenses/typemark/LICENSE"
-    install -Dm644 "${srcdir}/docs/typemark.svg" "${pkgdir}/usr/share/icons/hicolor/scalable/apps/typemark.svg"
-    for s in 16 22 24 32 48 64 128 256; do
-        rsvg-convert -w "$s" -h "$s" "${srcdir}/docs/typemark.svg" \
-            -o "${pkgdir}/usr/share/icons/hicolor/${s}x${s}/apps/typemark.png"
-    done
-    install -Dm644 "${srcdir}/docs/typemark.desktop" "${pkgdir}/usr/share/applications/typemark.desktop"
+    # 仓库里的 desktop 文件是模板（Exec 按 /usr/local 写的），这里装在 /usr/bin
+    install -d "${pkgdir}/usr/share/applications"
+    sed 's|^Exec=.*|Exec=/usr/bin/typemark %f|' "${srcdir}/docs/typemark.desktop" \
+        > "${pkgdir}/usr/share/applications/typemark.desktop"
+    chmod 644 "${pkgdir}/usr/share/applications/typemark.desktop"
+    cp -r "${srcdir}/icons/hicolor" "${pkgdir}/usr/share/icons/"
+    install -Dm644 "${srcdir}/typemark-markdown.xml" "${pkgdir}/usr/share/mime/packages/typemark-markdown.xml"
+    install -Dm644 "${srcdir}/typemark.metainfo.xml" "${pkgdir}/usr/share/metainfo/typemark.metainfo.xml"
 }
