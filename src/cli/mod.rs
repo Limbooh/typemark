@@ -31,7 +31,7 @@ pub fn dispatch(args: &[String]) -> Option<i32> {
         }
         "-V" | "--version" => {
             attach_console();
-            say(&format!("typemark {}", mcp::version()));
+            say(&format!("typemark {}{}", mcp::version(), crate::build_variant()));
             Some(0)
         }
         "convert" | "export" | "import" | "url" | "clip" | "mcp" | "skill" => {

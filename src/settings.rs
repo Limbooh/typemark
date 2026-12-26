@@ -597,7 +597,10 @@ impl Viewer {
             SettingPage::new(tr!("关于")).default_open(true).group(
                 SettingGroup::new()
                     .title("Typemark")
-                    .item(info_row(tr!("版本"), env!("CARGO_PKG_VERSION").to_string()))
+                    .item(info_row(
+                        tr!("版本"),
+                        format!("{}{}", env!("CARGO_PKG_VERSION"), typemark::build_variant()),
+                    ))
                     .item(
                         SettingItem::new(
                             tr!("项目主页"),

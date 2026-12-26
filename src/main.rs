@@ -5008,7 +5008,10 @@ impl Viewer {
                                                 div()
                                                     .text_size(px(12.5))
                                                     .text_color(muted)
-                                                    .child(tr!("版本 {}", env!("CARGO_PKG_VERSION"))),
+                                                    .child(tr!(
+                                                        "版本 {}",
+                                                        format!("{}{}", env!("CARGO_PKG_VERSION"), typemark::build_variant())
+                                                    )),
                                             ),
                                     )
                                     .child(div().text_size(px(13.)).child(tr!("用 GPU 渲染的 Markdown 编辑器与阅读器，带 Live\u{00A0}Preview 原地编辑。"))),
