@@ -2398,14 +2398,16 @@ impl HeightTable {
         (viewport * viewport / self.total).clamp(40.0, viewport - 8.0)
     }
 
+    /// 静态坐标所在的条目：最后一个起点不大于 `px` 的条目（都比它大时是第 0 条）。
+    /// 前缀和单调不减,二分查找,不随条目数线性变慢。
+    pub fn item_at(&self, px: f32) -> usize {
+        self.prefix.partition_point(|&v| v <= px).saturating_sub(1)
+    }
+
     /// 静态坐标 → (条目索引, 条目内偏移)。
     pub fn locate(&self, px: f32) -> (usize, f32) {
         let px = px.clamp(0.0, self.total);
-        let ix = self
-            .prefix
-            .partition_point(|&v| v <= px)
-            .saturating_sub(1)
-            .min(self.prefix.len().saturating_sub(2).max(0));
+        let ix = self.item_at(px).min(self.prefix.len().saturating_sub(2).max(0));
         (ix, px - self.item_top(ix))
     }
 }
@@ -2826,6 +2828,28 @@ mod tests {
         let nested = parse("> [!NOTE] 外层\n> > [!WARNING] 内层\n");
         let [Block::Callout { body, .. }, ..] = &nested[..] else { panic!("expected callout") };
         assert!(matches!(body[0], Block::Callout { kind: "warning", .. }), "嵌套引用同样改写");
+    }
+
+    #[test]
+    fn height_table_item_at_matches_linear_scan() {
+        // item_at 是二分;与「从后往前找最后一个起点不大于目标」的线性扫描逐点对拍。
+        // 掺进零高度条目(前缀和里出现相等的值),目标点也取到负数和文末留白里
+        let mut heights = Vec::new();
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        for _ in 0..400 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            heights.push(match state % 7 {
+                0 => 0.0,
+                k => 1.0 + k as f32 * 3.5,
+            });
+        }
+        let table = HeightTable::from_heights(heights, 250.0);
+        let n = table.prefix.len() - 1;
+        for step in -2..=2700 {
+            let px = step as f32 * 0.5;
+            let linear = (0..=n).rev().find(|&j| table.item_top(j) <= px).unwrap_or(0);
+            assert_eq!(table.item_at(px), linear, "px={px}");
+        }
     }
 
     #[test]

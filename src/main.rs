@@ -1790,7 +1790,7 @@ impl Viewer {
         } else {
             return;
         };
-        let item = (0..=self.blocks.len()).rev().find(|&j| table.item_top(j) <= target).unwrap_or(0);
+        let item = table.item_at(target);
         self.list_state
             .scroll_to(ListOffset { item_ix: item, offset_in_item: px(target - table.item_top(item)) });
     }

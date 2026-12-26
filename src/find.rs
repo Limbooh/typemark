@@ -434,7 +434,7 @@ impl Viewer {
             return;
         }
         let target = (view_top + y - view_h * 0.3).max(0.0);
-        let item = (0..=self.blocks.len()).rev().find(|&j| self.height_table.item_top(j) <= target).unwrap_or(0);
+        let item = self.height_table.item_at(target);
         self.list_state
             .scroll_to(ListOffset { item_ix: item, offset_in_item: px(target - self.height_table.item_top(item)) });
     }
