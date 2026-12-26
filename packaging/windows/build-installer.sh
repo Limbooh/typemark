@@ -8,8 +8,9 @@
 # 工具先在 PATH 里找，找不到再用 $TOOLCHAINS_DIR（默认 ~/toolchains）下解包好的：
 #   mingw/usr/bin  x86_64-w64-mingw32-gcc、x86_64-w64-mingw32-windres（Arch 的 mingw-w64-* 包）
 #   nsis/usr/bin   makensis，数据目录 nsis/usr/share/nsis（Debian 的 nsis、nsis-common 包）
-# 另需：带 x86_64-pc-windows-gnu 标准库的 Rust（rustup target add x86_64-pc-windows-gnu）、
-#       rsvg-convert（librsvg）、python3 + Pillow。
+# 另需：带 x86_64-pc-windows-gnu 标准库的 Rust（rustup target add x86_64-pc-windows-gnu；或把 rustup 的
+#       官方工具链整个目录放到 $TOOLCHAINS_DIR/rust-* 下，不装 rustup 也能用）、rsvg-convert（librsvg）、
+#       python3 + Pillow。
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
@@ -119,17 +120,24 @@ mkdir -p "$RES_DIR"
 x86_64-w64-mingw32-windres -I "$STAGE" -i "$STAGE/typemark.rc" -O coff -o "$RES_DIR/typemark.res.o"
 
 # ---- 交叉编译 ----
-# 选一个带 x86_64-pc-windows-gnu 标准库的 Rust：发行版自带的 rust 通常不带这个 target，优先用 rustup 的。
-# cargo 默认按 PATH 找 rustc，可能撞上别的版本，所以用 RUSTC 固定成同一个。
+# 选一个带 x86_64-pc-windows-gnu 标准库、且和这份标准库配套的 Rust：发行版自带的 rust 通常不带这个 target，
+# 依次找 rustup 的、$TOOLCHAINS_DIR 下解包的完整工具链、PATH 里的。cargo 默认按 PATH 找 rustc，可能撞上
+# 别的版本，所以用 RUSTC 固定成同一个。
+# 光看 target 目录里有没有 libstd 不够：发行版自己编译的 rustc 配官方发布的 rust-std，版本号相同也会被
+# 判成“不兼容的 rustc”（E0514），所以拿一个空函数按这个 target 真编一次。
 RUSTC_BIN=${RUSTC_BIN:-}
 if [ -z "$RUSTC_BIN" ]; then
-    for r in "$HOME/.cargo/bin/rustc" "$(command -v rustc || true)"; do
+    PROBE_DIR="$STAGE/probe"; mkdir -p "$PROBE_DIR"
+    for r in "$HOME/.cargo/bin/rustc" "$TOOLCHAINS_DIR"/rust-*/bin/rustc "$(command -v rustc || true)"; do
         [ -n "$r" ] && [ -x "$r" ] || continue
-        libdir=$("$r" --print target-libdir --target "$TARGET" 2>/dev/null || true)
-        if [ -n "$libdir" ] && ls "$libdir"/libstd-*.rlib >/dev/null 2>&1; then RUSTC_BIN=$r; break; fi
+        rm -f "$PROBE_DIR"/*
+        if printf 'pub fn probe() {}\n' | "$r" --crate-type lib --crate-name probe --target "$TARGET" \
+                --emit=metadata --out-dir "$PROBE_DIR" - >/dev/null 2>&1; then
+            RUSTC_BIN=$r; break
+        fi
     done
 fi
-[ -n "$RUSTC_BIN" ] || die "没有带 $TARGET 标准库的 Rust 工具链（rustup target add $TARGET）"
+[ -n "$RUSTC_BIN" ] || die "没有能编 $TARGET 的 Rust 工具链（rustup target add $TARGET，或把官方工具链解包到 $TOOLCHAINS_DIR/rust-*）"
 [ -x "$(dirname "$RUSTC_BIN")/cargo" ] && CARGO=$(dirname "$RUSTC_BIN")/cargo || CARGO=$(command -v cargo)
 export RUSTC="$RUSTC_BIN"
 echo "使用 $("$CARGO" --version) + $("$RUSTC_BIN" --version)"
@@ -184,12 +192,17 @@ STUB
     fi
     command -v wine >/dev/null 2>&1 || die "缺少 wine（编译 D3D 着色器用）"
     export WINEPREFIX=${WINEPREFIX:-$HOME/tmp/fxc/pfx}
+    # 新前缀第一次初始化时 wineboot 会联网下载 mono / gecko，编着色器用不到它们；不关掉的话
+    # 离线或代理不通时会一直卡在初始化上
+    export WINEDLLOVERRIDES=${WINEDLLOVERRIDES:-mscoree,mshtml=}
     ok=0
     for m in quad opaque_quad shadow path_tile underline monochrome_sprite subpixel_sprite polychrome_sprite; do
         for pair in "vertex vs" "fragment ps"; do
             set -- $pair; stage=$1; suffix=$2
             prof="${suffix}_5_0"
-            wine "$HOME/tmp/fxc/stub.exe" "${m}_${stage}" "$prof" "$HLSL" "$SHADERS_DIR/${m}_${suffix}.cso" >/dev/null 2>&1
+            # 首次调用要初始化前缀，给足时间；之后的调用几秒就完。卡住就直接报错，不无限等
+            timeout 300 wine "$HOME/tmp/fxc/stub.exe" "${m}_${stage}" "$prof" "$HLSL" "$SHADERS_DIR/${m}_${suffix}.cso" >/dev/null 2>&1 \
+                || die "着色器编译失败：${m}_${stage}（Wine 前缀 $WINEPREFIX；上一次初始化中断过的话删掉它再试）"
             [ -s "$SHADERS_DIR/${m}_${suffix}.cso" ] || die "着色器编译失败：${m}_${stage}"
             ok=$((ok+1))
         done
