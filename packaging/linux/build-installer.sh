@@ -64,8 +64,11 @@ cp "$ROOT/docs/typemark.svg" "$STAGE/icons/scalable/apps/typemark.svg"
 if command -v desktop-file-validate >/dev/null 2>&1; then
     desktop-file-validate "$STAGE/typemark.desktop" || die "desktop 文件未通过校验"
 fi
-tar -czf "$STAGE/payload.tar.gz" -C "$STAGE" --sort=name --owner=0 --group=0 --numeric-owner \
-    typemark typemark.desktop typemark-markdown.xml icons LICENSE
+# gzip 不带时间戳、文件时间统一取二进制的构建时间：同一份二进制重打出同样的包
+MTIME="--mtime=@$(stat -c %Y "$EXE")"
+tar -cf - -C "$STAGE" --sort=name --owner=0 --group=0 --numeric-owner $MTIME \
+    typemark typemark.desktop typemark-markdown.xml icons LICENSE \
+    | gzip -n > "$STAGE/payload.tar.gz"
 
 # ---- 自解压安装程序：安装脚本在前，第 ARCHIVE_LINE 行起是 tar 包 ----
 template="$ROOT/packaging/linux/setup.sh"
@@ -86,7 +89,9 @@ cp "$EXE" "$P/typemark"
 cp "$ROOT/README.md" "$ROOT/LICENSE" "$P/"
 cp -r "$ROOT/docs/." "$P/docs/"
 TAR="$BUNDLE/typemark-v$VERSION-linux-x64.tar.gz"
-tar -czf "$TAR" -C "$P" --sort=name --owner=0 --group=0 --numeric-owner typemark README.md LICENSE docs
+tar -cf - -C "$P" --sort=name --owner=0 --group=0 --numeric-owner $MTIME \
+    typemark README.md LICENSE docs \
+    | gzip -n > "$TAR"
 
 echo
 echo "安装程序：$RUN（二进制要求 glibc >= $GLIBC_MIN）"

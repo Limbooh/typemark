@@ -101,11 +101,12 @@ fi
 POSTINST
 chmod 755 "$CTRL/DEBIAN/postinst"
 
-# 归档内容全部属 root、gzip 不带时间戳，同版本重打出同样的包
+# 归档内容全部属 root，gzip 不带时间戳，文件时间统一取二进制的构建时间：同一份二进制重打出同样的包。
 # control 归档里 control、postinst 直接在根上（不能带 DEBIAN/ 这一层），dpkg 才认
 printf '2.0\n' > "$STAGE/debian-binary"    # deb 格式版本号，dpkg 认包先看它
-tar --sort=name --owner=0 --group=0 --numeric-owner -czf "$STAGE/control.tar.gz" -C "$CTRL/DEBIAN" .
-tar --sort=name --owner=0 --group=0 --numeric-owner -czf "$STAGE/data.tar.gz" -C "$DATA" usr
+MTIME="--mtime=@$(stat -c %Y "$EXE")"
+tar --sort=name --owner=0 --group=0 --numeric-owner $MTIME -cf - -C "$CTRL/DEBIAN" . | gzip -n > "$STAGE/control.tar.gz"
+tar --sort=name --owner=0 --group=0 --numeric-owner $MTIME -cf - -C "$DATA" usr | gzip -n > "$STAGE/data.tar.gz"
 BUNDLE="$ROOT/target/release/bundle"
 mkdir -p "$BUNDLE"
 DEB="$BUNDLE/typemark_${VERSION}_amd64.deb"
