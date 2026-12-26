@@ -224,6 +224,14 @@ mod tests {
         assert!(bytes.starts_with(b"%PDF-"), "{}", String::from_utf8_lossy(&bytes[..40]));
     }
 
+    #[test]
+    fn headings_with_symbols_that_are_not_identifiers_export() {
+        // 标题锚点会写成 typst 的标签 <…>，②③ 和标点都不是标识符字符，直接写进去排版会报错
+        let source = "### 0.2.1 — 性能②：内存\n\n正文。\n\n### 0.2.1 — 性能③：内存\n\n[页内链接](#0-2-1-性能②-内存)\n";
+        let bytes = render(source, &options()).unwrap();
+        assert!(bytes.starts_with(b"%PDF-"), "{}", String::from_utf8_lossy(&bytes[..40]));
+    }
+
     fn options() -> Options<'static> {
         Options { base_dir: None, attachments: &[], title: "t", dark: false, out_dir: None, body_font: "Noto Sans" }
     }

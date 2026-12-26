@@ -72,6 +72,26 @@ fn footnotes(source: &str, opts: &Options, plain_math: &HashSet<MathSite>) -> Ha
     notes
 }
 
+/// 各标题锚点对应的 typst 标签名。标签 `<…>` 里只能是标识符字符：连字符和 ② 这类不是标识符的字符
+/// 一律换成下划线（锚点本身不变，页内链接仍按锚点找），换完重名的依次加序号。
+fn typst_labels(anchors: &[String]) -> Vec<String> {
+    let mut labels: Vec<String> = Vec::with_capacity(anchors.len());
+    for anchor in anchors {
+        let base: String = anchor
+            .chars()
+            .map(|c| if c.is_alphabetic() || c.is_ascii_digit() { c } else { '_' })
+            .collect();
+        let mut label = base.clone();
+        let mut n = 1;
+        while labels.contains(&label) {
+            label = format!("{base}_{n}");
+            n += 1;
+        }
+        labels.push(label);
+    }
+    labels
+}
+
 /// 文档开头：纸张、字体、各级标题与代码块的样式。
 fn preamble(out: &mut String, opts: &Options, fonts: &Fonts) {
     let chinese = opts.title.chars().take(200).any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c));
@@ -127,8 +147,10 @@ struct Builder<'a> {
     sizes: HashMap<String, (u32, u32)>,
     assets: Vec<(String, Vec<u8>)>,
     notes: HashMap<String, Note>,
-    /// 各标题的页内锚点，按出现顺序。
+    /// 各标题的页内锚点，按出现顺序；页内链接 `#锚点` 拿它找标题。
     anchors: Vec<String>,
+    /// 各标题锚点对应的 typst 标签名，顺序同 `anchors`。
+    labels: Vec<String>,
     headings: usize,
     /// 正在写的链接是不是真的成了链接（目标找不到时就只剩文字）。
     links: Vec<bool>,
@@ -162,6 +184,7 @@ impl<'a> Builder<'a> {
             sizes: HashMap::new(),
             assets: Vec::new(),
             notes,
+            labels: typst_labels(&anchors),
             anchors,
             headings: 0,
             links: Vec::new(),
@@ -217,13 +240,13 @@ impl<'a> Builder<'a> {
                     self.out.push_str("\n\n");
                 }
                 Tag::Heading { level, .. } => {
-                    let label = self.anchors.get(self.headings).cloned();
+                    let label = self.labels.get(self.headings).cloned();
                     self.headings += 1;
                     self.out.push_str(&"=".repeat(level as usize));
                     self.out.push(' ');
                     self.blocks_until(events, TagEnd::Heading(level));
-                    if let Some(anchor) = label {
-                        let _ = write!(self.out, " <{}>", anchor.replace('-', "_"));
+                    if let Some(label) = label {
+                        let _ = write!(self.out, " <{label}>");
                     }
                     self.out.push_str("\n\n");
                 }
@@ -564,8 +587,8 @@ impl<'a> Builder<'a> {
         let linked = if let Some(anchor) = dest_url.strip_prefix('#') {
             self.anchors
                 .iter()
-                .find(|known| known.as_str() == anchor)
-                .map(|anchor| format!("#link(<{}>)", anchor.replace('-', "_")))
+                .position(|known| known.as_str() == anchor)
+                .map(|at| format!("#link(<{}>)", self.labels[at]))
         } else if dest_url.contains("://") || dest_url.starts_with("mailto:") {
             Some(format!("#link({})", typst_string(dest_url)))
         } else {
@@ -760,6 +783,17 @@ mod tests {
         let out = body("# A\n\n# A\n\n# A B\n\n[1](#a) [2](#a-1) [3](#a-b)\n");
         assert!(out.contains("= #\"A\" <a>\n\n") && out.contains("= #\"A\" <a_1>\n\n") && out.contains("<a_b>"), "{out}");
         assert!(out.contains("#link(<a>)[#\"1\"]#\" \"#link(<a_1>)[#\"2\"]#\" \"#link(<a_b>)[#\"3\"]"), "{out}");
+    }
+
+    #[test]
+    fn heading_labels_are_typst_identifiers() {
+        let anchors = || ["0.2.1 — 性能②：内存", "0.2.1 — 性能③：内存", "a-b", "a_b"].map(slug).to_vec();
+        assert_eq!(anchors(), ["0-2-1-性能②-内存", "0-2-1-性能③-内存", "a-b", "a_b"]);
+        // ② 不是标识符字符；换过之后两个标题重名，后一个加序号；连字符换成下划线后与 a_b 撞名的也一样处理
+        assert_eq!(typst_labels(&anchors()), ["0_2_1_性能__内存", "0_2_1_性能__内存_1", "a_b", "a_b_1"]);
+        let out = body("# 一②\n\n# 一③\n\n[甲](#一②) [乙](#一③)\n");
+        assert!(out.contains(" <一_>\n\n") && out.contains(" <一__1>\n\n"), "{out}");
+        assert!(out.contains("#link(<一_>)[#\"甲\"]") && out.contains("#link(<一__1>)[#\"乙\"]"), "{out}");
     }
 
     #[test]
