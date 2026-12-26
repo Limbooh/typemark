@@ -55,7 +55,8 @@ mkdir -p "$CTRL/DEBIAN" \
     "$DATA/usr/share/doc/typemark" "$DATA/usr/share/mime/packages"
 
 install -m755 "$EXE" "$DATA/usr/bin/typemark"
-install -m644 "$ROOT/docs/typemark.desktop" "$DATA/usr/share/applications/typemark.desktop"
+# 仓库里的 desktop 文件是模板（Exec 按 /usr/local 写的），包里装在 /usr/bin
+sed 's|^Exec=.*|Exec=/usr/bin/typemark %f|' "$ROOT/docs/typemark.desktop" > "$DATA/usr/share/applications/typemark.desktop"
 install -m644 "$ROOT/packaging/linux/typemark-markdown.xml" "$DATA/usr/share/mime/packages/typemark-markdown.xml"
 install -m644 "$ROOT/LICENSE" "$DATA/usr/share/doc/typemark/copyright"
 render_icons "$ROOT/docs/typemark.svg" "$STAGE"
@@ -66,7 +67,7 @@ done
 mkdir -p "$DATA/usr/share/icons/hicolor/scalable/apps"
 install -m644 "$ROOT/docs/typemark.svg" "$DATA/usr/share/icons/hicolor/scalable/apps/typemark.svg"
 
-cat > "$CTRL/control" <<CONTROL
+cat > "$CTRL/DEBIAN/control" <<CONTROL
 Package: typemark
 Version: $VERSION
 Section: text
@@ -101,9 +102,10 @@ POSTINST
 chmod 755 "$CTRL/DEBIAN/postinst"
 
 # 归档内容全部属 root、gzip 不带时间戳，同版本重打出同样的包
-tar --sort=name --owner=0 --group=0 --numeric-owner -czf "$STAGE/control.tar.gz" -C "$CTRL" DEBIAN
+# control 归档里 control、postinst 直接在根上（不能带 DEBIAN/ 这一层），dpkg 才认
+printf '2.0\n' > "$STAGE/debian-binary"    # deb 格式版本号，dpkg 认包先看它
+tar --sort=name --owner=0 --group=0 --numeric-owner -czf "$STAGE/control.tar.gz" -C "$CTRL/DEBIAN" .
 tar --sort=name --owner=0 --group=0 --numeric-owner -czf "$STAGE/data.tar.gz" -C "$DATA" usr
-: > "$STAGE/debian-binary"
 BUNDLE="$ROOT/target/release/bundle"
 mkdir -p "$BUNDLE"
 DEB="$BUNDLE/typemark_${VERSION}_amd64.deb"
