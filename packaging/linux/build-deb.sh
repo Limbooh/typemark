@@ -7,6 +7,8 @@
 #
 # 二进制来源与 build-installer.sh 相同：默认本机 cargo；TYPEMARK_GLIBC=2.31 用 zigbuild；
 # TYPEMARK_BIN 直接给现成二进制。依赖在 control 里按 ldd 生成（见下）。
+# TYPEMARK_VARIANT=lite 打 lite 构建的包，包名 typemark-lite，与 typemark 互斥（装一个就行）。
+# AppStream 元数据（packaging/linux/typemark.metainfo.xml）装到 /usr/share/metainfo。
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
@@ -19,6 +21,19 @@ command -v ar >/dev/null 2>&1 || die "缺少 ar（binutils）"
 VERSION=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' "$ROOT/Cargo.toml" | head -1)
 [ -n "$VERSION" ] || die "无法从 Cargo.toml 读取版本号"
 
+# 构建变体：full（默认）带 Word / PDF 导入导出与 Mermaid；lite 不带，二进制小几 MB，产物名加 -lite。
+# 两种变体先后构建时二进制落在同一个输出路径上，构建完一种就用 TYPEMARK_BIN 指着它去打包另一种。
+VARIANT=${TYPEMARK_VARIANT:-full}
+case $VARIANT in
+    full) SUFFIX=""; CARGO_FEATURES=() ;;
+    lite) SUFFIX="-lite"; CARGO_FEATURES=(--no-default-features --features lite) ;;
+    *) die "TYPEMARK_VARIANT 只能是 full 或 lite" ;;
+esac
+case $VARIANT in
+    full) PKG=typemark; OTHER=typemark-lite ;;
+    lite) PKG=typemark-lite; OTHER=typemark ;;
+esac
+
 TRIPLE=x86_64-unknown-linux-gnu
 if [ -n "${TYPEMARK_BIN:-}" ]; then
     EXE=$(readlink -f "$TYPEMARK_BIN")
@@ -29,10 +44,10 @@ elif [ -n "${TYPEMARK_GLIBC:-}" ]; then
     esac
     command -v cargo-zigbuild >/dev/null 2>&1 || die "缺少 cargo-zigbuild（cargo install cargo-zigbuild），另需 zig"
     RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-Clink-arg=-Wl,--allow-shlib-undefined" \
-        cargo zigbuild --release --locked --target "$TRIPLE.$TYPEMARK_GLIBC"
+        cargo zigbuild --release --locked ${CARGO_FEATURES[@]+"${CARGO_FEATURES[@]}"} --target "$TRIPLE.$TYPEMARK_GLIBC"
     EXE="$ROOT/target/$TRIPLE/release/typemark"
 else
-    cargo build --release --locked
+    cargo build --release --locked ${CARGO_FEATURES[@]+"${CARGO_FEATURES[@]}"}
     EXE="$ROOT/target/release/typemark"
 fi
 [ -x "$EXE" ] || die "找不到可执行文件 $EXE"
@@ -52,13 +67,14 @@ trap 'rm -rf "$STAGE"' EXIT
 CTRL="$STAGE/control"; DATA="$STAGE/data"
 mkdir -p "$CTRL/DEBIAN" \
     "$DATA/usr/bin" "$DATA/usr/share/applications" "$DATA/usr/share/metainfo" \
-    "$DATA/usr/share/doc/typemark" "$DATA/usr/share/mime/packages"
+    "$DATA/usr/share/doc/$PKG" "$DATA/usr/share/mime/packages"
 
 install -m755 "$EXE" "$DATA/usr/bin/typemark"
 # 仓库里的 desktop 文件是模板（Exec 按 /usr/local 写的），包里装在 /usr/bin
 sed 's|^Exec=.*|Exec=/usr/bin/typemark %f|' "$ROOT/docs/typemark.desktop" > "$DATA/usr/share/applications/typemark.desktop"
 install -m644 "$ROOT/packaging/linux/typemark-markdown.xml" "$DATA/usr/share/mime/packages/typemark-markdown.xml"
-install -m644 "$ROOT/LICENSE" "$DATA/usr/share/doc/typemark/copyright"
+install -m644 "$ROOT/LICENSE" "$DATA/usr/share/doc/$PKG/copyright"
+install -m644 "$ROOT/packaging/linux/typemark.metainfo.xml" "$DATA/usr/share/metainfo/typemark.metainfo.xml"
 render_icons "$ROOT/docs/typemark.svg" "$STAGE"
 for s in 16 22 24 32 48 64 128 256; do
     mkdir -p "$DATA/usr/share/icons/hicolor/${s}x${s}/apps"
@@ -68,12 +84,14 @@ mkdir -p "$DATA/usr/share/icons/hicolor/scalable/apps"
 install -m644 "$ROOT/docs/typemark.svg" "$DATA/usr/share/icons/hicolor/scalable/apps/typemark.svg"
 
 cat > "$CTRL/DEBIAN/control" <<CONTROL
-Package: typemark
+Package: $PKG
 Version: $VERSION
 Section: text
 Priority: optional
 Architecture: amd64
 Depends: $DEPENDS
+Conflicts: $OTHER
+Replaces: $OTHER
 Recommends: $RECOMMENDS
 Suggests: $SUGGESTS
 Maintainer: limbooh <limbooh@noreply.gitee.com>
@@ -85,6 +103,10 @@ Description: GPU-rendered Markdown reader and Live Preview editor
  Converts Markdown to PDF / HTML / Word and back without a window, and works
  as an MCP server for AI assistants. Chinese and English UI.
 CONTROL
+if [ "$VARIANT" = lite ]; then
+    # 包的说明里点明是 lite 构建（续行以空格开头）
+    printf ' .\n This is the lite build: no Word / PDF import-export and no Mermaid diagrams;\n formulas and HTML import-export are kept.\n' >> "$CTRL/control"
+fi
 
 cat > "$CTRL/DEBIAN/postinst" <<'POSTINST'
 #!/bin/sh
@@ -109,7 +131,7 @@ tar --sort=name --owner=0 --group=0 --numeric-owner $MTIME -cf - -C "$CTRL/DEBIA
 tar --sort=name --owner=0 --group=0 --numeric-owner $MTIME -cf - -C "$DATA" usr | gzip -n > "$STAGE/data.tar.gz"
 BUNDLE="$ROOT/target/release/bundle"
 mkdir -p "$BUNDLE"
-DEB="$BUNDLE/typemark_${VERSION}_amd64.deb"
+DEB="$BUNDLE/${PKG}_${VERSION}_amd64.deb"
 ar -r -D "$DEB" "$STAGE/debian-binary" "$STAGE/control.tar.gz" "$STAGE/data.tar.gz"
 
 echo

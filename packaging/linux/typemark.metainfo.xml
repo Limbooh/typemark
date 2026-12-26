@@ -1,0 +1,144 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- AppStream 元数据：软件商店（GNOME Software / KDE Discover / Flathub）的列表页靠它。
+     随 .run 安装程序、deb、rpm、AppImage 安装；发新版本时在 <releases> 顶上加一条。 -->
+<component type="desktop-application">
+  <id>typemark</id>
+  <name>typemark</name>
+  <summary>GPU-rendered Markdown reader and Live Preview editor</summary>
+  <summary xml:lang="zh_CN">GPU 渲染的 Markdown 阅读器与 Live Preview 编辑器</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <developer id="io.github.limbooh">
+    <name>limbooh</name>
+  </developer>
+  <url type="homepage">https://gitee.com/limbooh/typemark</url>
+  <url type="bugtracker">https://gitee.com/limbooh/typemark/issues</url>
+  <launchable type="desktop-id">typemark.desktop</launchable>
+
+  <description>
+    <p>
+      typemark is a Markdown reader and Live Preview editor: by default you are reading a
+      typeset page; click into it and type, and only the block holding the caret shows its
+      Markdown source. It is written in Rust and drawn on the GPU with GPUI (the UI framework
+      behind Zed), with no browser engine.
+    </p>
+    <p>
+      Formulas are typeset locally (typst + mitex) and drawn glyph by glyph; Mermaid diagrams
+      and code highlighting are pure Rust. Documents are parsed block by block, so a 20 MB
+      file edits as responsively as a small one and stays near 160 MB of memory.
+    </p>
+    <p>
+      From the command line it converts Markdown to PDF, HTML and Word and imports them back,
+      and it exposes an MCP server so AI assistants can call it directly.
+    </p>
+    <p xml:lang="zh_CN">
+      typemark 是一个 Markdown 阅读器与 Live Preview 编辑器：默认看到的就是排好版的页面，点进去直接写，
+      只有光标所在的块显示 Markdown 源码。Rust 写成，用 GPUI（Zed 的界面框架）画在 GPU 上，不嵌浏览器内核。
+    </p>
+    <p xml:lang="zh_CN">
+      公式本地排版（typst + mitex）并逐字形绘制，Mermaid 图与代码高亮是纯 Rust 实现。文档按块惰性解析，
+      20 MB 的文档打字同样跟手，常驻内存约 160 MB。
+    </p>
+    <p xml:lang="zh_CN">
+      命令行可以把 Markdown 转成 PDF / HTML / Word，也可以反向导入；内置 MCP 服务器，AI 助手可以直接调用。
+    </p>
+  </description>
+
+  <screenshots>
+    <screenshot type="default">
+      <image>https://raw.githubusercontent.com/Limbooh/typemark/main/docs/screenshots/light.png</image>
+    </screenshot>
+    <screenshot>
+      <image>https://raw.githubusercontent.com/Limbooh/typemark/main/docs/screenshots/dark.png</image>
+    </screenshot>
+    <screenshot>
+      <image>https://raw.githubusercontent.com/Limbooh/typemark/main/docs/screenshots/live-preview.png</image>
+    </screenshot>
+  </screenshots>
+
+  <provides>
+    <binary>typemark</binary>
+  </provides>
+  <categories>
+    <category>Office</category>
+    <category>TextEditor</category>
+  </categories>
+  <keywords>
+    <keyword>markdown</keyword>
+    <keyword>editor</keyword>
+    <keyword>reader</keyword>
+    <keyword>live preview</keyword>
+    <keyword>writing</keyword>
+    <keyword>notes</keyword>
+    <keyword>documentation</keyword>
+    <keyword>LaTeX</keyword>
+    <keyword>mermaid</keyword>
+    <keyword xml:lang="zh_CN">Markdown</keyword>
+    <keyword xml:lang="zh_CN">编辑器</keyword>
+    <keyword xml:lang="zh_CN">阅读器</keyword>
+    <keyword xml:lang="zh_CN">排版</keyword>
+    <keyword xml:lang="zh_CN">写作</keyword>
+    <keyword xml:lang="zh_CN">笔记</keyword>
+    <keyword xml:lang="zh_CN">公式</keyword>
+  </keywords>
+  <content_rating type="oars-1.1">
+    <content_attribute id="violence-cartoon">none</content_attribute>
+    <content_attribute id="violence-fantasy">none</content_attribute>
+    <content_attribute id="violence-realistic">none</content_attribute>
+    <content_attribute id="violence-bloodshed">none</content_attribute>
+    <content_attribute id="violence-sexual">none</content_attribute>
+    <content_attribute id="violence-desecration">none</content_attribute>
+    <content_attribute id="violence-slavery">none</content_attribute>
+    <content_attribute id="drugs-alcohol">none</content_attribute>
+    <content_attribute id="drugs-narcotics">none</content_attribute>
+    <content_attribute id="drugs-tobacco">none</content_attribute>
+    <content_attribute id="sex-nudity">none</content_attribute>
+    <content_attribute id="sex-themes">none</content_attribute>
+    <content_attribute id="sex-prostitution">none</content_attribute>
+    <content_attribute id="sex-adultery">none</content_attribute>
+    <content_attribute id="sex-appearance">none</content_attribute>
+    <content_attribute id="language-profanity">none</content_attribute>
+    <content_attribute id="language-humor">none</content_attribute>
+    <content_attribute id="language-discrimination">none</content_attribute>
+    <content_attribute id="social-chat">none</content_attribute>
+    <content_attribute id="social-info">none</content_attribute>
+    <content_attribute id="social-audio">none</content_attribute>
+    <content_attribute id="social-contacts">none</content_attribute>
+    <content_attribute id="social-location">none</content_attribute>
+    <content_attribute id="money-purchasing">none</content_attribute>
+    <content_attribute id="money-gambling">none</content_attribute>
+  </content_rating>
+  <supports>
+    <control>pointing</control>
+    <control>keyboard</control>
+  </supports>
+
+  <releases>
+    <release version="0.2.1" date="2026-12-26">
+      <url type="details">https://gitee.com/limbooh/typemark/releases/tag/v0.2.1</url>
+      <description>
+        <p>
+          Documents are parsed block by block and only the edited block is re-parsed: half the
+          memory on large documents (a 20 MB file: 357 → 160 MB) and typing no longer slows
+          down as the document grows. Fixes a crash on opening callouts whose title contains
+          HTML entities or hard line breaks, content between two --- lines not showing, and PDF
+          export failing when a heading contains a symbol such as ② or the system has no monospace font.
+        </p>
+      </description>
+    </release>
+    <release version="0.2.0" date="2026-12-24">
+      <description>
+        <p>
+          Block-level incremental parsing, per-line Live Preview inside lists and quotes, a
+          lite build without Word / PDF import-export and Mermaid, optional update check,
+          deb and AppImage packages.
+        </p>
+      </description>
+    </release>
+    <release version="0.1.10" date="2026-12-23">
+      <description>
+        <p>Find and replace, callout blocks, table row and column commands, crash recovery.</p>
+      </description>
+    </release>
+  </releases>
+</component>

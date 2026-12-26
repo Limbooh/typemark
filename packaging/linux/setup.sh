@@ -161,6 +161,7 @@ resolve_paths() {
     APPSDIR=$DATA_HOME/applications
     ICONSDIR=$DATA_HOME/icons
     MIMEDIR=$DATA_HOME/mime
+    METAINFO_DIR=$DATA_HOME/metainfo
 }
 
 # ---------- 安装 ----------
@@ -184,6 +185,11 @@ install_files() {
     done
     d=$ICONSDIR/hicolor/scalable/apps
     mkdir -p "$d" && cp "$1/icons/scalable/apps/typemark.svg" "$d/typemark.svg" || warn "写入 $d/typemark.svg 失败"
+    # AppStream 元数据：GNOME Software / Discover 这类软件商店的列表页靠它
+    if [ -f "$1/typemark.metainfo.xml" ]; then
+        mkdir -p "$METAINFO_DIR" && cp "$1/typemark.metainfo.xml" "$METAINFO_DIR/" \
+            || warn "写入 $METAINFO_DIR/typemark.metainfo.xml 失败"
+    fi
     if [ "$MODE" = system ]; then
         mkdir -p "$PREFIX/share/licenses/typemark" && cp "$1/LICENSE" "$PREFIX/share/licenses/typemark/LICENSE"
     fi
@@ -344,6 +350,8 @@ do_uninstall() {
     done
     rm -f "$ICONSDIR/hicolor/scalable/apps/typemark.svg"
     rmdir "$ICONSDIR/hicolor/scalable/apps" "$ICONSDIR/hicolor/scalable" 2>/dev/null
+    rm -f "$METAINFO_DIR/typemark.metainfo.xml"
+    rmdir "$METAINFO_DIR" 2>/dev/null
     mime_removed=0
     if [ -e "$MIMEDIR/packages/typemark-markdown.xml" ]; then
         rm -f "$MIMEDIR/packages/typemark-markdown.xml" && mime_removed=1

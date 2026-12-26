@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # 把 typemark 打成 AppImage，输出到 target/release/bundle/：
 #   typemark-v<版本>-linux-x64.AppImage
-# 需要 appimagetool（https://github.com/AppImage/appimagetool），默认在
+# TYPEMARK_VARIANT=lite 打 lite 构建，产物名加 -lite。AppStream 元数据随包
+# （packaging/linux/typemark.metainfo.xml）。
+# 需要 appimagetool（https://github.com/AppImage/appimagetool 的 continuous 版），默认在
 # ~/toolchains/appimage/appimagetool-x86_64.AppImage，可用 APPIMAGETOOL 覆盖；
 # 无 FUSE 时用 APPIMAGE_EXTRACT_AND_RUN=1 运行它。
 # 二进制来源与 build-installer.sh 相同：默认本机 cargo；TYPEMARK_GLIBC=2.31 用 zigbuild；
@@ -25,6 +27,15 @@ export APPIMAGE_EXTRACT_AND_RUN
 VERSION=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' "$ROOT/Cargo.toml" | head -1)
 [ -n "$VERSION" ] || die "无法从 Cargo.toml 读取版本号"
 
+# 构建变体：full（默认）带 Word / PDF 导入导出与 Mermaid；lite 不带，二进制小几 MB，产物名加 -lite。
+# 两种变体先后构建时二进制落在同一个输出路径上，构建完一种就用 TYPEMARK_BIN 指着它去打包另一种。
+VARIANT=${TYPEMARK_VARIANT:-full}
+case $VARIANT in
+    full) SUFFIX=""; CARGO_FEATURES=() ;;
+    lite) SUFFIX="-lite"; CARGO_FEATURES=(--no-default-features --features lite) ;;
+    *) die "TYPEMARK_VARIANT 只能是 full 或 lite" ;;
+esac
+
 TRIPLE=x86_64-unknown-linux-gnu
 if [ -n "${TYPEMARK_BIN:-}" ]; then
     EXE=$(readlink -f "$TYPEMARK_BIN")
@@ -35,10 +46,10 @@ elif [ -n "${TYPEMARK_GLIBC:-}" ]; then
     esac
     command -v cargo-zigbuild >/dev/null 2>&1 || die "缺少 cargo-zigbuild（cargo install cargo-zigbuild），另需 zig"
     RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-Clink-arg=-Wl,--allow-shlib-undefined" \
-        cargo zigbuild --release --locked --target "$TRIPLE.$TYPEMARK_GLIBC"
+        cargo zigbuild --release --locked ${CARGO_FEATURES[@]+"${CARGO_FEATURES[@]}"} --target "$TRIPLE.$TYPEMARK_GLIBC"
     EXE="$ROOT/target/$TRIPLE/release/typemark"
 else
-    cargo build --release --locked
+    cargo build --release --locked ${CARGO_FEATURES[@]+"${CARGO_FEATURES[@]}"}
     EXE="$ROOT/target/release/typemark"
 fi
 [ -x "$EXE" ] || die "找不到可执行文件 $EXE"
@@ -60,20 +71,9 @@ for s in 16 22 24 32 48 64 128 256; do
 done
 mkdir -p "$APPDIR/usr/share/icons/hicolor/scalable/apps"
 install -m644 "$ROOT/docs/typemark.svg" "$APPDIR/usr/share/icons/hicolor/scalable/apps/typemark.svg"
-cat > "$APPDIR/usr/share/metainfo/typemark.appdata.xml" <<METAINFO
-<?xml version="1.0" encoding="UTF-8"?>
-<component type="desktop-application">
-  <id>typemark</id>
-  <name>typemark</name>
-  <summary>GPU-rendered Markdown reader and Live Preview editor</summary>
-  <metadata_license>MIT</metadata_license>
-  <project_license>MIT</project_license>
-  <description><p>Typora-style reading with Obsidian-style in-place editing, built with Zed's GPUI framework: GPU rendering, no browser engine, pure-Rust Mermaid diagrams and code highlighting, locally typeset LaTeX formulas.</p></description>
-  <launchable type="desktop-id">typemark.desktop</launchable>
-  <url type="homepage">https://gitee.com/limbooh/typemark</url>
-  <releases><release version="$VERSION" date="$(date +%F)" /></releases>
-</component>
-METAINFO
+# AppStream 元数据:与 deb / rpm / 安装程序装的是同一份
+install -m644 "$ROOT/packaging/linux/typemark.metainfo.xml" "$APPDIR/usr/share/metainfo/typemark.metainfo.xml"
+
 cat > "$APPDIR/AppRun" <<APPRUN
 #!/bin/sh
 HERE=\$(dirname "\$(readlink -f "\$0")")
@@ -83,7 +83,7 @@ chmod 755 "$APPDIR/AppRun"
 
 BUNDLE="$ROOT/target/release/bundle"
 mkdir -p "$BUNDLE"
-OUT="$BUNDLE/typemark-v$VERSION-linux-x64.AppImage"
+OUT="$BUNDLE/typemark-v$VERSION-linux-x64$SUFFIX.AppImage"
 "$APPIMAGETOOL" "${APPIMAGETOOL_ARGS[@]}" --comp zstd -n --no-check-permissions "$APPDIR" "$OUT"
 
 echo
