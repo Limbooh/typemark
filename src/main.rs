@@ -36,6 +36,8 @@ use typemark::editor::{
 };
 /// 高度表的折行计数(小文档用真实字体整形的那一个,按需装箱)。
 type LineSource = Box<dyn Fn(&[markdown::Inline], f32, f32) -> f32>;
+/// 行高估算器的借用：行内内容在给定宽度下的高度；`None` 表示不估算，按行数算。
+type LineSizer<'a> = Option<&'a dyn Fn(&[markdown::Inline], f32, f32) -> f32>;
 use typemark::image::{self, decode_scaled, ImageBox, ImageKind, ImageKey, ImageStore};
 use typemark::markdown::{self, toc_read, toc_write, Block, HeightTable, Sizer, TocEntry, TocHandle};
 use typemark::markdown::LineCounter;
@@ -1196,7 +1198,7 @@ impl Viewer {
 
     /// 重新扫一遍全文:块索引、高度表、目录、图片地址表一起重建。打开文档、增量解析
     /// 拿不准退回全量、版面宽度变了都走这里。边扫边算,块扫完即丢,内存里不留整篇的块。
-    fn rescan(&mut self, width: f32, lines: Option<&dyn Fn(&[markdown::Inline], f32, f32) -> f32>) {
+    fn rescan(&mut self, width: f32, lines: LineSizer) {
         let started = std::time::Instant::now();
         let m = self.metrics();
         let (states, typeset) = (self.math.clone(), self.math_typeset());
@@ -1987,7 +1989,7 @@ impl Viewer {
                 &self.blocks,
                 self.meta_end,
                 self.doc_flags,
-                &|ix| self.code_blocks.binary_search(&ix).is_ok(),
+                |ix| self.code_blocks.binary_search(&ix).is_ok(),
             )
         });
         match parsed.flatten() {
@@ -2048,7 +2050,7 @@ impl Viewer {
         old_ranges: &markdown::RangeTable,
         old_top: ListOffset,
         old_table: &HeightTable,
-        lines: Option<&dyn Fn(&[markdown::Inline], f32, f32) -> f32>,
+        lines: LineSizer,
         width: f32,
         text_system: Rc<gpui::WindowTextSystem>,
     ) {

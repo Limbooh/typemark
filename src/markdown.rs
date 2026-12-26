@@ -140,6 +140,9 @@ pub struct Document {
 /// 文档（分块区间表）各实现一份。
 pub trait BlockIndex {
     fn len(&self) -> usize;
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
     /// 第 `ix` 块的源码区间。
     fn range(&self, ix: usize) -> Range<usize>;
     /// 第 `ix` 块是不是前一块所在段的后半截。
@@ -557,7 +560,7 @@ fn is_definition_line(line: &str) -> bool {
 }
 
 /// 剥掉一层容器前缀（引用的 `>`、列表标记）及其后的空白；没有返回 None。
-fn strip_container_prefix<'a>(t: &'a str) -> Option<&'a str> {
+fn strip_container_prefix(t: &str) -> Option<&str> {
     if let Some(rest) = t.strip_prefix('>') {
         return Some(rest.trim_start_matches([' ', '\t']));
     }
@@ -675,6 +678,7 @@ impl DocFlags {
 /// 是编辑前的块索引与 frontmatter 位置；`flags` 是编辑前缓存的 [`DocFlags`]（调用方
 /// 维护，省得每次编辑都把全文扫一遍）；`is_code` 回答旧文档第几块是不是围栏代码块
 /// （块按需解析的文档不把整篇块传进来）。
+#[allow(clippy::too_many_arguments)]
 pub fn parse_window(
     source: &str,
     edit_start: usize,
@@ -875,7 +879,7 @@ pub fn parse_incremental(source: &str, edit_start: usize, removed_len: usize, in
         old,
         old.meta_end,
         DocFlags::scan(source),
-        &|ix| matches!(old.blocks.get(ix), Some(Block::Code { .. })),
+        |ix| matches!(old.blocks.get(ix), Some(Block::Code { .. })),
     )?;
     let Window { head, tail_start, mut blocks, ranges, continues, delta } = window;
     // 尾段克隆后平移 delta
@@ -3992,7 +3996,7 @@ mod tests {
                     &self.blocks,
                     self.blocks.meta_end(),
                     self.flags,
-                    &|ix| matches!(self.blocks.get(ix).as_deref(), Some(Block::Code { .. })),
+                    |ix| matches!(self.blocks.get(ix).as_deref(), Some(Block::Code { .. })),
                 )
             });
             self.text = after;
@@ -4020,7 +4024,7 @@ mod tests {
                 &self.blocks,
                 self.blocks.meta_end(),
                 self.flags,
-                &|ix| matches!(self.blocks.get(ix).as_deref(), Some(Block::Code { .. })),
+                |ix| matches!(self.blocks.get(ix).as_deref(), Some(Block::Code { .. })),
             )?;
             Some((window.head, window.tail_start))
         }
