@@ -3,7 +3,7 @@
 # 发新版本时改 Version；同版本的免安装包重打过就升 Release。
 # 本机试打（Arch 上装 rpm-tools）：
 #   mkdir -p ~/tmp/rpm-top/SOURCES && cp typemark-v<版本>-linux-x64.tar.gz ~/tmp/rpm-top/SOURCES/
-#   rpmbuild -bb --define '_topdir ~/tmp/rpm-top' packaging/rpm/typemark.spec
+#   rpmbuild -bb --nodeps --define '_topdir ~/tmp/rpm-top' packaging/rpm/typemark.spec
 %global summary_zh 用 GPU 渲染的 Markdown 阅读器与 Live Preview 编辑器
 
 Name:           typemark
@@ -15,6 +15,10 @@ Summary(zh_CN): %{summary_zh}
 License:        MIT
 URL:            https://gitee.com/limbooh/typemark
 Source0:        %{url}/releases/download/v%{version}/typemark-v%{version}-linux-x64.tar.gz
+
+# %check 里用的校验工具。Copr 这类云端构建环境只装这里声明的包，不写就等于不验
+BuildRequires:  desktop-file-utils
+BuildRequires:  appstream
 
 # 二进制只动态链接 glibc、libxcb（连带 libXau / libXdmcp）和 libxkbcommon。
 # Vulkan 由渲染后端在运行时加载，放进 Recommends：没有显卡驱动的机器也装得上

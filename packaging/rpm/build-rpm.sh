@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# 用 typemark.spec 把免安装包打成 rpm，输出到 target/release/bundle/。
+# 用 typemark.spec 把免安装包打成 rpm 和 src rpm，输出到 target/release/bundle/。
+# src rpm 交给 Copr / OBS 这类云端构建服务，它们按自己的发行版重打。
 # 需要 rpmbuild（Arch 上是 rpm-tools 包；Fedora / openSUSE 自带）。
 # 用法：packaging/rpm/build-rpm.sh [typemark-v<版本>-linux-x64.tar.gz]
 #   不给免安装包时用 target/release/bundle/ 里现成的那份。
@@ -22,13 +23,18 @@ rm -rf "$TOP"
 mkdir -p "$TOP/SOURCES" "$BUNDLE"
 cp "$TARBALL" "$TOP/SOURCES/"
 
-rpmbuild -bb --define "_topdir $TOP" "$ROOT/packaging/rpm/typemark.spec" > "$TOP/rpmbuild.log" 2>&1 \
+# --nodeps：Arch 的 rpm 数据库里没有系统装的包，构建依赖的检查在这里必然失败；
+# 校验工具缺不缺由 spec 的 %check 自己判断
+BUILD=(rpmbuild --nodeps --define "_topdir $TOP")
+SPEC="$ROOT/packaging/rpm/typemark.spec"
+"${BUILD[@]}" -bb "$SPEC" > "$TOP/rpmbuild.log" 2>&1 \
     || { tail -n 20 "$TOP/rpmbuild.log" >&2; die "rpmbuild 失败，完整日志在 $TOP/rpmbuild.log"; }
-for rpm in "$TOP"/RPMS/x86_64/*.rpm; do
-    cp "$rpm" "$BUNDLE/"
-done
+"${BUILD[@]}" -bs "$SPEC" > "$TOP/rpmbuild-srpm.log" 2>&1 \
+    || { tail -n 20 "$TOP/rpmbuild-srpm.log" >&2; die "出 src rpm 失败，完整日志在 $TOP/rpmbuild-srpm.log"; }
+cp "$TOP"/RPMS/x86_64/*.rpm "$TOP"/SRPMS/*.src.rpm "$BUNDLE/"
 
 echo
 echo "rpm：$BUNDLE/$(basename "$TOP/RPMS/x86_64/"*.rpm)"
+echo "src rpm：$BUNDLE/$(basename "$TOP/SRPMS/"*.src.rpm)"
 echo "SHA256："
-sha256sum "$TOP"/RPMS/x86_64/*.rpm | sed "s|$TOP/RPMS/x86_64/||"
+sha256sum "$TOP"/RPMS/x86_64/*.rpm "$TOP"/SRPMS/*.src.rpm | sed "s|$TOP/[^:]*/||"
