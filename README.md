@@ -13,12 +13,12 @@ About 74 MB of resident memory and a 0.23 s startup. Linux and Windows.*
 
 **[English](README.en.md)**
 
-### 下载 v0.1.10
+### 下载 v0.2.1
 
-**[Linux 安装程序（.run）](https://gitee.com/limbooh/typemark/releases/download/v0.1.10/typemark-v0.1.10-linux-x64-setup.run)**
-· [Linux 免安装（.tar.gz）](https://gitee.com/limbooh/typemark/releases/download/v0.1.10/typemark-v0.1.10-linux-x64.tar.gz)
-· **[Windows 安装程序（.exe）](https://gitee.com/limbooh/typemark/releases/download/v0.1.10/typemark-v0.1.10-windows-x64-setup.exe)**
-· [全部版本](https://gitee.com/limbooh/typemark/releases)
+**[Linux 安装程序（.run）](https://gitee.com/limbooh/typemark/releases/download/v0.2.1/typemark-v0.2.1-linux-x64-setup.run)**
+· [Linux 免安装（.tar.gz）](https://gitee.com/limbooh/typemark/releases/download/v0.2.1/typemark-v0.2.1-linux-x64.tar.gz)
+· **[Windows 安装程序（.exe）](https://gitee.com/limbooh/typemark/releases/download/v0.2.1/typemark-v0.2.1-windows-x64-setup.exe)**
+· [全部版本（.deb、AppImage、lite 精简版在这里）](https://gitee.com/limbooh/typemark/releases)
 
 </div>
 
@@ -119,7 +119,8 @@ Typora 闭源、付费；typemark 是 MIT 协议的开源软件，免费使用�
   （20 MB 文档的中间 231 → 3.2 ms）；
 - **修复**：打开 callout 标题行里带 HTML 实体（`&amp;`）、行尾硬换行或 CRLF 换行的文档会崩溃；
   正文里成对的 `---` 之间的内容不显示；编辑缩进代码块附近后它的第一行变成普通段落；引用块、
-  列表里的脚注定义和引用式链接定义认不出来；
+  列表里的脚注定义和引用式链接定义认不出来；标题里带 ② 这类符号的文档导不出 PDF；系统里一款等宽字体
+  都没装时导出 PDF 失败；
 - **崩溃恢复**的草稿先写临时文件再改名，写到一半被打断（退出、被杀）不会留下半截草稿；草稿挪到
   后台线程写，不再在击键路径上拷贝全文。
 
@@ -391,9 +392,9 @@ Typora 闭源、付费；typemark 是 MIT 协议的开源软件，免费使用�
 从 [Releases](https://gitee.com/limbooh/typemark/releases) 下载 `typemark-v<版本>-linux-x64-setup.run`：
 
 ```bash
-chmod +x typemark-v0.1.10-linux-x64-setup.run
-./typemark-v0.1.10-linux-x64-setup.run          # 装到 ~/.local，不需要 root
-sudo ./typemark-v0.1.10-linux-x64-setup.run     # 或装到 /usr/local，所有用户可用
+chmod +x typemark-v0.2.1-linux-x64-setup.run
+./typemark-v0.2.1-linux-x64-setup.run          # 装到 ~/.local，不需要 root
+sudo ./typemark-v0.2.1-linux-x64-setup.run     # 或装到 /usr/local，所有用户可用
 ```
 
 安装程序会做这些事：把 `typemark` 放进 PATH（`~/.local/bin` 或 `/usr/local/bin`）；安装桌面入口
@@ -407,6 +408,14 @@ sudo ./typemark-v0.1.10-linux-x64-setup.run     # 或装到 /usr/local，所有�
 - 系统要求：x86_64，glibc ≥ 2.30（Ubuntu 20.04 / Debian 11 / RHEL 9 及更新版本），Wayland 或 X11
   会话，Vulkan 驱动（没有独显时装 `mesa-vulkan-drivers` 走软件渲染即可），fontconfig 字体
 - 免安装：下载 `typemark-v<版本>-linux-x64.tar.gz`，解压后直接 `./typemark 文档.md`
+- 软件包与 AppImage：Debian / Ubuntu 可以装 `.deb`
+  （[typemark_0.2.1_amd64.deb](https://gitee.com/limbooh/typemark/releases/download/v0.2.1/typemark_0.2.1_amd64.deb)，
+  `sudo apt install ./typemark_0.2.1_amd64.deb`），桌面入口和软件商店用的元数据一并装好；
+  或者用 [AppImage](https://gitee.com/limbooh/typemark/releases/download/v0.2.1/typemark-v0.2.1-linux-x64.AppImage)
+  （`chmod +x` 后直接运行，不改系统）
+- 精简版（lite）：文件名带 `-lite` 的安装包没有 Word / PDF 导入导出和 Mermaid 图，公式保留，
+  可执行文件小几 MB。Linux 上它和完整版装的是同一个 `typemark` 命令（后装的覆盖先装的），
+  Windows 上可以并装；`typemark --version` 能看出装的是哪一份
 
 安装程序、自检和命令行在 0.1.8 上已在 Arch、Ubuntu 20.04（glibc 2.31）、Ubuntu 22.04、AlmaLinux 9 上
 实测（Ubuntu / AlmaLinux 是在临时搭的根文件系统里跑安装程序、自检和命令行转换，没有图形界面）；图形界面目前

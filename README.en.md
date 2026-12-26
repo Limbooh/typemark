@@ -12,12 +12,12 @@ About 74 MB of resident memory and a 0.23 s startup. For Linux and Windows.*
 
 **[简体中文](README.md)**
 
-### Download v0.1.10
+### Download v0.2.1
 
-**[Linux installer (.run)](https://gitee.com/limbooh/typemark/releases/download/v0.1.10/typemark-v0.1.10-linux-x64-setup.run)**
-· [Linux portable (.tar.gz)](https://gitee.com/limbooh/typemark/releases/download/v0.1.10/typemark-v0.1.10-linux-x64.tar.gz)
-· **[Windows installer (.exe)](https://gitee.com/limbooh/typemark/releases/download/v0.1.10/typemark-v0.1.10-windows-x64-setup.exe)**
-· [All releases](https://gitee.com/limbooh/typemark/releases)
+**[Linux installer (.run)](https://gitee.com/limbooh/typemark/releases/download/v0.2.1/typemark-v0.2.1-linux-x64-setup.run)**
+· [Linux portable (.tar.gz)](https://gitee.com/limbooh/typemark/releases/download/v0.2.1/typemark-v0.2.1-linux-x64.tar.gz)
+· **[Windows installer (.exe)](https://gitee.com/limbooh/typemark/releases/download/v0.2.1/typemark-v0.2.1-windows-x64-setup.exe)**
+· [All releases (.deb, AppImage and the lite build are here)](https://gitee.com/limbooh/typemark/releases)
 
 </div>
 
@@ -143,7 +143,8 @@ still experimental.
   line break or CRLF line endings crashed; content between a pair of `---` in the body did not
   display; after editing near an indented code block its first line turned into a plain paragraph;
   footnote definitions and reference-style link definitions inside quote blocks and lists were not
-  recognised;
+  recognised; a document with a symbol such as ② in a heading could not be exported to PDF; PDF
+  export failed on systems without any monospace font;
 - **Crash recovery** drafts are written to a temporary file and renamed, so a write interrupted by
   a quit or a kill never leaves a half-written draft; drafts are saved on a background thread and
   no longer copy the whole document on the keystroke path.
@@ -502,9 +503,9 @@ Download `typemark-v<version>-linux-x64-setup.run` from
 [Releases](https://gitee.com/limbooh/typemark/releases):
 
 ```bash
-chmod +x typemark-v0.1.8-linux-x64-setup.run
-./typemark-v0.1.8-linux-x64-setup.run          # install to ~/.local, no root needed
-sudo ./typemark-v0.1.8-linux-x64-setup.run     # or to /usr/local, for all users
+chmod +x typemark-v0.2.1-linux-x64-setup.run
+./typemark-v0.2.1-linux-x64-setup.run          # install to ~/.local, no root needed
+sudo ./typemark-v0.2.1-linux-x64-setup.run     # or to /usr/local, for all users
 ```
 
 The installer puts `typemark` on your PATH (`~/.local/bin` or `/usr/local/bin`),
@@ -525,6 +526,16 @@ desktop caches.
   software renderer on machines without a dedicated GPU) and fontconfig fonts
 - Portable: download `typemark-v<version>-linux-x64.tar.gz`, unpack it and run
   `./typemark document.md`
+- Packages and AppImage: on Debian / Ubuntu install the `.deb`
+  ([typemark_0.2.1_amd64.deb](https://gitee.com/limbooh/typemark/releases/download/v0.2.1/typemark_0.2.1_amd64.deb),
+  `sudo apt install ./typemark_0.2.1_amd64.deb`), which also installs the desktop entry and the
+  metadata software stores read; or use the
+  [AppImage](https://gitee.com/limbooh/typemark/releases/download/v0.2.1/typemark-v0.2.1-linux-x64.AppImage)
+  (`chmod +x` and run it, nothing is installed)
+- Lite build: the packages with `-lite` in the file name leave out Word / PDF import-export and
+  Mermaid diagrams, keep formulas, and are a few MB smaller. On Linux the lite and full builds
+  install the same `typemark` command (the one installed last wins); on Windows they can be
+  installed side by side. `typemark --version` says which one you are running
 
 For 0.1.8 the installer, the binary's self-check and the command-line conversions were run on Arch, Ubuntu 20.04 (glibc 2.31),
 Ubuntu 22.04 and AlmaLinux 9 (on Ubuntu and AlmaLinux only that much, in throwaway root
