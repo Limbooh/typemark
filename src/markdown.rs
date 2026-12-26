@@ -817,54 +817,121 @@ fn callout_marker(line: &str) -> Option<(&'static str, usize, bool)> {
 }
 
 /// 把行内内容在首个换行处拆成两段（标题 / 正文开头）。pulldown 把软换行折成空格并进
-/// 相邻文本节点,合并后的显示文字里没有换行符:从节点的源码区间里找 `'\n'`,再按
-/// "反斜杠转义源码占两字节、显示一字符"对齐回显示位置。区间跟着拆开,Live Preview 的源码定位不错位。
+/// 相邻文本节点,合并后的显示文字里没有换行符:换行的位置从节点的源码区间里对齐回来
+/// （见 [`align_display`]）。区间跟着拆开,Live Preview 的源码定位不错位。
 fn split_first_line(inlines: Vec<Inline>, source: &str) -> (Vec<Inline>, Vec<Inline>) {
     for (ix, inline) in inlines.iter().enumerate() {
         let Inline::Text(text) = inline else { continue };
-        let Some((display_at, src_at)) = text_line_break(text, source) else { continue };
+        let Some((display_at, src_at)) = align_display(text, source, |_, _| false) else { continue };
+        let (Some(head_full), Some(after)) = (text.s.get(..display_at), text.s.get(display_at + 1..)) else { continue };
         let mut title: Vec<Inline> = inlines[..ix].to_vec();
         let mut rest: Vec<Inline> = Vec::new();
-        let head_full = &text.s[..display_at];
+        // 行首空白留着(和前面的行内节点隔开),只去行尾的
         let head = head_full.trim_end();
         if !head.is_empty() {
-            let lead = head_full.len() - head_full.trim_start().len();
-            let trail = head_full.len() - head.len();
-            let src = text.src.clone().map(|r| r.start + lead..r.start + display_at - trail);
+            // 行尾在源码里的位置:行里有转义或实体时,源码和显示不逐字节对应
+            let src = text.src.clone().map(|r| {
+                let end = align_display(text, source, |d, _| d == head.len()).map_or(r.start + head.len(), |(_, a)| r.start + a);
+                r.start..end
+            });
             title.push(Inline::Text(Text::new(head.to_string(), src)));
         }
-        let after = &text.s[display_at + 1..];
         let tail = after.trim_start();
         if !tail.is_empty() {
             let skip = after.len() - tail.len();
             let src = text.src.clone().map(|r| r.start + src_at + 1 + skip..r.end);
             rest.push(Inline::Text(Text::new(tail.to_string(), src)));
         }
-        rest.extend(inlines[ix + 1..].iter().cloned());
+        // 换行紧跟在加粗这类行内节点后面时,折成的空白自成下一个节点:它是换行不是内容,
+        // 正文从它之后开始
+        let mut next = ix + 1;
+        if tail.is_empty() {
+            next += inlines[next..]
+                .iter()
+                .take_while(|inline| {
+                    matches!(inline, Inline::Text(t) if t.s.trim().is_empty()
+                        && align_display(t, source, |_, _| false).is_some_and(|(display, _)| display == 0))
+                })
+                .count();
+        }
+        rest.extend(inlines[next..].iter().cloned());
         return (title, rest);
     }
     (inlines, Vec::new())
 }
 
-/// 一个文本节点里第一个换行的位置:(显示字节偏移, 相对源码区间的字节偏移)。
-/// 显示文字里直接有换行的(硬换行并进来的 `'\n'`)按源码区间核对;软换行折成的空格
-/// 只能从源码里找。没有源码区间的手工节点按显示内容算。
-fn text_line_break(text: &Text, source: &str) -> Option<(usize, usize)> {
+/// 把文本节点的源码区间和显示文字逐段对齐,返回(显示字节偏移, 源码区间内的字节偏移)。
+/// pulldown 显示时会改写源码: `\*` 转义、`&amp;` 实体、`\r`、行尾空白不按原样显示,
+/// 软换行折成空格、硬换行折成 `\n`。每走到一段的边界问一次 `reached`,它要 true 就停在
+/// 这里;否则走到节点里的第一个换行处停下。显示文字和源码对不上、或节点里没有换行: `None`。
+/// 没有源码区间的手工节点按显示内容算。
+fn align_display(text: &Text, source: &str, mut reached: impl FnMut(usize, usize) -> bool) -> Option<(usize, usize)> {
     let Some(range) = text.src.clone() else {
         return text.s.find('\n').map(|at| (at, at));
     };
-    let bytes = source.get(range.start..range.end)?.as_bytes();
+    let src = source.get(range)?;
+    let bytes = src.as_bytes();
+    let shown = text.s.as_bytes();
     let (mut display, mut at) = (0usize, 0usize);
-    while at < bytes.len() {
-        if bytes[at] == b'\n' {
-            return Some((display, at));
+    while !reached(display, at) {
+        let literal = |shown: &[u8], expected: u8| shown.get(display) == Some(&expected);
+        match bytes.get(at)? {
+            b'\n' => return matches!(shown.get(display), Some(b' ' | b'\n')).then_some((display, at)),
+            b'\r' => at += 1,
+            // `\<换行>` 是硬换行: 反斜杠和换行一起显示成 `\n`
+            b'\\' if bytes.get(at + 1) == Some(&b'\n') => {
+                return matches!(shown.get(display), Some(b'\n')).then_some((display, at + 1));
+            }
+            // `\*` 转义: 源码两字节,显示一个
+            b'\\' if bytes.get(at + 1).is_some_and(u8::is_ascii_punctuation) => {
+                if !literal(shown, bytes[at + 1]) {
+                    return None;
+                }
+                at += 2;
+                display += 1;
+            }
+            b'&' => match entity_token(&src[at..]) {
+                Some(token) => {
+                    display += entity_display_len(token)?;
+                    at += token.len();
+                }
+                None => {
+                    if !literal(shown, b'&') {
+                        return None;
+                    }
+                    at += 1;
+                    display += 1;
+                }
+            },
+            // 行尾空白不显示;它前面若是 `\`,那是硬换行,`\` 和这些空白照常显示
+            b' ' | b'\t' => {
+                let line_end = src[at..].find('\n').map_or(src.len(), |i| at + i);
+                match src[at..line_end].trim_end_matches([' ', '\t']) {
+                    "" => at = line_end,
+                    "\\" => {
+                        display += line_end - 1 - at;
+                        at = line_end;
+                    }
+                    _ => {
+                        if !literal(shown, bytes[at]) {
+                            return None;
+                        }
+                        at += 1;
+                        display += 1;
+                    }
+                }
+            }
+            _ => {
+                let ch = src[at..].chars().next()?;
+                if !text.s.is_char_boundary(display) || !text.s[display..].starts_with(ch) {
+                    return None;
+                }
+                at += ch.len_utf8();
+                display += ch.len_utf8();
+            }
         }
-        // `\*` 这类转义:源码两字节,显示一字符
-        let step = if bytes[at] == b'\\' && bytes.get(at + 1).is_some_and(|b| (*b as char).is_ascii_punctuation()) { 2 } else { 1 };
-        at += step;
-        display += step;
     }
-    None
+    Some((display, at))
 }
 
 /// 把 `> [!NOTE]` 这类引用块改写成 Callout 块：首段的首个文本节点以标记开头才改，
@@ -898,7 +965,8 @@ fn callout_from_quote(inner: &mut Vec<Block>, source: &str) -> Option<Block> {
     let Some(Inline::Text(marker_node)) = head_line.first() else { return None };
     let (kind, title_at, _) = callout_marker(&marker_node.s)?;
     let raw_title = &marker_node.s[title_at.min(marker_node.s.len())..];
-    let trimmed = raw_title.trim();
+    // 标记后面还有别的行内（加粗等）时,标记文字的行尾空白是它与后文之间的间隔,留着
+    let trimmed = if head_line.len() > 1 { raw_title.trim_start() } else { raw_title.trim() };
     let mut title = Vec::new();
     if !trimmed.is_empty() {
         let lead = raw_title.len() - raw_title.trim_start().len();
@@ -1022,6 +1090,27 @@ fn escaped_closer(source: &str, range: Range<usize>, pair: char) -> Option<(usiz
         at += 1;
     }
     None
+}
+
+/// `&` 开头的实体写法（`&amp;`、`&#20013;`、`&#x1f600;`）在 `src` 里的记号;不是这种写法返回 `None`。
+fn entity_token(src: &str) -> Option<&str> {
+    let bytes = src.as_bytes();
+    let end = 1 + bytes[1..].iter().take_while(|b| b.is_ascii_alphanumeric() || **b == b'#').count();
+    (end > 1 && bytes.get(end) == Some(&b';')).then(|| &src[..end + 1])
+}
+
+/// 实体解码后显示几个字节。实体表在 pulldown 手里,不另抄一份: 把这一个记号单独交给它解析,
+/// 事件文本多长就显示多长（不认识的写法原样显示）。
+fn entity_display_len(token: &str) -> Option<usize> {
+    let mut len = 0;
+    for event in pulldown_cmark::Parser::new(token) {
+        match event {
+            pulldown_cmark::Event::Text(text) => len += text.len(),
+            pulldown_cmark::Event::Start(_) | pulldown_cmark::Event::End(_) => {}
+            _ => return None,
+        }
+    }
+    Some(len)
 }
 
 /// 把 `\(...\)` / `\[...\]` 折成行内公式。内容取源码原文，显示文本包上 `$` / `$$`。
@@ -2702,6 +2791,57 @@ mod tests {
         assert_eq!(body.len(), 2, "软换行连着的行归正文,空行分段");
         let Block::Paragraph(inlines) = &body[0] else { panic!("expected paragraph, got {:?}", body[0]) };
         assert_eq!(flatten_inlines(inlines), "正文第一行");
+    }
+
+    #[test]
+    fn callout_title_line_with_escapes_entities_and_hard_breaks() {
+        // 标题行里有源码和显示不逐字节对应的东西（转义、实体、硬换行、CRLF）时,
+        // 标题和正文的拆分不能错位;拆出来的每个文本节点,区间切回原文要正是它那份源码。
+        // 标记后面跟加粗这类行内节点时,标记文字与它之间的空格要留着,换行折成的空白不进正文
+        let cases: [(&str, &str, &[(&str, &str)], &[(&str, &str)]); 11] = [
+            ("> [!NOTE] a \\* b\n> 正文\n", "a * b", &[("a ", "a "), ("* b", "* b")], &[("正文", "正文")]),
+            ("> [!NOTE] a &amp; b\n> 正文\n", "a & b", &[("a & b", "a &amp; b")], &[("正文", "正文")]),
+            ("> [!NOTE] a &#20013; b\n> 正文\n", "a 中 b", &[("a 中 b", "a &#20013; b")], &[("正文", "正文")]),
+            ("> [!NOTE] 标题  \n> 正文\n", "标题", &[("标题", "标题")], &[("正文", "正文")]),
+            ("> [!NOTE] 标题\\\n> 正文\n", "标题", &[("标题", "标题")], &[("正文", "正文")]),
+            ("> [!NOTE] 中文&hellip;x\r\n> 正文\n", "中文…x", &[("中文…x", "中文&hellip;x")], &[("正文", "正文")]),
+            ("> [!NOTE] **粗** c \\\n> 正文\n", "粗 c", &[("粗", "粗"), (" c", " c")], &[("正文", "正文")]),
+            ("> [!NOTE] a **b**\n> 正文\n", "a b", &[("a ", "a "), ("b", "b")], &[("正文", "正文")]),
+            ("> [!NOTE] a **b** c\n> 正文\n", "a b c", &[("a ", "a "), ("b", "b"), (" c", " c")], &[("正文", "正文")]),
+            ("> [!NOTE] a **b**\\\n> 正文\n", "a b", &[("a ", "a "), ("b", "b")], &[("正文", "正文")]),
+            ("> [!NOTE] a **b**\n正文\n", "a b", &[("a ", "a "), ("b", "b")], &[("正文", "正文")]),
+        ];
+        fn text_nodes<'a>(inlines: &'a [Inline], src: &str, out: &mut Vec<(&'a str, String)>) {
+            for inline in inlines {
+                match inline {
+                    Inline::Text(t) => out.push((t.s.as_str(), t.src.clone().and_then(|r| src.get(r)).unwrap_or_default().to_owned())),
+                    Inline::Emphasis(c) | Inline::Strong(c) | Inline::Strikethrough(c) => text_nodes(c, src, out),
+                    _ => {}
+                }
+            }
+        }
+        // 同一份内容放全文、放在别的块后面各解析一遍(区间不是从 0 起算)
+        for prefix in ["", "前文一段\n\n"] {
+            for (quote, title, title_nodes, body_nodes) in cases {
+                let src = format!("{prefix}{quote}");
+                let blocks = parse(&src);
+                let [.., Block::Callout { title: t, body: b, .. }] = &blocks[..] else {
+                    panic!("expected callout for {src:?}, got {blocks:?}");
+                };
+                assert_eq!(flatten_inlines(t), title, "{src:?}");
+                let mut got = Vec::new();
+                text_nodes(t, &src, &mut got);
+                let want: Vec<(&str, String)> = title_nodes.iter().map(|(a, b)| (*a, b.to_string())).collect();
+                assert_eq!(got, want, "{src:?} 标题");
+                let [Block::Paragraph(inlines)] = &b[..] else {
+                    panic!("expected one body paragraph for {src:?}, got {b:?}");
+                };
+                let mut got = Vec::new();
+                text_nodes(inlines, &src, &mut got);
+                let want: Vec<(&str, String)> = body_nodes.iter().map(|(a, b)| (*a, b.to_string())).collect();
+                assert_eq!(got, want, "{src:?} 正文");
+            }
+        }
     }
 
     #[test]
