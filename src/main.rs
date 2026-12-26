@@ -484,10 +484,10 @@ fn main() {
             }
             // 基准探针（benchmarks/latency_bench.py）：自驱动打字，落盘直方图后退出
             #[cfg(feature = "bench-profiler")]
-            if let Some((path, keys)) = debug_latency_args() {
+            if let Some(Probe { path, keys, caret }) = debug_latency_args() {
                 let probe_viewer = viewer.clone();
                 window
-                    .spawn(cx, async move |cx| latency_probe_run(path, keys, probe_viewer, cx).await)
+                    .spawn(cx, async move |cx| latency_probe_run(Probe { path, keys, caret }, probe_viewer, cx).await)
                     .detach();
             }
             let entity = viewer.downgrade();
@@ -585,32 +585,52 @@ fn debug_direct() -> Option<(Option<String>, Option<PathBuf>, Option<PathBuf>, O
 }
 
 /// 基准探针的输入（只在 `--features bench-profiler` 的构建里生效）：
-/// `TYPEMARK_DEBUG_LATENCY=路径` 指定直方图落盘处，`TYPEMARK_DEBUG_TYPE=键数` 指定自驱动打几个键。
+/// `TYPEMARK_DEBUG_LATENCY=路径` 指定直方图落盘处，`TYPEMARK_DEBUG_TYPE=键数` 指定自驱动打几个键，
+/// `TYPEMARK_DEBUG_CARET=字节偏移` 先把光标挪到那里再打（不设就在文档开头打）。
 #[cfg(feature = "bench-profiler")]
-fn debug_latency_args() -> Option<(PathBuf, usize)> {
+fn debug_latency_args() -> Option<Probe> {
     let path = std::env::var("TYPEMARK_DEBUG_LATENCY").ok().filter(|p| !p.is_empty()).map(PathBuf::from)?;
     let keys = std::env::var("TYPEMARK_DEBUG_TYPE").ok().and_then(|n| n.parse().ok()).unwrap_or(0);
-    Some((path, keys))
+    let caret = std::env::var("TYPEMARK_DEBUG_CARET").ok().and_then(|n| n.parse().ok());
+    Some(Probe { path, keys, caret })
 }
 
-/// 基准探针主流程：等启动期过去 → 落一次基线 dump（扣掉启动期的帧）→ 逐键直接走编辑路径
-/// （`edit`→`type_text`，120ms/键，与真实击键的插入是同一条处理路径）→ 等最后一帧上屏 →
-/// 落盘直方图 → 退出。不依赖窗口焦点与编辑模式，桌面抢不走。剖析器记每帧"失效→上屏"
-/// （dirty→present），脚本用基线扣掉启动帧后取 p50/p95；光标闪烁这类空闲重绘也在里面，
-/// 但它们又小又快，不伤 p95。不用输入延迟直方图：gpui 里字符插入走 text-input 提交，
-/// 本来就不进那个统计。
+/// 基准探针的参数：直方图落盘路径、打几个键、打之前先把光标挪到哪个字节。
 #[cfg(feature = "bench-profiler")]
-async fn latency_probe_run(
+struct Probe {
     path: PathBuf,
     keys: usize,
+    caret: Option<usize>,
+}
+
+/// 基准探针主流程：等启动期过去 →（要换光标位置就先挪过去、等滚动落定）→ 落一次基线 dump
+/// （扣掉启动期的帧）→ 逐键直接走编辑路径（`edit`→`type_text`，120ms/键，与真实击键的插入是
+/// 同一条处理路径）→ 等最后一帧上屏 → 落盘直方图 → 退出。不依赖窗口焦点与编辑模式，桌面抢不走。
+/// 剖析器记每帧"失效→上屏"（dirty→present），脚本用基线扣掉启动帧后取 p50/p95；光标闪烁这类
+/// 空闲重绘也在里面，但它们又小又快，不伤 p95。不用输入延迟直方图：gpui 里字符插入走
+/// text-input 提交，本来就不进那个统计。
+#[cfg(feature = "bench-profiler")]
+async fn latency_probe_run(
+    probe: Probe,
     viewer: gpui::Entity<Viewer>,
     cx: &mut gpui::AsyncWindowContext,
 ) {
     const KEY_INTERVAL_MS: u64 = 120;
     cx.background_executor().timer(std::time::Duration::from_millis(3000)).await;
-    let base = PathBuf::from(format!("{}.base", path.display()));
+    if let Some(at) = probe.caret {
+        // 与键盘导航同一条路：光标换位置后把它那一行滚进视野
+        cx.update(|window, cx| {
+            viewer.update(cx, |viewer, cx| {
+                viewer.buf.set_cursor(at, false);
+                viewer.caret_moved(window, cx);
+            })
+        })
+        .ok();
+        cx.background_executor().timer(std::time::Duration::from_millis(1500)).await;
+    }
+    let base = PathBuf::from(format!("{}.base", probe.path.display()));
     cx.update(|window, _cx| latency_dump(window, &base)).ok();
-    for _ in 0..keys {
+    for _ in 0..probe.keys {
         let ok = cx
             .update(|window, cx| {
                 viewer.update(cx, |viewer, cx| viewer.edit(|buf| buf.type_text("x"), window, cx));
@@ -623,7 +643,7 @@ async fn latency_probe_run(
     }
     // 等最后一键的帧上屏
     cx.background_executor().timer(std::time::Duration::from_millis(1500)).await;
-    cx.update(|window, _cx| latency_dump(window, &path)).ok();
+    cx.update(|window, _cx| latency_dump(window, &probe.path)).ok();
     cx.update(|_, cx| cx.quit()).ok();
 }
 
