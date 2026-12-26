@@ -177,10 +177,19 @@ fn load_fonts(preferred: &str) -> Fonts {
         }
         faces.push(font);
     }
-    if body.is_empty() {
-        body.push(math_family);
-    }
+    fill_font_fallbacks(&mut body, &mut mono, &math_family);
     Fonts { faces, names: tdoc::Fonts { body, mono } }
+}
+
+/// 正文、等宽两组字体族都不能是空的：一组也找不到时，正文用内嵌的数学字体顶上，等宽退回正文那组。
+/// 排版引擎遇到空的回退列表直接报错，整份文档就导不出来。
+fn fill_font_fallbacks(body: &mut Vec<String>, mono: &mut Vec<String>, math_family: &str) {
+    if body.is_empty() {
+        body.push(math_family.to_string());
+    }
+    if mono.is_empty() {
+        mono.clone_from(body);
+    }
 }
 
 #[cfg(test)]
@@ -222,6 +231,21 @@ mod tests {
         let source = "```\nmarkdown 源文本 ──editor.rs──▶ EditorBuf（全文 + 光标/选区/撤销栈，纯数据，可单测），这一行比平常代码块里的行都长\n下一行\n```\n";
         let bytes = render(source, &options()).unwrap();
         assert!(bytes.starts_with(b"%PDF-"), "{}", String::from_utf8_lossy(&bytes[..40]));
+    }
+
+    #[test]
+    fn font_fallback_lists_are_never_empty() {
+        let (mut body, mut mono) = (Vec::new(), Vec::new());
+        fill_font_fallbacks(&mut body, &mut mono, "math");
+        assert_eq!((body, mono), (vec!["math".to_string()], vec!["math".to_string()]));
+        // 系统里有正文字体、没有一款认得的等宽字体：代码块退回正文字体，而不是导出失败
+        let (mut body, mut mono) = (vec!["Noto Sans".to_string()], Vec::new());
+        fill_font_fallbacks(&mut body, &mut mono, "math");
+        assert_eq!((body, mono), (vec!["Noto Sans".to_string()], vec!["Noto Sans".to_string()]));
+        let (mut body, mut mono) = (vec!["Noto Sans".to_string()], vec!["DejaVu Sans Mono".to_string()]);
+        fill_font_fallbacks(&mut body, &mut mono, "math");
+        assert_eq!(body, ["Noto Sans"]);
+        assert_eq!(mono, ["DejaVu Sans Mono"]);
     }
 
     #[test]
