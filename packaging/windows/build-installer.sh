@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # 交叉编译 typemark 并打包成 Windows x64 安装程序（NSIS）。
 #
+# TYPEMARK_VARIANT=lite 打 lite 构建（没有 Word / PDF 导入导出与 Mermaid）：产物名加 -lite，
+#   安装名与安装目录用 typemark-lite，可以和 full 版并装。
 # 用法：packaging/windows/build-installer.sh [输出目录]
 # 产物：typemark-v<版本>-windows-x64-setup.exe，
 #       默认在 target/x86_64-pc-windows-gnu/release/bundle/ 下。
@@ -46,6 +48,13 @@ fi
 # ---- 版本 ----
 VERSION=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' "$ROOT/Cargo.toml" | head -1)
 [ -n "$VERSION" ] || die "无法从 Cargo.toml 读取版本号"
+# 构建变体：full（默认）带 Word / PDF 导入导出与 Mermaid；lite 不带，二进制小几 MB
+VARIANT=${TYPEMARK_VARIANT:-full}
+case $VARIANT in
+    full) SUFFIX=""; PRODUCT_NAME=typemark; PROGID=Typemark.Markdown; CARGO_FEATURES=() ;;
+    lite) SUFFIX="-lite"; PRODUCT_NAME=typemark-lite; PROGID=TypemarkLite.Markdown; CARGO_FEATURES=(--no-default-features --features lite) ;;
+    *) die "TYPEMARK_VARIANT 只能是 full 或 lite" ;;
+esac
 # PE 的版本号固定四段：0.1.0 → 0.1.0.0
 VERSION4=$VERSION
 while [ "$(IFS=.; set -- $VERSION4; echo $#)" -lt 4 ]; do VERSION4="$VERSION4.0"; done
@@ -97,7 +106,7 @@ BEGIN
     BLOCK "040904B0"
     BEGIN
       VALUE "CompanyName", "fuqiangnian"
-      VALUE "FileDescription", "typemark"
+      VALUE "FileDescription", "${PRODUCT_NAME}"
       VALUE "FileVersion", "${VERSION4}"
       VALUE "InternalName", "typemark"
       VALUE "OriginalFilename", "typemark.exe"
@@ -219,7 +228,8 @@ export GPUI_SHADERS_DIR="$SHADERS_DIR"
 
 # ---- 交叉编译 ----
 # 链接参数只传给最终的二进制（cargo rustc），不影响依赖的编译缓存。
-"$CARGO" rustc --release --locked --target "$TARGET" --bin typemark -- -C "link-arg=$RES_DIR/typemark.res.o"
+"$CARGO" rustc --release --locked ${CARGO_FEATURES[@]+"${CARGO_FEATURES[@]}"} --target "$TARGET" --bin typemark \
+    -- -C "link-arg=$RES_DIR/typemark.res.o"
 
 EXE="$ROOT/target/$TARGET/release/typemark.exe"
 x86_64-w64-mingw32-objdump -h "$EXE" | grep -q '\.rsrc' || die "typemark.exe 没有 .rsrc 段，资源没有链接进去"
@@ -233,9 +243,10 @@ sed "s/@VERSION@/$VERSION/g" "$ROOT/packaging/windows/使用说明-Windows.txt" 
 # ---- NSIS ----
 [ -n "$OUT_DIR" ] || OUT_DIR=$ROOT/target/$TARGET/release/bundle
 mkdir -p "$OUT_DIR"
-OUT="$OUT_DIR/typemark-v$VERSION-windows-x64-setup.exe"
+OUT="$OUT_DIR/typemark-v$VERSION-windows-x64$SUFFIX-setup.exe"
 "$MAKE_NSIS" -V2 -NOCD -INPUTCHARSET UTF8 \
     -DVERSION="$VERSION" -DVERSION4="$VERSION4" -DCOPYRIGHT="$COPYRIGHT" \
+    -DPRODUCT_NAME="$PRODUCT_NAME" -DPRODUCT_PROGID="$PROGID" -DOUT_NAME="$(basename "$OUT")" \
     -DSTAGE="$STAGE" -DOUTPUT="$OUT" \
     "$ROOT/packaging/windows/installer.nsi"
 

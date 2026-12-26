@@ -1,6 +1,6 @@
 ; typemark Windows x64 安装程序（NSIS 3）
 ; 由 build-installer.sh 调用，需传入 -DVERSION / -DVERSION4 / -DCOPYRIGHT / -DSTAGE / -DOUTPUT。
-; 按当前用户安装（不需要管理员权限），装到 %LOCALAPPDATA%\Programs\typemark。
+; 按当前用户安装（不需要管理员权限），装到 %LOCALAPPDATA%\Programs\typemark（lite 版是 typemark-lite，可并装）。
 
 !ifndef STAGE
   !error "请通过 packaging/windows/build-installer.sh 调用 makensis（缺少 -DSTAGE 等定义）"
@@ -12,11 +12,16 @@ Unicode true
 !include "x64.nsh"
 !include "FileFunc.nsh"
 
-!define PRODUCT_NAME "typemark"
+!ifndef PRODUCT_NAME
+  !define PRODUCT_NAME "typemark"
+!endif
+; 文件关联用的 ProgID：并装的 lite 版传 TypemarkLite.Markdown，卸载一个不影响另一个的“打开方式”登记
+!ifndef PRODUCT_PROGID
+  !define PRODUCT_PROGID "Typemark.Markdown"
+!endif
 !define PRODUCT_EXE "typemark.exe"
 !define PRODUCT_PUBLISHER "fuqiangnian"
 !define PRODUCT_URL "https://gitee.com/limbooh/typemark"
-!define PRODUCT_PROGID "Typemark.Markdown"
 !define PRODUCT_UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${PRODUCT_NAME}"
 !define PRODUCT_CAPS_KEY "Software\${PRODUCT_NAME}\Capabilities"
 
@@ -42,7 +47,12 @@ VIAddVersionKey "CompanyName" "${PRODUCT_PUBLISHER}"
 VIAddVersionKey "FileVersion" "${VERSION4}"
 VIAddVersionKey "ProductVersion" "${VERSION}"
 VIAddVersionKey "LegalCopyright" "${COPYRIGHT}"
-VIAddVersionKey "OriginalFilename" "typemark-v${VERSION}-windows-x64-setup.exe"
+!ifdef OUT_NAME
+  !define ORIG_NAME "${OUT_NAME}"
+!else
+  !define ORIG_NAME "typemark-v${VERSION}-windows-x64-setup.exe"
+!endif
+VIAddVersionKey "OriginalFilename" "${ORIG_NAME}"
 
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_LICENSE "${STAGE}/LICENSE"
