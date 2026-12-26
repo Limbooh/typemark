@@ -38,7 +38,8 @@ A single binary, a native window, rendered directly on the GPU.
   split to switch between;
 - **High performance, low memory**: written in Rust, drawn on the GPU by GPUI, with no Electron and no
   WebView. With this README open typemark holds about 74 MB and starts in about 0.23 s; Typora needs about
-  700 MB for the same document ([Performance](#performance-typemark-vs-typora));
+  700 MB for the same document. Documents are parsed block by block lazily: a 20 MB document sits at
+  about 160 MB (357 MB in the previous release) ([Performance](#performance-typemark-vs-typora));
 - **Called directly by AI assistants**: a built-in MCP server and command line. Tell Claude Code, Codex
   or Cursor "export this Markdown to PDF" and it calls typemark itself — no window to open, no
   Pandoc / LaTeX / Node to install ([Command line and AI assistants](#command-line-and-ai-assistants));
@@ -99,9 +100,10 @@ right: the Markdown typemark generated on import, with every equation back as La
 
 typemark is a native single-process program: with this README open it holds about 74 MB of resident
 memory (the number a system monitor shows) and starts in 0.23 s. Typora is an Electron app: the
-same document takes 7–8 processes and about 700 MB, with a 0.67 s launch. See
-[Performance](#performance-typemark-vs-typora) for the method and the full data — very large
-documents of several MB do use more, and that is covered there too.
+same document takes 7–8 processes and about 700 MB, with a 0.67 s launch. Documents are parsed
+block by block lazily — a block is parsed when it comes into view: a 10 MB document sits at about
+113 MB and a 20 MB one at about 160 MB, so each extra MB of source costs about 4.4 MB. See
+[Performance](#performance-typemark-vs-typora) for the method and the full data.
 
 ### Shortcuts are changed in the settings page
 
@@ -123,6 +125,28 @@ pull requests are welcome.
 To be fair, Typora does far more (tabs, image upload, themes and a plugin ecosystem) and is mature
 on all three platforms; typemark currently targets Linux and Windows only, and the Windows build is
 still experimental.
+
+## What's new in v0.2.1
+
+- **Half the memory on large documents**: lazy, per-block document parsing — opening a document
+  only records each block's source range, blocks are parsed when they come into view, and the parse
+  cache is a fixed-size ring that no longer grows with the document. Resident memory on a 20 MB
+  document: 357 → 160 MB (−55%); 10 MB: 210 → 113 MB; 5 MB: 138 → 90 MB. Each extra MB of source
+  costs about 4.4 MB (previously about 14 MB);
+- **Typing no longer slows down as the document grows**: the whole document shares one read-only
+  text; an edit re-parses only the edited block and its neighbours, and the block range table,
+  height table, outline, formula / code-block indexes and list items are spliced only over that
+  segment — everything else is kept as is. Main-thread CPU per keystroke: 1 MB document
+  9.7 → 1.5 ms, 5 MB 60 → 1.8 ms, 20 MB 249 → 2.4 ms; typing in the middle of a document is
+  just as fast (middle of a 20 MB document: 231 → 3.2 ms);
+- **Fixes**: opening a document whose callout title line contains an HTML entity (`&amp;`), a hard
+  line break or CRLF line endings crashed; content between a pair of `---` in the body did not
+  display; after editing near an indented code block its first line turned into a plain paragraph;
+  footnote definitions and reference-style link definitions inside quote blocks and lists were not
+  recognised;
+- **Crash recovery** drafts are written to a temporary file and renamed, so a write interrupted by
+  a quit or a kill never leaves a half-written draft; drafts are saved on a background thread and
+  no longer copy the whole document on the keystroke path.
 
 ## What's new in v0.2.0
 
@@ -332,11 +356,12 @@ still experimental.
 
 - **GPU rendering**: Zed's official GPUI 0.3 framework with the wgpu backend on
   Vulkan (Wayland / X11);
-- **Smooth on large documents**: the body and the outline are fully virtualized —
-  only visible elements are built, and scrolling stays flat; memory grows only slowly with the
-  document (a 0.9 MB / 12,420-block document takes only about 8 MB more than the 18 KB README —
-  about 81 MB vs 74 MB of resident memory as a system monitor shows it; beyond 1 MB of source
-  it is roughly 10 MB more per MB);
+- **Smooth on large documents**: the body and the outline are fully virtualized — only visible
+  elements are built, and scrolling stays flat; documents are parsed block by block lazily, so
+  memory grows only slowly with the document — a 0.94 MB / 12,420-block document sits at about
+  75 MB, a 20 MB / 268,000-block one at about 160 MB, roughly 4.4 MB more per MB of source; an
+  edit re-parses only the edited block and its neighbours, so the cost of a keystroke does not
+  grow with the document;
 - **High performance**: about 0.23 s from launch to the window appearing (about 0.29 s for the
   1 MB document); ~74 MB idle memory (RSS, the number a system monitor shows; about 67 MB as
   PSS, which splits shared pages) — only about 16 MB of it is private anonymous memory, the rest
@@ -374,8 +399,8 @@ Wayland, i5-13420H / 32 GB / Intel integrated graphics, typemark 0.1.6 vs Typora
 | Memory (PSS): 0.94 MB / 12,420-block document | ~75 MB | ~1.1 GB |
 | Memory (RSS, what a system monitor shows): README (18 KB) | **~74 MB** | not recorded separately |
 | Memory (RSS): 0.94 MB / 12,420-block document | **~81 MB** | not recorded separately |
-| Keystroke→frame (typing p50 / p95): 0.94 MB / 12,420-block document | **4 / 9 ms** | not measured (no ready channel) |
-| Keystroke→frame (typing p50 / p95): 5.13 MB / 67,180-block document | **12 / 15 ms** | not measured (no ready channel) |
+| Keystroke→frame (0.2.1, invalidation→presentation only; typing p50 / p95): 0.94 MB / 12,420-block document | **1.1 / 1.7 ms** (0.2.0: 2.5 / 3.8) | not measured (no ready channel) |
+| Keystroke→frame (same): 5.13 MB / 67,180-block document | **1.1 / 1.9 ms** (0.2.0: 10.5 / 14.5) | not measured (no ready channel) |
 
 - **Launch**: from process start until the compositor shows the window, with a warm file cache;
   median of 10 runs (5 for the large document). typemark's window comes up with the document
@@ -391,19 +416,54 @@ Wayland, i5-13420H / 32 GB / Intel integrated graphics, typemark 0.1.6 vs Typora
   few system libraries — shared by all typemark windows. Shared pages are split between the
   processes mapping them, so typemark's PSS moves by 10–25 MB depending on what else is running
   on the machine; to compare two versions, measure them back to back in the same session.
-- **Memory vs document size**: beyond 1 MB of source each additional MB costs roughly 10 MB
-  (a 5.66 MB document sits at about 130 MB RSS). That part is the document model itself, not rendering.
-- **Keystroke→frame** (measured 2026-12-24, typemark 0.2.0-dev, with block-level incremental
-  parsing active): each keystroke goes straight through the editing path (the same code a real
-  keystroke's insertion takes), and gpui's frame profiler records each frame's
-  invalidation→presentation; p50 / p95 over 60 keystrokes. 0.94 MB document: p50 4 ms / p95 9 ms;
-  5.13 MB document: p50 12 ms / p95 15 ms. For comparison, on the same machine before incremental
-  parsing (every keystroke re-parsed the whole document) it was 7 / 12 ms and 30 / 38 ms — the
-  5 MB document is 2.5× faster and the number no longer grows linearly with document size: it
-  depends on how many blocks follow the edit point, so typing near the end of a document is
-  sub-millisecond. The first frame includes warm-up (~130 ms). The compositor→client transport
-  (sub-millisecond) is not included; Typora is Electron and has no ready profiling channel to
-  compare against. See [benchmarks/](benchmarks/) for method and reproduction.
+- **Memory vs document size** (measured 2026-12-26, old and new versions launched alternately in
+  the same run, median of two rounds per document, left idle for 7 s):
+
+  | Document | 0.2.0 resident | 0.2.1 resident |
+  | --- | --- | --- |
+  | README (about 68 KB, with screenshots) | 73 MB | 73 MB |
+  | 0.94 MB / 12,420 blocks | 81 MB | **75 MB** |
+  | 5.13 MB / 67,180 blocks | 138 MB | **90 MB** |
+  | 10.27 MB / 134,143 blocks | 210 MB | **113 MB** |
+  | 20.54 MB / 267,973 blocks | 357 MB | **160 MB** |
+
+  From 0.2.1 on each extra MB of source costs about 4.4 MB (0.2.0: about 14 MB): documents are
+  parsed block by block lazily — opening only records each block's source range, blocks are parsed
+  when they come into view, and the parse cache has an upper bound. This part is the source text,
+  the block range table and the height table themselves, not rendering. On small documents the
+  two versions are level.
+- **Keystroke→frame** (measured 2026-12-26, typemark 0.2.0 vs 0.2.1): each keystroke goes straight
+  through the editing path (the same code a real keystroke's insertion takes), and the cost of a
+  keystroke is measured in two stages — "edit processing" is the wall-clock time of the edit call
+  itself, "invalidation→presentation" is what gpui's frame profiler records from the window being
+  marked dirty to the frame being presented; CPU is the main thread's time. 100 keystrokes per row,
+  measured with the CPU frequency pinned; left of the arrow is 0.2.0, right is 0.2.1:
+
+  | Document / typing position | CPU per keystroke | Edit processing | Invalidation→presentation p50 |
+  | --- | --- | --- | --- |
+  | README | 2.7 → 1.4 ms | 1.5 → 0.2 ms | 1.2 → 1.1 ms |
+  | 0.94 MB / start | 9.7 → 1.5 ms | 8.7 → 0.3 ms | 2.4 → 1.1 ms |
+  | 0.94 MB / middle | 26.0 → 1.8 ms | 21.8 → 0.3 ms | 6.7 → 1.3 ms |
+  | 5.13 MB / start | 59.7 → 1.8 ms | 59.1 → 0.5 ms | 10.9 → 1.3 ms |
+  | 5.13 MB / middle | 48.9 → 1.7 ms | 47.9 → 0.3 ms | 10.4 → 1.2 ms |
+  | 10.27 MB / start | 118.7 → 2.0 ms | 117.6 → 0.7 ms | 21.4 → 1.3 ms |
+  | 10.27 MB / middle | 106.8 → 1.8 ms | 105.4 → 0.5 ms | 21.6 → 1.2 ms |
+  | 20.54 MB / start | 248.5 → **2.4 ms** | 246.9 → 1.1 ms | 42.1 → 1.1 ms |
+  | 20.54 MB / middle | 231.2 → **3.2 ms** | 218.7 → 1.1 ms | 53.5 → 1.7 ms |
+
+  0.2.0 still rebuilt every derived table of the whole document on each keystroke, so edit
+  processing grew linearly with document size; 0.2.1 re-parses only the edited block and its
+  neighbours, and this stage no longer depends on the document. "Invalidation→presentation" was
+  the smaller part in 0.2.0; 0.2.1 brings it to 1.1–1.7 ms, flat across documents. The earlier
+  numbers (2026-12-24: 0.94 MB p50 4 ms / p95 9 ms, 5.13 MB p50 12 ms / p95 15 ms; 7 / 12 ms and
+  30 / 38 ms with full re-parsing) measured only that stage, not edit processing.
+  On an idle machine with the CPU frequency unpinned (the everyday case) both versions get slower:
+  0.2.1 sits at 4–7 ms of CPU per keystroke and about 4.5–6.5 ms from edit to presentation, while
+  0.2.0 still takes about 220 ms on a 20 MB document; on small documents the gap is small there
+  (README: 7.3 → 4.2 ms of CPU per keystroke). benchmarks/ has both sets of numbers.
+  The first frame includes warm-up (~130 ms). The compositor→client transport (sub-millisecond)
+  is not included; Typora is Electron and has no ready profiling channel to compare against. See
+  [benchmarks/](benchmarks/) for method and reproduction.
 - **Idle CPU** (window visible, left alone for 20 s): with the README above, which contains
   screenshots, typemark sits at about 0% and Typora at about 12–15% (measured 2026-12-18); with
   the images removed from the document both are close to 0. When its window is not being
@@ -881,7 +941,10 @@ bar) and NoteLume (paste cleanup):
 - [x] Crash recovery: autosaved drafts (two-second throttle) + reopening the last file
   (inkling's three-round kill tests, run for real on this Wayland machine — four rounds:
   restore after kill, cleanup on save, discard on quit all pass);
-- [x] Encoding and line-ending indicators in the status bar.
+- [x] Encoding and line-ending indicators in the status bar;
+- [x] **Lazy document model for large documents** (0.2.1): documents are parsed block by block,
+  parsed when they come into view, and an edit touches only the edited block and its neighbours —
+  a 20 MB document sits at 160 MB and per-keystroke CPU does not grow with the document.
 
 ### 0.1.11 — Distribution and AI integration
 
@@ -908,7 +971,9 @@ documents" from a slogan into numbers:
 - [x] Keystroke-to-frame latency benchmark: input p50 / p95 on 1 MB / 5 MB documents, into
   benchmarks/ and the README (benchmarked against Quiet.md's PERFORMANCE.md) — with incremental
   parsing 0.94 MB document p50 4 ms / p95 9 ms, 5.13 MB document p50 12 ms / p95 15 ms
-  (measured 2026-12-24; the full-re-parse baseline was 7/12 and 30/38, see the "Performance" notes);
+  (measured 2026-12-24; the full-re-parse baseline was 7/12 and 30/38). Those two numbers only
+  measure invalidation→presentation, not edit processing; from 0.2.1 the benchmark reports the two
+  stages separately, see "Performance";
 - [x] Block-level incremental parsing: re-parse only the edited block and its neighbours (the
   document tree already carries each block's source range; the hard parts are continuation lines
   of lists/quotes, footnotes and reference-style definitions; design first, then code) —
@@ -920,58 +985,62 @@ documents" from a slogan into numbers:
   is ~30 MB of the binary; the user chose to keep formulas, so the 25 MB target was dropped;
   lite 50.4 MB / full 54.8 MB);
 - [x] Very-large-document memory re-checked: ~83 MB steady-state PSS at 0.94 MB, ~137 MB at
-  5.13 MB (about +13 MB per MB; measured 2026-12-24). Further reduction means the ADR-080
-  alternatives, deferred;
+  5.13 MB (about +13 MB per MB; measured 2026-12-24). Further reduction arrived in 0.2.1
+  through lazy document parsing (see below);
 
-### 0.2.1 — Input and modes
+### 0.2.1 — Performance ②: memory
 
-Benchmarked against TizuMark (983 LaTeX completions), inkling, SamMD and MarkFlowy:
+0.2.0 still rebuilt every derived table of the whole document on each keystroke and copied the
+whole buffer each time, and opening a document built the whole tree and kept it resident. This
+release makes the document model lazy:
 
-- [ ] LaTeX command completion (the 979-formula audit test is the vocabulary) and emoji completion;
-- [ ] Focus mode and presentation mode;
+- [x] Very-large-document memory: documents are parsed block by block lazily, blocks parsed when
+  they come into view — a 20 MB document: 357 → 160 MB resident, each extra MB of source
+  14 → 4.4 MB (measured 2026-12-26);
+- [x] Typing does not scale with document size: an edit parses only the edited block and its
+  neighbours, and derived tables are spliced over just that segment — main-thread CPU per
+  keystroke in a 20 MB document 249 → 2.4 ms, the middle of the document same as the start;
+- [x] The benchmark gains a "middle of the document" typing position and reports edit processing,
+  invalidation→presentation and per-keystroke CPU separately; numbers filled into "Performance"
+  and benchmarks/;
+- [ ] gpui list chunking, an inline arena, a different allocator: evaluated and not done — after
+  lazy parsing their projected gain is only 1–3 MB each; they stay in the candidate pool, to be
+  re-evaluated when someone complains.
+
+### 0.2.2 — Feature completeness
+
+Benchmarked against TizuMark, inkling, SamMD and MarkFlowy:
+
+- [ ] Presentation mode;
 - [ ] Command palette;
 - [ ] Shortcut power features: keymap export / import, recording bindings without modifiers and
   multi-key sequences.
 
-### 0.2.2 — CJK writing
-
-Benchmarked against Rymo: CJK typography cleanup (spacing, punctuation) and writing lint
-(long sentences, repetition, crutches).
-
 ### 0.2.3 — Workspace ①: files
 
 The workspace is the biggest functional gap found in the research; per its recommendation it is
-split into three steps (`Viewer` is a single entity — take it gradually):
+split into three steps, of which 0.2.x takes only the first:
 
 - [ ] Recent-files list;
 - [ ] Auto-reload when a file changes externally;
 - [ ] Confirm unsaved changes before opening / dropping another document.
 
-### 0.2.4 — Workspace ②: vault
-
-- [ ] Folder sidebar (expandable tree, folders act as notes);
-- [ ] Vault-wide search (titles + content, jump to the matching line);
-- [ ] `[[wiki-link]]` navigation and backlinks (the `![[image]]` embed groundwork exists).
-
-### 0.2.5 — Workspace ③: multi-open
-
-- [ ] Tabs (TizuMark's tear-off tabs are a reference);
-- [ ] Version history: snapshots on save, one-click restore.
-
 ### 0.2.6 — Appearance
 
 - [ ] Custom themes: colors and fonts defined in a config file;
-- [ ] Follow-system theme: automatic light / dark switching;
-- [ ] Syntax highlighting for more languages.
+- [ ] Follow-system theme: automatic light / dark switching.
 
 ### 0.3.0+ — Polish and interoperability (candidate pool, ordered by feedback)
 
-Open the current document in an external editor; inline images and inline Mermaid; downloading
-remote images and multi-frame GIFs; attachments enhancements (`${filename}` variables,
-content-hash dedup, orphan cleanup); macOS port and cross-platform shortcuts; formula polish
-(UnicodeMath linear copy, stretchy arrows, `cases`/`aligned` linear text, Word-import LaTeX
-cleanup, matrix-style Word export for aligned, mitex upgrade audit); memory polish when
-complained about (list chunking, inline arena, mimalloc).
+Writing aids (LaTeX / emoji completion, focus mode, CJK typography cleanup, writing lint —
+write-side features, waiting for users to ask); workspace ② vault (folder sidebar, vault-wide
+search, `[[wiki-links]]`) and workspace ③ multi-open (tabs, version history) — all of them push
+resident memory up, moved here from 0.2.x; syntax highlighting for more languages (mostly costs
+binary size); open the current document in an external editor; inline images and inline Mermaid;
+downloading remote images and multi-frame GIFs; attachments enhancements (`${filename}`
+variables, content-hash dedup, orphan cleanup); macOS port and cross-platform shortcuts; formula
+polish (UnicodeMath linear copy, stretchy arrows, `cases`/`aligned` linear text, Word-import LaTeX
+cleanup, matrix-style Word export for aligned, mitex upgrade audit).
 
 ### Not pursuing
 
