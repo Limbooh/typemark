@@ -63,13 +63,18 @@ fn draft_file(file: Option<&Path>) -> PathBuf {
     state_dir().join(DRAFTS_DIR).join(name)
 }
 
-/// 把文档当前文本写成草稿（目录顺带建好）。写失败静默：恢复是尽力而为的事。
+/// 把文档当前文本写成草稿（目录顺带建好）。先写临时文件再改名：写到一半被打断（退出、
+/// 被杀）也不会留下半截草稿。写失败静默：恢复是尽力而为的事。
 pub fn write_draft(file: Option<&Path>, text: &str) {
     let path = draft_file(file);
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    let _ = std::fs::write(path, text.as_bytes());
+    let mut tmp = path.clone().into_os_string();
+    tmp.push(".tmp");
+    if std::fs::write(&tmp, text.as_bytes()).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
 }
 
 /// 读文档的草稿；没有或读不出来返回 None。
