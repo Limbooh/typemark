@@ -633,9 +633,10 @@ struct Probe {
 /// 基准探针主流程：等启动期过去 →（要换光标位置就先挪过去、等滚动落定）→ 落一次基线 dump
 /// （扣掉启动期的帧）→ 逐键直接走编辑路径（`edit`→`type_text`，120ms/键，与真实击键的插入是
 /// 同一条处理路径）→ 等最后一帧上屏 → 落盘直方图 → 退出。不依赖窗口焦点与编辑模式，桌面抢不走。
-/// 剖析器记每帧"失效→上屏"（dirty→present），脚本用基线扣掉启动帧后取 p50/p95；光标闪烁这类
-/// 空闲重绘也在里面，但它们又小又快，不伤 p95。不用输入延迟直方图：gpui 里字符插入走
-/// text-input 提交，本来就不进那个统计。
+/// 剖析器记每帧"失效→上屏"（dirty→present），脚本用基线扣掉启动帧后取 p50/p95；窗口是在编辑
+/// 处理完、通知重绘时才标记失效的，所以这个数不含编辑处理，击键→上屏要加上另行计时的编辑耗时
+/// （`edit_ns`）。光标闪烁这类空闲重绘也在直方图里，但它们又小又快，不伤 p95。不用输入延迟
+/// 直方图：gpui 里字符插入走 text-input 提交，本来就不进那个统计。
 #[cfg(feature = "bench-profiler")]
 async fn latency_probe_run(
     probe: Probe,
@@ -656,13 +657,17 @@ async fn latency_probe_run(
         cx.background_executor().timer(std::time::Duration::from_millis(1500)).await;
     }
     let base = PathBuf::from(format!("{}.base", probe.path.display()));
-    cx.update(|window, _cx| latency_dump(window, &base)).ok();
+    cx.update(|window, _cx| latency_dump(window, &base, 0)).ok();
+    // 编辑处理的总耗时:剖析器的"失效→上屏"从窗口被标记失效才起算,编辑本身在此之前
+    let mut edit_ns = 0u128;
     for _ in 0..probe.keys {
+        let started = std::time::Instant::now();
         let ok = cx
             .update(|window, cx| {
                 viewer.update(cx, |viewer, cx| viewer.edit(|buf| buf.type_text("x"), window, cx));
             })
             .is_ok();
+        edit_ns += started.elapsed().as_nanos();
         if !ok {
             break;
         }
@@ -670,24 +675,26 @@ async fn latency_probe_run(
     }
     // 等最后一键的帧上屏
     cx.background_executor().timer(std::time::Duration::from_millis(1500)).await;
-    cx.update(|window, _cx| latency_dump(window, &probe.path)).ok();
+    cx.update(|window, _cx| latency_dump(window, &probe.path, edit_ns)).ok();
     cx.update(|_, cx| cx.quit()).ok();
 }
 
 /// 把剖析器直方图汇总成 JSON：失效→上屏、绘制耗时、输入延迟等各取样本数、p50/p95/p99/max
 /// （毫秒）与原始 [纳秒, 个数] 明细对（脚本用基线 dump 扣减后自己算分位数）。
+/// `edit_ns` 是这一段里编辑处理（`edit` 调用本身）的累计耗时，只有最终 dump 记。
 #[cfg(feature = "bench-profiler")]
-fn latency_dump(window: &gpui::Window, path: &Path) {
+fn latency_dump(window: &gpui::Window, path: &Path, edit_ns: u128) {
     let input = window.input_latency_snapshot();
     let frames = window.frame_duration_snapshot();
     let json = format!(
-        "{{\n {},\n {},\n {},\n {},\n {},\n \"mid_draw_events_dropped\": {}\n}}\n",
+        "{{\n {},\n {},\n {},\n {},\n {},\n \"mid_draw_events_dropped\": {},\n \"edit_ns\": {}\n}}\n",
         hist_json("input_latency_ms", &input.latency_histogram),
         hist_json("events_per_frame", &input.events_per_frame_histogram),
         hist_json("dirty_to_present_ms", &frames.dirty_to_present_histogram),
         hist_json("draw_ms", &frames.draw_duration_histogram),
         hist_json("present_interval_ms", &frames.present_interval_histogram),
         input.mid_draw_events_dropped,
+        edit_ns,
     );
     let _ = std::fs::write(path, json);
 }
