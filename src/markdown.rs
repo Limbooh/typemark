@@ -500,7 +500,8 @@ pub fn parse_incremental(
             .any(|(r, b)| {
                 matches!(b, Block::Code { .. })
                     && ((r.start >= edit_start && r.start < removed_end)
-                        || removed_end > r.end.saturating_sub(4))
+                        // 删除区域得落在块内:整个在代码块前面(窗口多盖的前一块是代码块)不算擦到
+                        || (removed_end > r.end.saturating_sub(4) && edit_start < r.end))
             });
         if has_fence_line(inserted) || removed_touches_fence {
             return None;
@@ -2674,6 +2675,28 @@ mod tests {
         assert_eq!(inc.ranges, full.ranges);
     }
 
+    #[test]
+    fn typing_after_a_code_block_keeps_the_window() {
+        // 代码块后面紧跟的那一块里打字必须走增量:窗口多盖的前一块是代码块,围栏守卫不能把
+        // "删除区域整个在代码块前面"当成擦到了闭合围栏——技术文档里"代码块后面接一段文字"
+        // 到处都是,在那里打字每键都退全量的话,增量解析等于没有
+        let text = "前文一段。\n\n```rust\nfn a() {}\n```\n\n## 代码块后面的标题\n\n代码块后面的段落。\n\n尾段。\n";
+        let before = parse_document(text);
+        for (needle, skip) in [("## 代码块后面的标题", 3), ("代码块后面的段落", 0), ("尾段", 0)] {
+            let at = text.find(needle).unwrap() + skip;
+            let after = format!("{}x{}", &text[..at], &text[at..]);
+            let inc = parse_incremental(&after, at, 0, "x", &before.blocks, &before.ranges, before.meta_end)
+                .unwrap_or_else(|| panic!("在 {needle:?} 里打字要走增量"));
+            let full = parse_document(&after);
+            assert_eq!(inc.blocks, full.blocks, "{needle:?}");
+            assert_eq!(inc.ranges, full.ranges, "{needle:?}");
+        }
+        // 真的动到闭合围栏(从代码块内容一路删过闭合行)才退全量
+        let inside = text.find("fn a() {}\n").unwrap() + "fn a() {}\n".len();
+        let after = format!("{}{}", &text[..inside], &text[inside + 4..]);
+        assert!(parse_incremental(&after, inside, 4, "", &before.blocks, &before.ranges, before.meta_end).is_none());
+    }
+
     /// 回归:文字夹着转义数学(`\(z\)` 在一串中文中间)曾把显示串按源码偏移切开而 panic
     /// (偏移没算转义序列的 2↔1 字节差)。修复后顺带把尾段文本接回节点。
     #[test]
@@ -2794,6 +2817,18 @@ mod tests {
     }
 
     #[test]
+    fn callout_inside_list_and_nested_quotes() {
+        let blocks = parse("- 项\n\n  > [!TIP] 列表里的\n");
+        let Block::List { items, .. } = &blocks[0] else { panic!("expected list") };
+        let Block::Callout { kind, .. } = &items[0][1] else { panic!("expected callout in list item") };
+        assert_eq!(*kind, "tip");
+
+        let nested = parse("> [!NOTE] 外层\n> > [!WARNING] 内层\n");
+        let [Block::Callout { body, .. }, ..] = &nested[..] else { panic!("expected callout") };
+        assert!(matches!(body[0], Block::Callout { kind: "warning", .. }), "嵌套引用同样改写");
+    }
+
+    #[test]
     fn callout_title_line_with_escapes_entities_and_hard_breaks() {
         // 标题行里有源码和显示不逐字节对应的东西（转义、实体、硬换行、CRLF）时,
         // 标题和正文的拆分不能错位;拆出来的每个文本节点,区间切回原文要正是它那份源码。
@@ -2842,18 +2877,6 @@ mod tests {
                 assert_eq!(got, want, "{src:?} 正文");
             }
         }
-    }
-
-    #[test]
-    fn callout_inside_list_and_nested_quotes() {
-        let blocks = parse("- 项\n\n  > [!TIP] 列表里的\n");
-        let Block::List { items, .. } = &blocks[0] else { panic!("expected list") };
-        let Block::Callout { kind, .. } = &items[0][1] else { panic!("expected callout in list item") };
-        assert_eq!(*kind, "tip");
-
-        let nested = parse("> [!NOTE] 外层\n> > [!WARNING] 内层\n");
-        let [Block::Callout { body, .. }, ..] = &nested[..] else { panic!("expected callout") };
-        assert!(matches!(body[0], Block::Callout { kind: "warning", .. }), "嵌套引用同样改写");
     }
 
     #[test]
